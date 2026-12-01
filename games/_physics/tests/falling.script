@@ -1,0 +1,22 @@
+# Scene 0 (falling): bodies dropping onto the V-shaped chain floor and a pendulum, drawn with
+# bmf_phys_debug_draw (shapes, boxes, contacts, normals, joints), whole and zoomed on details (a
+# landed disc with its radius line, contacts and normals; the chain floor's solid-side tick). A
+# `set` takes effect with the next tick (replays apply state writes there), so each is followed
+# by `step 1`. Task 1B-11.
+seed 0
+size 480x270
+step 20
+golden falling
+step 70
+golden landed
+set zoom 8
+set view -0.68 -0.5
+step 1
+golden disc
+set view -5 -0.5
+step 1
+golden chain
+set zoom 1
+set view 0 3.5
+step 90
+golden swing

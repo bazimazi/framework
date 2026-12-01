@@ -1,0 +1,9 @@
+# circles2k perf budget (SPEC §15 point 6, circles-2k-pile; task 1B-06: tick < 2 ms on desktop).
+# `tick` is one bmf_phys_step of 2 000 discs settling into a pile (broadphase, narrowphase,
+# contacts, 4 solver substeps), single-threaded until the jobs task (1B-12). Measured 2026-11-23
+# (win64, -O2 LTO, whole 600-tick replay): tick p50 1.35..1.39 ms, p99 1.67..1.70 ms. 2026-11-24 (1B-08:
+# contact anchors fixed for the step, continuous collision): p50 1.22..1.25 ms, p99 1.40..1.49 ms.
+# From 1B-10 the pile sleeps about 5 s in: asleep steps cost 0.17 ms; the p99 is the awake part (1.35..1.37 ms).
+replay=tests/bench.60hz.bmfr
+size=320x180
+zone=tick p99_us<=2000

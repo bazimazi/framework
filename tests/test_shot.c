@@ -149,3 +149,87 @@ static void test_shot_no_gpu(bmf_test* t) {
               __FILE__, __LINE__, out);
 #endif
 }
+
+// ---------------------------------------------------------------- protocol.phys_draw
+// `phys draw on [FIELD]` / `off` (1B-11): the overlay is drawn after the game's draw (this game
+// draws nothing but leaves a world camera looking at (2, 0) on layer 0, which the overlay uses):
+// shots of a WARP target count the
+// pixels that differ from the corner (the clear color). Off: none; on: world `a`'s box at the
+// origin; on b: only world `b`'s disc at (5, 0); off again: none.
+static void protocol_phys_draw_nothing(bmf_ctx* cx, const void* state, f32 alpha) {
+    bmf_camera camera = { BMF_CAMERA_WORLD, { 2.0f, 0.0f }, 64.0f, 0.0f };   // left on the stack: the overlay uses it
+    bmf_draw_camera_push(0, &camera);
+}
+
+static i32 protocol_phys_drawn_pixels(bmf_test* t, const char* path, i32* leftmost) {
+    char request[1400];
+    bmf_fmt_buf(request, (i32)sizeof request, "shot %s", path);
+    bmf_protocol_execute(bmf_str_from_cstr(request));
+    bmf_arena* arena = &bmf_core_memory()->permanent;
+    i64 mark = bmf_arena_mark(arena);
+    bmf_str file;
+    i32 drawn = -1, width = 0, height = 0;
+    *leftmost = -1;
+    if (bmf_platform_file_read(path, arena, &file) == BMF_OK &&
+        bmf_png_read_stored(file.ptr, file.len, png_test_decoded, (i64)sizeof png_test_decoded, &width, &height) == BMF_OK) {
+        drawn = 0;
+        for (i32 y = 0; y < height; y++)
+            for (i32 x = 0; x < width; x++) {
+                const u8* px = &png_test_decoded[(y * width + x) * 4];
+                if (px[0] != png_test_decoded[0] || px[1] != png_test_decoded[1] || px[2] != png_test_decoded[2]) {
+                    drawn++;
+                    if (*leftmost < 0 || x < *leftmost) *leftmost = x;
+                }
+            }
+    }
+    bmf_arena_pop_to(arena, mark);
+    bmf_check(t, drawn >= 0, __FILE__, __LINE__, "shot read back");
+    return drawn;
+}
+
+static void test_protocol_phys_draw(bmf_test* t) {
+    bmf_game_desc game = protocol_test_game();
+    game.name = "protocol_phys";
+    game.state_size = (i32)sizeof(protocol_phys_state);
+    game.fields = PROTOCOL_PHYS_FIELDS;
+    game.field_count = 2;
+    game.state_layout_hash = bmf_fields_hash(PROTOCOL_PHYS_FIELDS, 2);
+    game.init = protocol_phys_init;
+    game.draw = protocol_phys_draw_nothing;
+    char error[BMF_CORE_ERROR_MAX];
+    bmf_core_options options;
+    bmf_memset(&options, 0, sizeof options);
+    options.time_scale = 1.0f;
+    options.headless = 1;
+    options.control = 1;
+    options.width = 1280;   // the decode buffer holds 1280 x 180
+    options.height = 180;
+    bmf_check_eq_i64(t, bmf_core_start(&game, &options, error, (i32)sizeof error), BMF_OK, __FILE__, __LINE__, error);
+    bmf_check_eq_i64(t, bmf_core_display_open(error, (i32)sizeof error), BMF_OK, __FILE__, __LINE__, error);
+    bmf_protocol_begin(protocol_test_output, 0);
+    char dir[1024], path[1200];
+    bmf_check(t, bmf_platform_exe_dir(dir, (i32)sizeof dir) > 0, __FILE__, __LINE__, "exe dir");
+    bmf_fmt_buf(path, (i32)sizeof path, "%sphys_draw_test.png", dir);
+    i32 left_off = 0, left_a = 0, left_b = 0, left_again = 0;
+    i32 off = protocol_phys_drawn_pixels(t, path, &left_off);
+    protocol_expect(t, "phys draw on", "{\"ok\":1,\"draw\":true,\"field\":\"a\"}\n", __LINE__);
+    i32 on_a = protocol_phys_drawn_pixels(t, path, &left_a);
+    protocol_expect(t, "phys draw on b", "{\"ok\":1,\"draw\":true,\"field\":\"b\"}\n", __LINE__);
+    i32 on_b = protocol_phys_drawn_pixels(t, path, &left_b);
+    protocol_expect(t, "phys draw off", "{\"ok\":1,\"draw\":false}\n", __LINE__);
+    i32 again = protocol_phys_drawn_pixels(t, path, &left_again);
+    protocol_expect(t, "phys draw on c", "{\"ok\":0,\"error\":\"unknown_path\",\"detail\":\"no physics field 'c'\"}\n", __LINE__);
+    protocol_expect(t, "phys draw maybe", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: phys query ray X Y DX DY [FIELD] | phys query point X Y [FIELD] | phys query aabb MINX MINY MAXX MAXY [FIELD] | phys draw on [FIELD] | phys draw off\"}\n", __LINE__);
+    char note[200];
+    bmf_fmt_buf(note, (i32)sizeof note, "drawn pixels: off %i, on a %i (leftmost x %i), on b %i (leftmost x %i), off again %i", off, on_a, left_a, on_b, left_b, again);
+    // A 1280 x 180 target, 64 px per meter, x 640 shows world x 2: world a's 1 m box spans x
+    // 480..544, world b's 0.5 m disc at (5, 0) spans x 800..864. Lines are 1.5 px wide, so the
+    // outlines cover a few hundred pixels each.
+    bmf_check(t, off == 0 && again == 0 && on_a > 100 && on_a < 2000 && left_a >= 472 && left_a <= 484 &&
+                 on_b > 100 && on_b < 3000 && left_b >= 792 && left_b <= 804, __FILE__, __LINE__, note);
+    bmf_test_note(t, note);
+    bmf_platform_file_delete(path);
+    bmf_protocol_end();
+    bmf_core_display_close();
+    bmf_core_stop();
+}

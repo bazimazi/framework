@@ -110,6 +110,10 @@ typedef struct bmf_draw2d_view {
 // bind sets made stale by destroyed textures. O(layers) plus arena pushes.
 void bmf_draw2d_begin_frame(bmf_arena* frame, bmf_draw2d_view view);
 
+// The camera on top of `layer`'s stack in the current frame, or the default world camera when the
+// stack is empty (debug overlays draw with the camera the game left). O(1).
+bmf_camera bmf_draw2d_layer_camera(i32 layer);
+
 // Sorts the instances submitted since begin_frame or the previous flush, uploads them with one
 // bmf_gpu_buffer_write, and records one draw per run of equal pipeline and texture into the
 // current GPU pass, whose color target is `target_width` x `target_height` pixels of
@@ -130,12 +134,13 @@ typedef struct bmf_draw2d_stats {
 
 bmf_draw2d_stats bmf_draw2d_get_stats(void);
 
-// ---------------------------------------------------------------- sprites (engine and tests only until assets, M8)
+// ---------------------------------------------------------------- textured quads (engine side)
 // Textured quad: `uv` is the source rectangle in texture coordinates (0..1, y down; the
 // texture's top row appears at the top of the quad in every camera space), `tint`
-// multiplies the texture color. `texture` is a live SAMPLED GPU texture. Not in bmf.h: games get
-// sprites with the public texture handle of the asset tasks (1B-32, 1B-33). The texture must stay
+// multiplies the texture color. `texture` is a live SAMPLED GPU texture whose texels are
+// premultiplied alpha (atlas pages are; an opaque texture is either way). Not in bmf.h: games draw
+// sprites by id with bmf_draw_sprite (bmf.h, task 1B-61), which calls this. The texture must stay
 // live until the frame's flush.
-void bmf_draw_sprite(i32 layer, bmf_gpu_texture texture, bmf_rect uv, bmf_v2 center, bmf_v2 size, f32 rotation, bmf_color tint);
+void bmf_draw_texture(i32 layer, bmf_gpu_texture texture, bmf_rect uv, bmf_v2 center, bmf_v2 size, f32 rotation, bmf_color tint);
 
 #endif // BMF_DRAW2D_H

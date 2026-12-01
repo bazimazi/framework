@@ -126,9 +126,9 @@ static void test_reflect_fields_hash(bmf_test* t) {
     bmf_check_eq_i64(t, (i64)sizeof(reflect_test_state), 208, __FILE__, __LINE__, "test state layout");
 
     // Every type: size, alignment, name.
-    const i32 sizes[BMF_T_COUNT] = { 4, 4, 8, 8, 4, 8, 12, 16, 4, 1, 4, 16 };
-    const i32 aligns[BMF_T_COUNT] = { 4, 4, 8, 8, 4, 4, 4, 4, 4, 1, 4, 8 };
-    const char* const names[BMF_T_COUNT] = { "i32", "u32", "i64", "u64", "f32", "v2", "v3", "v4", "b32", "u8", "handle", "rng" };
+    const i32 sizes[BMF_T_COUNT] = { 4, 4, 8, 8, 4, 8, 12, 16, 4, 1, 4, 16, (i32)sizeof(bmf_phys_world) };
+    const i32 aligns[BMF_T_COUNT] = { 4, 4, 8, 8, 4, 4, 4, 4, 4, 1, 4, 8, 64 };
+    const char* const names[BMF_T_COUNT] = { "i32", "u32", "i64", "u64", "f32", "v2", "v3", "v4", "b32", "u8", "handle", "rng", "phys" };
     for (i32 type = 0; type < BMF_T_COUNT; type++) {
         bmf_check_eq_i64(t, bmf_field_type_size((bmf_field_type)type), sizes[type], __FILE__, __LINE__, names[type]);
         bmf_check_eq_i64(t, bmf_field_type_align((bmf_field_type)type), aligns[type], __FILE__, __LINE__, names[type]);

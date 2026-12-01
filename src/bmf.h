@@ -1276,6 +1276,40 @@ static inline b32 bmf_input_down(const bmf_input* in, i32 button)     { return (
 static inline b32 bmf_input_pressed(const bmf_input* in, i32 button)  { return (b32)((in->pressed >> button) & 1u); }
 static inline b32 bmf_input_released(const bmf_input* in, i32 button) { return (b32)((in->released >> button) & 1u); }
 
+// ---------------------------------------------------------------- virtual touch controls (SPEC §10)
+// On-screen sticks and buttons for touch screens, as plain helpers over bmf_input.pointer[]: no
+// engine state, so they are deterministic and replay like any input (allowed in tick). Positions
+// are in the pointer camera's space (bmf_pointer.world): place controls in a space that does not
+// depend on the window size (e.g. a camera that fits a fixed field, as games/hello's), or a
+// replay at another size reads them differently. Draw them from draw with the same camera
+// (bmf_draw_touch_stick / _button), from values the tick kept in the state.
+typedef struct bmf_touch_button_state {
+    b32 down;          // a pointer is down inside the circle
+    b32 pressed;       // a pointer went down inside it this tick
+    b32 released;      // a pointer inside it went up this tick
+} bmf_touch_button_state;
+
+// The stick's value from the first pointer slot that is down within 1.5 x `radius` of `center`:
+// (pointer - center) / radius, clamped to length 1 (axes as the camera space's; a world camera
+// has +y up). (0, 0) when no pointer is down there. O(pointers).
+bmf_v2 bmf_touch_stick(const bmf_input* in, bmf_v2 center, f32 radius);
+
+// A round button at `center` with `radius`: its state from every pointer slot. O(pointers).
+bmf_touch_button_state bmf_touch_button(const bmf_input* in, bmf_v2 center, f32 radius);
+
+// Draws a stick (a ring at `center`, a knob at center + value * radius) or a button (a disc,
+// brighter while `down`) in the layer's camera space, translucent `color`. From draw. O(1).
+void bmf_draw_touch_stick(i32 layer, bmf_v2 center, f32 radius, bmf_v2 value, bmf_color color);
+void bmf_draw_touch_button(i32 layer, bmf_v2 center, f32 radius, b32 down, bmf_color color);
+
+// ---------------------------------------------------------------- fullscreen (web builds)
+// Asks the browser to show the canvas fullscreen (mobile: hides the address bar). Browsers allow
+// it only shortly after a user gesture: call it from tick when the player taps a button (it is
+// tried at once and again at the next pointer or key event; the browser may still refuse, and
+// Escape or a back gesture leaves). Presentation only: no state changes, nothing is recorded.
+// Natively it does nothing (windows are resized by the player). O(1).
+void bmf_request_fullscreen(void);
+
 // ---------------------------------------------------------------- actions at run time
 // The camera that bmf_pointer.world positions are mapped with (usually the game's world camera,
 // set from draw). Copied; stays until changed or the game restarts. camera->pixels_per_unit > 0.
@@ -1379,6 +1413,437 @@ static inline void bmf_log(bmf_log_level level, const char* fmt, ...) {
 }
 
 // ================================================================================================
+// Physics 2D (SPEC §14.1, D-30, D-40)
+// ================================================================================================
+// Deterministic rigid bodies in meters, kilograms, seconds and radians (counter-clockwise), y up.
+// Shapes are body-local; a bmf_phys_transform places them. Everything here is simulation code:
+// bit-identical results on every target for the same calls.
+
+// ---------------------------------------------------------------- geometry
+// Contact slop in meters (hull points closer than this weld); tuned for objects of 0.1 to 10 m.
+#define BMF_PHYS_LINEAR_SLOP 0.005f
+#define BMF_PHYS_MAX_POLYGON_VERTICES 8   // vertices of a polygon or hull
+#define BMF_PHYS_HULL_MAX_INPUT 64        // points bmf_phys_hull_compute takes
+
+// A rigid transform: world = rotation * local + position.
+typedef struct bmf_phys_transform { bmf_v2 position; bmf_rot rotation; } bmf_phys_transform;
+
+// Identity; from a position and an angle (radians); local point to world; world point to local.
+static inline bmf_phys_transform bmf_phys_transform_identity(void) {
+    bmf_phys_transform t = { { 0.0f, 0.0f }, { 1.0f, 0.0f } };
+    return t;
+}
+static inline bmf_phys_transform bmf_phys_transform_make(bmf_v2 position, f32 angle) {
+    bmf_phys_transform t = { position, bmf_rot_from_angle(angle) };
+    return t;
+}
+static inline bmf_v2 bmf_phys_transform_point(bmf_phys_transform t, bmf_v2 p) {
+    return bmf_v2_add(bmf_rot_apply(t.rotation, p), t.position);
+}
+static inline bmf_v2 bmf_phys_transform_point_inverse(bmf_phys_transform t, bmf_v2 p) {
+    return bmf_rot_apply_inverse(t.rotation, bmf_v2_sub(p, t.position));
+}
+
+// Shape types. Segments and chain segments have no area: static bodies only. Chain segments are
+// one-sided, solid on the left of point1 -> point2 (a ground drawn left to right is solid from
+// above); ghost1/ghost2 are their chain neighbors (bmf_phys_chain_create makes them).
+typedef enum bmf_phys_shape_type {
+    BMF_PHYS_SHAPE_CIRCLE = 0,
+    BMF_PHYS_SHAPE_CAPSULE = 1,        // segment center1..center2 swept by radius (centers apart by > slop)
+    BMF_PHYS_SHAPE_POLYGON = 2,        // 3..8 CCW vertices, optionally rounded by radius
+    BMF_PHYS_SHAPE_SEGMENT = 3,
+    BMF_PHYS_SHAPE_CHAIN_SEGMENT = 4,
+    BMF_PHYS_SHAPE_TYPE_COUNT = 5,
+} bmf_phys_shape_type;
+
+typedef struct bmf_phys_circle { bmf_v2 center; f32 radius; } bmf_phys_circle;
+typedef struct bmf_phys_capsule { bmf_v2 center1, center2; f32 radius; } bmf_phys_capsule;
+// Build polygons with bmf_phys_polygon_make* only (convex, CCW, unit outward edge normals).
+typedef struct bmf_phys_polygon {
+    bmf_v2 vertices[BMF_PHYS_MAX_POLYGON_VERTICES];
+    bmf_v2 normals[BMF_PHYS_MAX_POLYGON_VERTICES];   // normals[i]: edge vertices[i] -> vertices[i + 1]
+    bmf_v2 centroid;   // of the core (radius 0)
+    f32 radius;        // rounding, >= 0
+    i32 count;         // 3..8
+} bmf_phys_polygon;
+typedef struct bmf_phys_segment { bmf_v2 point1, point2; } bmf_phys_segment;
+typedef struct bmf_phys_chain_segment { bmf_v2 ghost1; bmf_phys_segment segment; bmf_v2 ghost2; } bmf_phys_chain_segment;
+
+// Any shape's geometry, tagged by bmf_phys_shape_type (build with bmf_phys_geometry_*).
+typedef struct bmf_phys_geometry {
+    i32 type;
+    union {
+        bmf_phys_circle circle;
+        bmf_phys_capsule capsule;
+        bmf_phys_polygon polygon;
+        bmf_phys_segment segment;
+        bmf_phys_chain_segment chain_segment;
+    };
+} bmf_phys_geometry;
+
+// Up to 8 points, counter-clockwise; count 0 = no valid hull.
+typedef struct bmf_phys_hull {
+    bmf_v2 points[BMF_PHYS_MAX_POLYGON_VERTICES];
+    i32 count;
+} bmf_phys_hull;
+
+// The convex hull of 3..BMF_PHYS_HULL_MAX_INPUT points: points within the slop weld, nearly
+// collinear vertices drop; count 0 when a point is not finite or fewer than 3 or more than 8
+// vertices remain. Independent of the input order. O(n^2).
+bmf_phys_hull bmf_phys_hull_compute(const bmf_v2* points, i32 count);
+
+// Polygons: from a valid hull with rounding radius >= 0 (O(n)); a box centered on the origin
+// (half extents > 0); the same box rounded (outer size = half extents + radius); a box centered
+// at `center` and rotated by `angle`.
+bmf_phys_polygon bmf_phys_polygon_make(const bmf_phys_hull* hull, f32 radius);
+bmf_phys_polygon bmf_phys_polygon_make_box(f32 half_width, f32 half_height);
+bmf_phys_polygon bmf_phys_polygon_make_rounded_box(f32 half_width, f32 half_height, f32 radius);
+bmf_phys_polygon bmf_phys_polygon_make_offset_box(f32 half_width, f32 half_height, bmf_v2 center, f32 angle);
+
+// ---------------------------------------------------------------- mass
+// Mass properties of one shape with uniform density (kg / m^2): mass, the center of mass in the
+// shape's (body-local) frame and the rotational inertia about that center (kg m^2).
+typedef struct bmf_phys_mass_data {
+    f32 mass;
+    bmf_v2 center;
+    f32 rotational_inertia;
+} bmf_phys_mass_data;
+
+// ---------------------------------------------------------------- world storage (D-30)
+// A world lives inside the game state block (D-21): declare it with BMF_PHYS_DECL, which is a
+// struct type holding the world header and its storage, and name the field yourself:
+//   typedef struct game_state { ...; BMF_PHYS_DECL(256, 512, 16, 1024) phys; } game_state;
+//   bmf_phys_world_desc desc = bmf_phys_world_desc_default();
+//   desc.max_bodies = 256; desc.max_shapes = 512; desc.max_joints = 16; desc.max_contacts = 1024;
+//   bmf_phys_init(&s->phys.world, sizeof s->phys, &desc);   // in init
+//   bmf_phys_step(&s->phys.world, cx->dt);                   // in tick
+// The capacities given to BMF_PHYS_DECL and to the desc must match (bmf_phys_init asserts the
+// size). Storage holds no pointers: arrays are found by offsets from the header, so the state
+// block can be copied, hashed, snapshotted and reloaded at any address. Bodies, shapes and joints
+// are generational bmf_handle values (0 = none); a destroyed handle never becomes valid again
+// until its slot was reused 4095 times. Every physics function is simulation code: allowed in
+// init and tick, deterministic on every target. Handles passed in must be valid (asserted).
+enum {
+    BMF_PHYS_BODY_BYTES = 192,       // storage per body (all its arrays)
+    BMF_PHYS_SHAPE_BYTES = 320,      // per shape
+    BMF_PHYS_JOINT_BYTES = 192,      // per joint
+    BMF_PHYS_CONTACT_BYTES = 192,    // per contact (the contact and room for two events)
+    BMF_PHYS_STORAGE_SLACK = 4096,   // array alignment
+    BMF_PHYS_ARRAY_MAX = 48,         // internal: storage arrays per world
+};
+
+// The world header: internal fields, read them only through the functions below.
+typedef struct __attribute__((aligned(64))) bmf_phys_world {
+    u32 magic;
+    i32 max_bodies, max_shapes, max_joints, max_contacts;
+    i64 storage_size;
+    bmf_v2 gravity;
+    i32 substeps;
+    f32 cell_size;
+    f32 hit_speed;
+    f32 contact_hertz, contact_damping_ratio, contact_push_speed, restitution_threshold;
+    f32 joint_hertz, joint_damping_ratio;
+    f32 time_to_sleep;
+    bmf_pool bodies, shapes, joints;
+    i32 contact_count, event_count;
+    i32 contacts_dropped, events_dropped;
+    i32 offsets[BMF_PHYS_ARRAY_MAX];   // array byte offsets from the header
+    u64 step_count;
+} bmf_phys_world;
+
+#define BMF_PHYS_DECL(max_bodies, max_shapes, max_joints, max_contacts) \
+    struct { bmf_phys_world world; u8 storage[(max_bodies) * BMF_PHYS_BODY_BYTES + (max_shapes) * BMF_PHYS_SHAPE_BYTES + \
+             (max_joints) * BMF_PHYS_JOINT_BYTES + (max_contacts) * BMF_PHYS_CONTACT_BYTES + BMF_PHYS_STORAGE_SLACK]; }
+
+typedef struct bmf_phys_world_desc {
+    i32 max_bodies, max_shapes;    // >= 1, as in BMF_PHYS_DECL
+    i32 max_joints, max_contacts;  // >= 0, as in BMF_PHYS_DECL
+    bmf_v2 gravity;                // m/s^2; default (0, -10)
+    i32 substeps;                  // solver substeps per step, 1..16; default 4
+    f32 cell_size;                 // broadphase grid cell (m); 0 = twice the median shape size, each step
+    f32 hit_speed;                 // m/s: a contact that begins touching this fast also gives a hit event; default 1
+    // Solver (soft constraints). Contacts: stiffness in Hz (default 30, at most a quarter of the
+    // substep rate), damping ratio (default 10), the fastest overlap push-out in m/s (default 3),
+    // and the approach speed below which restitution is ignored (m/s, default 1). Joints: 60 Hz, 2.
+    f32 contact_hertz, contact_damping_ratio, contact_push_speed, restitution_threshold;
+    f32 joint_hertz, joint_damping_ratio;
+    // Sleeping: an island (bodies linked by touching contacts and joints) whose bodies all moved
+    // slower than 0.05 m/s and 2 degrees/s for this many seconds sleeps (default 0.5; 0 = never).
+    f32 time_to_sleep;
+} bmf_phys_world_desc;
+
+// Defaults for every field (capacities 0: set them).
+static inline bmf_phys_world_desc bmf_phys_world_desc_default(void) {
+    bmf_phys_world_desc d = { 0, 0, 0, 0, { 0.0f, -10.0f }, 4, 0.0f, 1.0f, 30.0f, 10.0f, 3.0f, 1.0f, 60.0f, 2.0f, 0.5f };
+    return d;
+}
+
+// Prepares an empty world in the storage of a BMF_PHYS_DECL struct of `decl_size` bytes
+// (sizeof the field) whose capacities are those in `desc` (asserted, like the 64-byte alignment
+// the declaration gives). Overwrites everything. O(capacities).
+void bmf_phys_init(bmf_phys_world* world, i64 decl_size, const bmf_phys_world_desc* desc);
+
+// Advances the world by dt seconds (> 0, normally cx->dt): contacts and events at the current
+// positions, then `substeps` rounds of the soft-step solver (gravity * gravity_scale, forces and
+// damping, contacts with friction, positions), restitution, and forces cleared. Kinematic bodies
+// move with their velocity. O(bodies + contacts x substeps).
+void bmf_phys_step(bmf_phys_world* world, f32 dt);
+
+// World gravity in m/s^2. O(1).
+void bmf_phys_set_gravity(bmf_phys_world* world, bmf_v2 gravity);
+bmf_v2 bmf_phys_gravity(const bmf_phys_world* world);
+
+// ---------------------------------------------------------------- bodies
+typedef enum bmf_phys_body_type {
+    BMF_PHYS_STATIC = 0,      // never moves (ground, walls)
+    BMF_PHYS_KINEMATIC = 1,   // moves only by its velocity, pushes dynamic bodies
+    BMF_PHYS_DYNAMIC = 2,     // moved by forces, contacts and joints
+} bmf_phys_body_type;
+
+typedef struct bmf_phys_body_desc {
+    bmf_phys_body_type type;
+    bmf_v2 position;            // body origin, meters
+    f32 angle;                  // radians, counter-clockwise
+    bmf_v2 velocity;            // m/s
+    f32 angular_velocity;       // rad/s
+    f32 gravity_scale;          // default 1
+    f32 linear_damping;         // 1/s, >= 0
+    f32 angular_damping;        // 1/s, >= 0
+    b32 fixed_rotation;         // never rotates (infinite inertia)
+    b32 bullet;                 // also swept against moving bodies (every fast body is swept against static shapes)
+    u32 user_data;              // anything the game wants back (an entity index)
+} bmf_phys_body_desc;
+
+// Defaults: dynamic at the origin, at rest, gravity scale 1, no damping.
+static inline bmf_phys_body_desc bmf_phys_body_desc_default(void) {
+    bmf_phys_body_desc d = { BMF_PHYS_DYNAMIC, { 0.0f, 0.0f }, 0.0f, { 0.0f, 0.0f }, 0.0f, 1.0f, 0.0f, 0.0f, 0, 0, 0 };
+    return d;
+}
+
+// Creates a body (no shapes yet: a dynamic body without shapes has mass 1 and inertia 1 until
+// shapes with density are added). Returns its handle, or 0 when max_bodies are alive. O(1).
+bmf_handle bmf_phys_body_create(bmf_phys_world* world, const bmf_phys_body_desc* desc);
+// Destroys the body, its shapes and every joint attached to it. O(shapes + joints).
+void bmf_phys_body_destroy(bmf_phys_world* world, bmf_handle body);
+// 1 when `body` is alive in this world. O(1).
+b32 bmf_phys_body_valid(const bmf_phys_world* world, bmf_handle body);
+// Alive bodies and the i-th of them (0 <= i < count) in creation order, holes filled by the last
+// body: deterministic. O(1).
+i32 bmf_phys_body_count(const bmf_phys_world* world);
+bmf_handle bmf_phys_body_at(const bmf_phys_world* world, i32 i);
+
+// Body state (positions of the origin unless named otherwise). O(1) each.
+bmf_phys_body_type bmf_phys_body_type_of(const bmf_phys_world* world, bmf_handle body);
+bmf_v2 bmf_phys_body_position(const bmf_phys_world* world, bmf_handle body);        // origin
+f32 bmf_phys_body_angle(const bmf_phys_world* world, bmf_handle body);              // (-pi, pi]
+bmf_phys_transform bmf_phys_body_transform(const bmf_phys_world* world, bmf_handle body);
+bmf_v2 bmf_phys_body_world_center(const bmf_phys_world* world, bmf_handle body);    // center of mass
+bmf_v2 bmf_phys_body_velocity(const bmf_phys_world* world, bmf_handle body);        // of the center of mass
+f32 bmf_phys_body_angular_velocity(const bmf_phys_world* world, bmf_handle body);
+bmf_phys_mass_data bmf_phys_body_mass(const bmf_phys_world* world, bmf_handle body);  // center body-local
+u32 bmf_phys_body_user_data(const bmf_phys_world* world, bmf_handle body);
+
+// Teleports the body (origin and angle); velocities are kept. O(shapes of the body).
+void bmf_phys_body_set_transform(bmf_phys_world* world, bmf_handle body, bmf_v2 position, f32 angle);
+void bmf_phys_body_set_velocity(bmf_phys_world* world, bmf_handle body, bmf_v2 velocity);
+void bmf_phys_body_set_angular_velocity(bmf_phys_world* world, bmf_handle body, f32 angular_velocity);
+// Replaces the mass computed from the shapes (mass > 0, inertia >= 0 about `center`, body-local);
+// adding or removing shapes afterwards keeps the override. Dynamic bodies only.
+void bmf_phys_body_set_mass(bmf_phys_world* world, bmf_handle body, bmf_phys_mass_data mass);
+void bmf_phys_body_set_gravity_scale(bmf_phys_world* world, bmf_handle body, f32 scale);
+void bmf_phys_body_set_damping(bmf_phys_world* world, bmf_handle body, f32 linear, f32 angular);
+void bmf_phys_body_set_bullet(bmf_phys_world* world, bmf_handle body, b32 bullet);
+void bmf_phys_body_set_user_data(bmf_phys_world* world, bmf_handle body, u32 user_data);
+// Force (N) at the center of mass and torque (N m) for the next step only; impulses (N s, at a
+// world point) change the velocity at once. Dynamic bodies only (ignored otherwise).
+void bmf_phys_body_apply_force(bmf_phys_world* world, bmf_handle body, bmf_v2 force);
+void bmf_phys_body_apply_torque(bmf_phys_world* world, bmf_handle body, f32 torque);
+void bmf_phys_body_apply_impulse(bmf_phys_world* world, bmf_handle body, bmf_v2 impulse, bmf_v2 world_point);
+// Sleeping bodies are not simulated (no integration, contacts kept as they were). They wake with
+// their whole island when an awake body or a moving kinematic one touches it, and at once on any
+// change through this API (transform, velocities, mass, gravity scale, forces, impulses, their
+// shapes and joints, world gravity, a touching body destroyed or teleported). set_awake(0) puts a
+// dynamic body to sleep now (velocities zeroed); a touching awake body wakes it again. O(1).
+b32 bmf_phys_body_is_awake(const bmf_phys_world* world, bmf_handle body);
+void bmf_phys_body_set_awake(bmf_phys_world* world, bmf_handle body, b32 awake);
+// Awake dynamic bodies. O(bodies).
+i32 bmf_phys_awake_body_count(const bmf_phys_world* world);
+
+// ---------------------------------------------------------------- shapes
+// Collision filter: two shapes may touch when (a.category & b.mask) and (b.category & a.mask) are
+// both nonzero, except that equal nonzero groups decide alone: positive always touch, negative
+// never do.
+typedef struct bmf_phys_filter { u32 category, mask; i32 group; } bmf_phys_filter;
+
+typedef struct bmf_phys_shape_desc {
+    bmf_phys_geometry geometry;  // body-local; segments and chain segments on static bodies only
+    f32 density;                 // kg/m^2, >= 0; default 1
+    f32 friction;                // >= 0; default 0.6 (pairs: geometric mean)
+    f32 restitution;             // 0..1; default 0 (pairs: maximum)
+    bmf_phys_filter filter;      // default category 1, mask all, group 0
+    b32 sensor;                  // detects overlaps, never collides
+    u32 user_data;
+} bmf_phys_shape_desc;
+
+// Defaults: no geometry (set it), density 1, friction 0.6, restitution 0, category 1, mask all.
+static inline bmf_phys_shape_desc bmf_phys_shape_desc_default(void) {
+    bmf_phys_shape_desc d;
+    __builtin_memset(&d, 0, sizeof d);
+    d.density = 1.0f;
+    d.friction = 0.6f;
+    d.filter.category = 1u;
+    d.filter.mask = 0xFFFFFFFFu;
+    return d;
+}
+
+// Geometry builders for bmf_phys_shape_desc.geometry.
+static inline bmf_phys_geometry bmf_phys_geometry_circle(bmf_v2 center, f32 radius) {
+    bmf_phys_geometry g; __builtin_memset(&g, 0, sizeof g); g.type = BMF_PHYS_SHAPE_CIRCLE; g.circle.center = center; g.circle.radius = radius; return g;
+}
+static inline bmf_phys_geometry bmf_phys_geometry_capsule(bmf_v2 center1, bmf_v2 center2, f32 radius) {
+    bmf_phys_geometry g; __builtin_memset(&g, 0, sizeof g); g.type = BMF_PHYS_SHAPE_CAPSULE; g.capsule.center1 = center1; g.capsule.center2 = center2; g.capsule.radius = radius; return g;
+}
+static inline bmf_phys_geometry bmf_phys_geometry_polygon(bmf_phys_polygon polygon) {
+    bmf_phys_geometry g; __builtin_memset(&g, 0, sizeof g); g.type = BMF_PHYS_SHAPE_POLYGON; g.polygon = polygon; return g;
+}
+static inline bmf_phys_geometry bmf_phys_geometry_segment(bmf_v2 point1, bmf_v2 point2) {
+    bmf_phys_geometry g; __builtin_memset(&g, 0, sizeof g); g.type = BMF_PHYS_SHAPE_SEGMENT; g.segment.point1 = point1; g.segment.point2 = point2; return g;
+}
+
+// Adds a shape to a body and updates the body's mass (unless overridden). Returns the shape, or 0
+// when max_shapes are alive. O(shapes of the body).
+bmf_handle bmf_phys_shape_create(bmf_phys_world* world, bmf_handle body, const bmf_phys_shape_desc* desc);
+// Adds the segments of the chain through points[0..count) (count >= 2 open, >= 3 loop) to a
+// static body as chain-segment shapes with desc's material (desc's geometry is ignored). Returns
+// the number of shapes made (count - 1 open, count loop), or 0 when they do not all fit (then
+// none is made). O(count).
+i32 bmf_phys_chain_create(bmf_phys_world* world, bmf_handle body, const bmf_v2* points, i32 count, b32 loop, const bmf_phys_shape_desc* desc);
+void bmf_phys_shape_destroy(bmf_phys_world* world, bmf_handle shape);
+b32 bmf_phys_shape_valid(const bmf_phys_world* world, bmf_handle shape);
+bmf_handle bmf_phys_shape_body(const bmf_phys_world* world, bmf_handle shape);
+// The shapes of a body: count, and the i-th (newest first). O(shapes of the body).
+i32 bmf_phys_body_shape_count(const bmf_phys_world* world, bmf_handle body);
+bmf_handle bmf_phys_body_shape(const bmf_phys_world* world, bmf_handle body, i32 i);
+bmf_aabb bmf_phys_shape_aabb(const bmf_phys_world* world, bmf_handle shape);   // world space, as of the last step or change
+
+// The shape's description (geometry, density, friction, restitution, filter, sensor, user data).
+bmf_phys_shape_desc bmf_phys_shape_get(const bmf_phys_world* world, bmf_handle shape);
+// Changes everything but the geometry (ignored) and updates the body's mass. O(shapes of the body).
+void bmf_phys_shape_set(bmf_phys_world* world, bmf_handle shape, const bmf_phys_shape_desc* desc);
+
+// ---------------------------------------------------------------- joints
+// Soft constraints solved each substep after the contacts. Rigid = the world's joint_hertz; hertz > 0
+// = a spring. Revolute and weld angles are relative to the bodies' angles at creation.
+typedef enum bmf_phys_joint_type {
+    BMF_PHYS_JOINT_DISTANCE = 0,   // anchors `length` apart (rod, or spring); enable_limit: within
+                                   // [min_length, max_length], free between them when hertz is 0 (rope)
+    BMF_PHYS_JOINT_REVOLUTE = 1,   // anchors pinned, free rotation; limits, motor, spring (hertz)
+    BMF_PHYS_JOINT_WELD = 2,       // anchors and relative angle pinned
+    BMF_PHYS_JOINT_MOUSE = 3,      // pulls body_b's anchor to `target`, at most max_force (body_a may be 0)
+} bmf_phys_joint_type;
+
+typedef struct bmf_phys_joint_desc {
+    bmf_phys_joint_type type;
+    bmf_handle body_a, body_b;
+    bmf_v2 local_anchor_a, local_anchor_b;   // body-local
+    f32 length;                // distance: rest length (> 0)
+    f32 min_length, max_length;   // distance limits (enable_limit; 0 <= min_length <= max_length)
+    f32 hertz, damping_ratio;  // spring stiffness (0 = rigid) and damping
+    f32 lower_angle, upper_angle;   // revolute limits (enable_limit; lower <= upper, within [-pi, pi])
+    b32 enable_limit;
+    f32 motor_speed, max_motor_torque;   // revolute motor (enable_motor)
+    b32 enable_motor;
+    bmf_v2 target;             // mouse: world target
+    f32 max_force;             // mouse: N
+    b32 collide_connected;     // the two bodies still collide
+    u32 user_data;
+} bmf_phys_joint_desc;
+
+// Creates a joint between two live bodies (not the same). Returns it, or 0 when max_joints are
+// alive. O(1).
+bmf_handle bmf_phys_joint_create(bmf_phys_world* world, const bmf_phys_joint_desc* desc);
+void bmf_phys_joint_destroy(bmf_phys_world* world, bmf_handle joint);
+b32 bmf_phys_joint_valid(const bmf_phys_world* world, bmf_handle joint);
+bmf_phys_joint_desc bmf_phys_joint_get(const bmf_phys_world* world, bmf_handle joint);   // as created, target updated
+void bmf_phys_joint_set_target(bmf_phys_world* world, bmf_handle joint, bmf_v2 target);    // mouse joints
+
+// ---------------------------------------------------------------- contacts and events
+// Each step first updates the contacts: every broadphase pair (shapes whose boxes come within
+// the speculative distance, 0.02 m) is a contact; it touches while its manifold has points
+// (surfaces within 0.02 m; sensors: overlapping). The step's events, in contact order:
+typedef enum bmf_phys_event_type {
+    BMF_PHYS_EVENT_BEGIN_TOUCH = 0,   // shape_a and shape_b started touching
+    BMF_PHYS_EVENT_END_TOUCH = 1,     // stopped touching (also when one is destroyed: then at once)
+    BMF_PHYS_EVENT_HIT = 2,           // began touching at approach_speed >= hit_speed (after its BEGIN)
+    BMF_PHYS_EVENT_SENSOR_BEGIN = 3,  // shape_a is the sensor, shape_b entered it
+    BMF_PHYS_EVENT_SENSOR_END = 4,    // shape_b left sensor shape_a
+} bmf_phys_event_type;
+
+typedef struct bmf_phys_event {
+    bmf_phys_event_type type;
+    bmf_handle shape_a, shape_b;
+    bmf_v2 point, normal;   // touch and hit: the first contact point and the normal from shape_a to shape_b
+    f32 approach_speed;     // hit: m/s along the normal
+} bmf_phys_event;
+
+// Events since the start of the last step (at most 2 x max_contacts; more are dropped and
+// counted, see the protocol's phys.events_dropped). O(1).
+i32 bmf_phys_event_count(const bmf_phys_world* world);
+bmf_phys_event bmf_phys_event_at(const bmf_phys_world* world, i32 i);
+// Touching contacts after the last step (sensors not counted). O(contacts).
+i32 bmf_phys_contact_count(const bmf_phys_world* world);
+
+// ---------------------------------------------------------------- queries
+// Read-only questions about the world as the last step left it (or as created since), allowed in
+// tick and draw. A query takes a filter tested against each shape's filter like a shape pair
+// (bmf_phys_query_filter_all() sees everything). Results are written to the caller's array in a
+// deterministic order (by fraction, then shape slot; overlaps by shape slot), at most `capacity`
+// of them (the first in that order); the return value is the total number of matches. Each scans
+// every live shape (box test first): O(shapes + matches x capacity).
+typedef struct bmf_phys_query_hit {
+    bmf_handle shape, body;
+    bmf_v2 point;      // world: where the ray or the cast shape first touches the shape
+    bmf_v2 normal;     // world unit normal of the hit shape's surface there, toward the caster
+    f32 fraction;      // of the translation, 0..1
+} bmf_phys_query_hit;
+
+// A query filter that passes every shape whose own mask is not 0.
+static inline bmf_phys_filter bmf_phys_query_filter_all(void) { bmf_phys_filter f = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0 }; return f; }
+
+// Shapes the segment origin -> origin + translation enters (sensors skipped). A ray starting inside
+// a shape does not hit it; chain segments are hit only from their solid side. Exact (analytic).
+i32 bmf_phys_raycast(const bmf_phys_world* world, bmf_v2 origin, bmf_v2 translation, bmf_phys_filter filter,
+                     bmf_phys_query_hit* hits, i32 capacity);
+// The first hit of bmf_phys_raycast (1 when there is one, else 0 and *hit untouched).
+b32 bmf_phys_raycast_closest(const bmf_phys_world* world, bmf_v2 origin, bmf_v2 translation, bmf_phys_filter filter, bmf_phys_query_hit* hit);
+// Shapes the geometry, placed by `transform` and moved by `translation` (no rotation), touches
+// (sensors skipped; chain segments only from their solid side). A shape it already touches at the
+// start is a hit at fraction 0. Conservative advancement: a hit is never past the contact and the
+// surfaces are within BMF_PHYS_LINEAR_SLOP / 4 of each other at its fraction.
+i32 bmf_phys_cast_shape(const bmf_phys_world* world, const bmf_phys_geometry* geometry, bmf_phys_transform transform, bmf_v2 translation,
+                        bmf_phys_filter filter, bmf_phys_query_hit* hits, i32 capacity);
+// Shapes containing the point (on the surface counts; sensors included).
+i32 bmf_phys_overlap_point(const bmf_phys_world* world, bmf_v2 point, bmf_phys_filter filter, bmf_handle* shapes, i32 capacity);
+// Shapes whose bounding boxes overlap `box` (boxes only, not exact geometry; sensors included).
+i32 bmf_phys_overlap_aabb(const bmf_phys_world* world, bmf_aabb box, bmf_phys_filter filter, bmf_handle* shapes, i32 capacity);
+
+// ---------------------------------------------------------------- debug draw
+// What bmf_phys_debug_draw shows (bits; BMF_PHYS_DRAW_ALL is every one).
+enum {
+    BMF_PHYS_DRAW_SHAPES = 1u << 0,     // outlines by body state: static grey, kinematic blue, dynamic green
+                                        // (asleep darker, bullets orange), sensors yellow
+    BMF_PHYS_DRAW_AABBS = 1u << 1,      // shape boxes, magenta
+    BMF_PHYS_DRAW_CONTACTS = 1u << 2,   // touching contact points, red
+    BMF_PHYS_DRAW_NORMALS = 1u << 3,    // contact normals, white
+    BMF_PHYS_DRAW_JOINTS = 1u << 4,     // joint anchors and links, cyan
+    BMF_PHYS_DRAW_ALL = 0x1Fu,
+};
+// Draws the world on `layer` through the draw calls of this header, in meters (the layer's
+// current camera), lines `line_width` meters wide (e.g. 1.5 / camera pixels_per_unit). From the
+// draw callback. O(shapes + contacts + joints) shapes submitted.
+void bmf_phys_debug_draw(const bmf_phys_world* world, i32 layer, u32 flags, f32 line_width);
+
+// ================================================================================================
 // The game model (SPEC §8, D-20, D-21, D-22)
 // ================================================================================================
 // A game is a C module that includes only this header and defines bmf_game(), which returns a
@@ -1414,7 +1879,11 @@ typedef enum bmf_field_type {
     BMF_T_U8 = 9,
     BMF_T_HANDLE = 10,   // bmf_handle (u32)
     BMF_T_RNG = 11,      // bmf_rng (two u64: state, inc), e.g. the game's random number generator
-    BMF_T_COUNT = 12,
+    BMF_T_PHYS = 12,     // a physics world (the `world` of a BMF_PHYS_DECL field), count 1: read-only paths
+                         // name.body_count, name.body[i] (i-th live body), name.body[i].position (also
+                         // angle, velocity, angular_velocity, mass, type, handle, user_data), the same
+                         // for name.shape[i] (body, type, aabb, friction, restitution, sensor, ...)
+    BMF_T_COUNT = 13,
 } bmf_field_type;
 
 // One reflected field of the state block. `count` > 1 makes it an array; `count_field` then may
@@ -1482,5 +1951,223 @@ BMF_EXPORT const bmf_game_desc* bmf_game(void);
 // Only in init and tick. At most BMF_CORE_MAX_SFX_PER_TICK per tick; more are dropped and
 // counted. O(1). Allowed in tick (it is meant for tick).
 void bmf_sfx_play(bmf_ctx* cx, u32 sound, f32 volume, f32 pan);
+
+// ---------------------------------------------------------------- procedural sounds (SPEC §14.2)
+// A sound can be data instead of a .wav: a bmf_sfx_desc in physical units (seconds, Hz, octaves,
+// semitones). bmf_sfx_bind bakes it once, in init, into 16-bit mono 48 kHz samples and binds them
+// to a sound id, which bmf_sfx_play then plays like an asset sound. Start from a preset and change
+// fields:
+//   bmf_sfx_desc coin = bmf_sfx_preset(BMF_SFX_PRESET_COIN);
+//   coin.frequency *= 1.5f;
+//   bmf_sfx_bind(cx, GAME_SOUND_COIN, &coin);       // in init; GAME_SOUND_COIN >= BMF_ASSET_COUNT
+//   bmf_sfx_play(cx, GAME_SOUND_COIN, 1.0f, 0.0f);   // in tick
+// Each output frame: pitch (frequency, slide, jump, vibrato; restarted every `repeat`) ->
+// oscillator (4x oversampled) -> resonant low-pass -> high-pass -> envelope * gain -> clamp.
+// Baking is deterministic (the same desc gives the same samples on every target), but sound is
+// presentation: none of it is in the state.
+
+typedef enum bmf_sfx_wave {
+    BMF_SFX_WAVE_SQUARE = 0,     // +1 for `duty` of each cycle, -1 for the rest
+    BMF_SFX_WAVE_SAW = 1,        // rising ramp -1..1
+    BMF_SFX_WAVE_SINE = 2,
+    BMF_SFX_WAVE_TRIANGLE = 3,
+    BMF_SFX_WAVE_NOISE = 4,      // a new random value every half cycle: `frequency` sets the color
+    BMF_SFX_WAVE_COUNT = 5,
+} bmf_sfx_wave;
+
+// Every field is checked by bmf_sfx_bind (BMF_ASSERT with the field name). 0 turns optional
+// effects off, so a zero-filled desc plus wave, gain, frequency and an envelope is a plain tone.
+typedef struct bmf_sfx_desc {
+    bmf_sfx_wave wave;
+    f32 gain;                // peak level 0..1
+    // Envelope, seconds (each 0..5): level 0 -> 1 (attack) -> sustain_level (decay), held
+    // (sustain), -> 0 (release, reaching 0 on the last frame). The sound lasts their sum (> 0).
+    f32 attack;
+    f32 decay;
+    f32 sustain_level;       // 0..1
+    f32 sustain;
+    f32 release;
+    // Pitch. The frequency at time t (seconds since the start or the last repeat) is
+    // frequency * 2^(slide t + delta_slide t^2 / 2 + jump / 12 once t >= jump_time
+    //               + vibrato_depth / 12 * sin(2 pi vibrato_rate t_total)), clamped to 20..20000 Hz.
+    f32 frequency;           // Hz, 20..20000
+    f32 slide;               // octaves per second (negative falls), -50..50
+    f32 delta_slide;         // octaves per second^2, -500..500
+    f32 jump;                // semitones, -48..48 (0 = off): one step, like a two-note arpeggio
+    f32 jump_time;           // seconds, 0..5
+    f32 vibrato_depth;       // semitones peak, 0..12
+    f32 vibrato_rate;        // Hz, 0..100
+    // Square duty (fraction of the cycle at +1), clamped to 0.01..0.99 as it sweeps.
+    f32 duty;                // 0..1 (0 means 0.5)
+    f32 duty_sweep;          // per second, -10..10
+    // Filters. Cutoffs sweep as cutoff * 2^(sweep t_total), clamped to 20..20000 Hz.
+    f32 lowpass;             // Hz (0 = off), 0..20000
+    f32 lowpass_sweep;       // octaves per second, -50..50
+    f32 lowpass_resonance;   // 0..0.95 (peak at the cutoff)
+    f32 highpass;            // Hz (0 = off), 0..20000
+    f32 highpass_sweep;      // octaves per second, -50..50
+    // Repeat: every `repeat` seconds the pitch (slide, jump) and the duty restart; the envelope,
+    // vibrato, filters and the oscillator phase do not (no click at the restart). 0 = off; else 0.01..5.
+    f32 repeat;
+    u32 seed;                // noise sequence (any value)
+} bmf_sfx_desc;
+
+typedef enum bmf_sfx_preset_id {
+    BMF_SFX_PRESET_JUMP = 0,
+    BMF_SFX_PRESET_COIN = 1,
+    BMF_SFX_PRESET_HIT = 2,
+    BMF_SFX_PRESET_EXPLOSION = 3,
+    BMF_SFX_PRESET_POWER_UP = 4,
+    BMF_SFX_PRESET_BLIP = 5,
+    BMF_SFX_PRESET_LASER = 6,
+    BMF_SFX_PRESET_BOUNCE = 7,
+    BMF_SFX_PRESET_COUNT = 8,
+} bmf_sfx_preset_id;
+
+// A starting point for a common game sound. Asserts a valid id. O(1).
+bmf_sfx_desc bmf_sfx_preset(bmf_sfx_preset_id id);
+// Lowercase name of the preset ("jump", "power_up", ...). Asserts a valid id. O(1).
+const char* bmf_sfx_preset_name(bmf_sfx_preset_id id);
+
+enum { BMF_SFX_MAX_SOUNDS = 1024 };   // sound ids are 0..1023 (asset sounds and bound ones)
+
+// Bakes `desc` into mono 16-bit 48 kHz samples on cx->level and binds them to sound id `sound`, so
+// bmf_sfx_play(cx, sound, ...) plays them. `sound` is 1..BMF_SFX_MAX_SOUNDS-1 and must not be an
+// asset sound id: use ids from BMF_ASSET_COUNT up (assets.h; any id >= 1 without assets). Binding an
+// id that already holds a bound sound replaces it. Every desc field is checked (BMF_ASSERT naming
+// it, ranges above); an asset id asserts, and a game.pak whose sound ids include a bound id fails
+// to load (pak_invalid). Only in init (load time): the samples live on cx->level, so a game that
+// resets that arena must bind again (a reset reload runs init, which does). Returns the frame
+// count (the envelope's length * 48000). O(frames): about 3.3 ms per second of sound (release).
+i32 bmf_sfx_bind(bmf_ctx* cx, u32 sound, const bmf_sfx_desc* desc);
+
+// ---------------------------------------------------------------- sprites (SPEC §14.3)
+// A sprite is an image drawn by id: a texture asset of the game's pak (assets.h,
+// BMF_ASSET_TEX_<NAME>), or a texture the game generates in init (below, ids from
+// BMF_TEX_GEN_ID_BASE). Both live in atlas pages with a 1-pixel extruded edge, so bilinear
+// filtering never pulls in a neighbour.
+
+// Draws `sprite` as a textured quad from the draw callback: `center`, full `size` and `rotation`
+// (radians, CCW) in the layer's camera space, as bmf_draw_rect; the image's top row is at the
+// top of the quad (y up or down). `tint` multiplies the texels (0xFFFFFFFF = unchanged; alpha
+// fades). Sprites and shapes in one layer are batched by texture, so their overlap order there
+// is not call order: use layers. An id that is no sprite asserts. O(1).
+void bmf_draw_sprite(i32 layer, u32 sprite, bmf_v2 center, bmf_v2 size, f32 rotation, bmf_color tint);
+
+// The sprite's size in pixels (its image), e.g. for its aspect ratio; (0, 0) when `sprite` is
+// no sprite. O(1).
+bmf_v2 bmf_sprite_size(u32 sprite);
+
+// ---------------------------------------------------------------- generated textures
+// Textures can be made in code, in init (load time): paint an image on an arena with noise,
+// gradients and shapes, each composited over what is there (an opaque operation replaces), then
+// add it under an id; draw it with bmf_draw_sprite from the first frame on. The engine packs the
+// images into atlas pages after init. Deterministic (same calls, same pixels on every target),
+// but presentation only: never part of the state.
+//   bmf_tex_image star = bmf_tex_gen_image(cx->frame, 64, 64, 0);
+//   bmf_tex_shape_desc shape = { .kind = BMF_TEX_SHAPE_STAR, .center = { 32, 32 }, .radius = 30,
+//                                .inner_radius = 12, .points = 5, .fill = 0xFFD040FFu };
+//   bmf_tex_gen_shape(&star, &shape);
+//   bmf_tex_gen_atlas_add(GAME_TEX_STAR, &star);       // in init; GAME_TEX_STAR = BMF_TEX_GEN_ID_BASE + 0
+//   bmf_draw_sprite(1, GAME_TEX_STAR, pos, bmf_v2_make(1, 1), 0, 0xFFFFFFFFu);   // in draw
+enum {
+    BMF_TEX_GEN_ID_BASE = 0x00020000,   // generated sprite ids: BASE .. BASE + MAX_TEXTURES - 1 (never asset ids)
+    BMF_TEX_GEN_MAX_TEXTURES = 1024,
+    BMF_TEX_GEN_MAX_SIZE = 4096,        // image width or height
+};
+
+// An RGBA8 image, straight (not premultiplied) alpha, 4 bytes per pixel, rows top to bottom.
+typedef struct bmf_tex_image {
+    u8* pixels;
+    i32 width, height;
+} bmf_tex_image;
+
+// A width x height image (each 1..BMF_TEX_GEN_MAX_SIZE) on `arena`, every pixel `fill`
+// (0 = transparent). O(width * height).
+bmf_tex_image bmf_tex_gen_image(bmf_arena* arena, i32 width, i32 height, bmf_color fill);
+
+// ---------------------------------------------------------------- noise
+typedef enum bmf_tex_noise_kind {
+    BMF_TEX_NOISE_VALUE = 0,      // random values at lattice points, smoothly interpolated (blocky)
+    BMF_TEX_NOISE_GRADIENT = 1,   // random gradients at lattice points (Perlin-style, smoother)
+    BMF_TEX_NOISE_KIND_COUNT = 2,
+} bmf_tex_noise_kind;
+
+// One octave of noise at (x, y) in lattice cells, 0..1 (value noise covers it; gradient noise
+// stays near 0.5 and rarely leaves 0.15..0.85). `period_x`, `period_y` > 0 repeat the lattice
+// every that many cells (tileable); 0 does not repeat. Deterministic, allowed in tick. O(1).
+f32 bmf_tex_gen_noise_sample(bmf_tex_noise_kind kind, u64 seed, f32 x, f32 y, i32 period_x, i32 period_y);
+
+typedef struct bmf_tex_noise_desc {
+    bmf_tex_noise_kind kind;
+    u64 seed;
+    f32 frequency;     // lattice cells across the image width (and height, scaled by its aspect), 0.5..1024
+    i32 octaves;       // 1..12: fBm sum of octaves, each at `lacunarity` x the frequency and `gain` x the amplitude
+    f32 lacunarity;    // 1..4 (0 means 2)
+    f32 gain;          // 0..1 (0 means 0.5)
+    b32 tile;          // repeat seamlessly across the image edges: frequency (per axis) and lacunarity must be whole numbers
+    bmf_color low;     // color at noise 0
+    bmf_color high;    // color at noise 1 (the fBm sum is normalized to 0..1 by its total amplitude)
+} bmf_tex_noise_desc;
+
+// Paints fBm noise over the whole image, mapped from `low` to `high` (per channel, alpha too),
+// composited over the pixels. O(width * height * octaves).
+void bmf_tex_gen_noise(bmf_tex_image* image, const bmf_tex_noise_desc* desc);
+
+// ---------------------------------------------------------------- gradients
+typedef enum bmf_tex_gradient_kind {
+    BMF_TEX_GRADIENT_LINEAR = 0,   // color by the position along from -> to (clamped beyond the ends)
+    BMF_TEX_GRADIENT_RADIAL = 1,   // color by the distance from `from`, reaching `to_color` at |to - from|
+    BMF_TEX_GRADIENT_KIND_COUNT = 2,
+} bmf_tex_gradient_kind;
+
+typedef struct bmf_tex_gradient_desc {
+    bmf_tex_gradient_kind kind;
+    bmf_v2 from, to;       // pixels (0,0 = the image's top-left corner); from != to
+    bmf_color from_color, to_color;
+} bmf_tex_gradient_desc;
+
+// Paints the gradient over the whole image (sampled at pixel centers), composited over the
+// pixels. O(width * height).
+void bmf_tex_gen_gradient(bmf_tex_image* image, const bmf_tex_gradient_desc* desc);
+
+// ---------------------------------------------------------------- shapes
+typedef enum bmf_tex_shape_kind {
+    BMF_TEX_SHAPE_CIRCLE = 0,    // `radius`
+    BMF_TEX_SHAPE_RECT = 1,      // `size` (full width, height), `corner` radius, `rotation`
+    BMF_TEX_SHAPE_STAR = 2,      // `points` tips at `radius`, notches at `inner_radius`, `rotation`
+    BMF_TEX_SHAPE_POLYGON = 3,   // regular, `points` sides, corners at `radius`, `rotation`
+    BMF_TEX_SHAPE_KIND_COUNT = 4,
+} bmf_tex_shape_kind;
+
+// Every length is in pixels. A star's first tip and a polygon's first corner point up (-y) when
+// `rotation` is 0; positive rotation turns clockwise on screen (y down).
+typedef struct bmf_tex_shape_desc {
+    bmf_tex_shape_kind kind;
+    bmf_v2 center;          // pixels (0,0 = the image's top-left corner)
+    f32 radius;             // CIRCLE, STAR, POLYGON: > 0
+    f32 inner_radius;       // STAR: 0 < inner_radius < radius
+    i32 points;             // STAR: 2..32 tips; POLYGON: 3..64 sides
+    bmf_v2 size;            // RECT: full size, each > 0
+    f32 corner;             // RECT: 0..half the shorter side (larger is clamped)
+    f32 rotation;           // radians, RECT, STAR, POLYGON
+    bmf_color fill;         // inside the outline (0 = none)
+    bmf_color outline;      // a band `outline_width` wide just inside the edge
+    f32 outline_width;      // 0 = no outline, else > 0
+    f32 softness;           // extra edge blur in pixels, 0..64 (0 = a 1-pixel anti-aliased edge, as draw2d)
+} bmf_tex_shape_desc;
+
+// Rasterizes the shape from its signed distance at each pixel center (coverage
+// clamp(0.5 - d / (1 + softness), 0, 1), as draw2d's shapes), composited over the pixels. Only
+// pixels near the shape are touched. O(covered pixels * points).
+void bmf_tex_gen_shape(bmf_tex_image* image, const bmf_tex_shape_desc* desc);
+
+// Only in init. Copies `image` into the atlas as sprite `id` (BMF_TEX_GEN_ID_BASE .. + MAX_TEXTURES - 1, not used
+// yet in this batch). Bottom-left skyline placement in the first page with room, in call order,
+// so the same calls give the same atlas. Returns 0 when it cannot be placed (larger than a page
+// with its border, or BMF_TEX_GEN_MAX_PAGES pages full); the atlas is unchanged then.
+// O(pages * segments^2 + width * height).
+b32 bmf_tex_gen_atlas_add(u32 id, const bmf_tex_image* image);
+
 
 #endif // BMF_H

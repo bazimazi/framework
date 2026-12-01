@@ -16,6 +16,9 @@
 //                                              bytes [offset, offset+length). Loads that replace
 //                                              the state and tick (`replay`, `snap load`, a hot
 //                                              reload) restart the session recording instead
+//       0x04 path_length:u16 value_length:u16 path value   an expectation (protocol `expect`,
+//                                              version 2, task 1B-63): between ticks, field PATH
+//                                              had the value text VALUE (as `get` prints it)
 //   checkpoints       checkpoint_count x (tick:i64, state_hash:u64, field_hash:u64 x field_count)
 //                     at the start, every checkpoint_interval ticks and at the end. state_hash is
 //                     bmf_core_state_hash; field_hash[i] hashes field i's bytes (full capacity).
@@ -29,7 +32,14 @@
 // as possible, every checkpoint checked, exit code 0 on match, 1 on a mismatch), and the protocol's
 // `replay PATH` (the following `step`s take their input from the file).
 //
-// Verification: at every checkpoint the player compares the state hash. On a mismatch it reports
+// Versions: 2 adds record 0x04; version 1 files (no 0x04 records) still play.
+//
+// Verification: at every expectation record the player compares the field's value text and stops
+// at the first difference (the tick is the ticks completed, as in `expect`'s recording):
+//   {"event":"replay","verify":"expect_failed","tick":T,"path":P,"expected":E,"actual":A}
+// (E and A are the value texts as JSON strings; A is the error detail when the path no longer
+// resolves). Without --verify expectations are skipped.
+// At every checkpoint the player compares the state hash. On a mismatch it reports
 // the checkpoint tick, the last checkpoint that matched, both hashes, and the reflected fields
 // whose hashes differ, with their replayed values and their values in the snapshot the player took
 // at the last matching checkpoint:
@@ -47,11 +57,13 @@
 #include "../bmf.h"
 
 enum {
-    BMF_REPLAY_VERSION = 1,
+    BMF_REPLAY_VERSION = 2,                      // written; 1..2 are read (1 has no expectation records)
     BMF_REPLAY_CHECKPOINT_INTERVAL = 60,         // ticks
     BMF_REPLAY_STREAM_RESERVE = 256 << 20,       // bytes of record stream per recorder (about 50 days of idle 60 Hz input)
     BMF_REPLAY_CHECKPOINT_RESERVE = 64 << 20,    // bytes of checkpoints per recorder
     BMF_REPLAY_MAX_DIFF_FIELDS = 16,             // fields listed in a mismatch report
+    BMF_REPLAY_EXPECT_PATH_MAX = 255,            // bytes of an expectation's path
+    BMF_REPLAY_EXPECT_VALUE_MAX = 4096,          // bytes of an expectation's value text
 };
 
 typedef struct bmf_replay_header {
@@ -104,6 +116,11 @@ void bmf_replay_after_tick(void);
 // The state was written between ticks (bytes [offset, offset + size) of the state block):
 // recorders store the bytes as a state record. O(size).
 void bmf_replay_note_state_write(i32 offset, i32 size);
+// Field `path` has the value text `value` now (protocol `expect`, checked by the caller): recorders
+// store an expectation record that --verify checks at the same point. Paths over
+// BMF_REPLAY_EXPECT_PATH_MAX or values over BMF_REPLAY_EXPECT_VALUE_MAX bytes are not recorded
+// (returns 0; the caller reports it). O(path + value).
+b32 bmf_replay_note_expect(bmf_str path, bmf_str value);
 // The state block or tick was replaced between ticks (hot reload, `snap load`): a playing replay
 // stops with {"event":"replay","state":"stopped","reason":REASON}, an explicit recording is marked
 // broken with the message `broken` (record stop reports it), and the session recording starts
@@ -137,7 +154,7 @@ i32 bmf_replay_arenas(const bmf_arena** out, const char** names, i32 capacity);
 
 // ---------------------------------------------------------------- playing
 // Reads the header of `path` (for --replay: the seed and tick rate the run must start with).
-// BMF_ERR_NOT_FOUND / BMF_ERR_INVALID (not a .bmfr of this version). O(1).
+// BMF_ERR_NOT_FOUND / BMF_ERR_INVALID (not a .bmfr of version 1..BMF_REPLAY_VERSION). O(1).
 bmf_err bmf_replay_peek(const char* path, bmf_replay_header* out, char* error, i32 error_capacity);
 // Starts playing `path` on the running game: checks that the game name, state size, layout hash,
 // field count and tick rate match, loads the start state and start tick (bmf_core_load_state) and

@@ -113,6 +113,7 @@ static void test_builtins_float_use(bmf_test* t) {   // links _fltused
 static void test_builtins_assert_crashes(bmf_test* t) {
     volatile i32 zero = 0;
     BMF_ASSERT(zero == 1);
+    (void)zero;   // release builds compile the assert out
     bmf_check(t, 0, __FILE__, __LINE__, "BMF_ASSERT did not stop the process");
 }
 

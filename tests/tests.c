@@ -11,6 +11,7 @@
 #include "test_base_string.c"
 #include "test_platform.c"
 #include "test_platform_window.c"
+#include "test_platform_audio.c"
 #include "test_gpu.c"
 #include "test_gpu_d3d11.c"
 #include "test_draw2d.c"
@@ -20,6 +21,14 @@
 #include "test_reflect.c"
 #include "test_protocol.c"
 #include "test_png.c"
+#include "test_inflate.c"
+#include "test_png_decode.c"
+#include "test_wav.c"
+#include "test_bake.c"
+#include "test_asset.c"
+#include "test_texgen.c"
+#include "test_serve.c"
+#include "test_webgpu.c"
 #include "test_shot.c"
 #include "test_replay.c"
 #include "test_snap.c"
@@ -27,6 +36,19 @@
 #include "test_profile.c"
 #include "test_golden.c"
 #include "test_perf.c"
+#include "physics/test_phys_geom.c"
+#include "physics/test_phys_manifold.c"
+#include "physics/test_phys_world.c"
+#include "physics/test_phys_broad.c"
+#include "physics/test_phys_contact.c"
+#include "physics/test_phys_solver.c"
+#include "physics/test_phys_joint.c"
+#include "physics/test_phys_toi.c"
+#include "physics/test_phys_query.c"
+#include "physics/test_phys_island.c"
+#include "test_job.c"
+#include "audio/test_mixer.c"
+#include "audio/test_synth.c"
 
 static const bmf_test_entry TESTS[] = {
     { "runner.check_records_location", test_runner_check_records_location, 0 },
@@ -116,6 +138,10 @@ static const bmf_test_entry TESTS[] = {
     { "platform.gamepad_dead_zone",           test_platform_gamepad_dead_zone,        0 },
     { "platform.event_queue",                 test_platform_event_queue,              0 },
     { "platform.window_messages",             test_platform_window_messages,          0 },
+    { "platform.audio.convert",               test_platform_audio_convert,            0 },
+    { "platform.audio.underrun_rule",         test_platform_audio_underrun_rule,      0 },
+    { "platform.audio.null_device",           test_platform_audio_null_device,        0 },
+    { "platform.audio.device",                test_platform_audio_device,             0 },
 
     { "gpu.null_lifecycle",                   test_gpu_null_lifecycle,                0 },
     { "gpu.null_api_usage",                   test_gpu_null_api_usage,                0 },
@@ -164,6 +190,7 @@ static const bmf_test_entry TESTS[] = {
     { "input.axis_normalization",             test_input_axis_normalization,          0 },
     { "input.bindings",                       test_input_bindings,                    0 },
     { "input.pointers",                       test_input_pointers,                    0 },
+    { "input.touch_controls",                 test_input_touch_controls,              0 },
     { "input.injection",                      test_input_injection,                   0 },
     { "input.text",                           test_input_text,                        0 },
 
@@ -172,6 +199,9 @@ static const bmf_test_entry TESTS[] = {
     { "core.start_init",                      test_core_start_init,                   0 },
     { "core.fixed_step",                      test_core_fixed_step,                   0 },
     { "core.tick_input_events",               test_core_tick_input_events,            0 },
+    { "core.sfx_to_mixer",                    test_core_sfx_to_mixer,                 0 },
+    { "core.sfx_bind",                        test_core_sfx_bind,                     0 },
+    { "core.sfx_bind_asset_id",               test_core_sfx_bind_asset_id,            1 },
     { "core.swap",                            test_core_swap,                         0 },
     { "core.frame_null",                      test_core_frame_null,                   0 },
     { "core.frame_d3d11",                     test_core_frame_d3d11,                  0 },
@@ -189,11 +219,45 @@ static const bmf_test_entry TESTS[] = {
 
     { "protocol.commands",                    test_protocol_commands,                 0 },
     { "protocol.large_response",              test_protocol_large_response,           0 },
+    { "protocol.phys_query",                  test_protocol_phys_query,               0 },
+    { "protocol.phys_draw",                   test_protocol_phys_draw,                0 },
+    { "protocol.audio",                       test_protocol_audio,                    0 },
     { "protocol.process",                     test_protocol_process,                  0 },
 
     { "png.roundtrip",                        test_png_roundtrip,                     0 },
     { "png.reference",                        test_png_reference,                     0 },
     { "png.errors",                           test_png_errors,                        0 },
+    { "inflate.zlib_vectors",                 test_inflate_zlib_vectors,              0 },
+    { "inflate.roundtrip",                    test_inflate_roundtrip,                 0 },
+    { "inflate.errors",                       test_inflate_errors,                    0 },
+    { "inflate.fuzz",                         test_inflate_fuzz,                      0 },
+    { "inflate.throughput",                   test_inflate_throughput,                0 },
+    { "png.decode_vectors",                   test_png_decode_vectors,                0 },
+    { "png.decode_corpus",                    test_png_decode_corpus,                 0 },
+    { "png.decode_errors",                    test_png_decode_errors,                 0 },
+    { "png.fuzz",                             test_png_fuzz,                          0 },
+    { "png.decode_throughput",                test_png_decode_throughput,             0 },
+    { "wav.formats",                          test_wav_formats,                       0 },
+    { "wav.resample",                         test_wav_resample,                      0 },
+    { "wav.errors",                           test_wav_errors,                        0 },
+    { "wav.fuzz",                             test_wav_fuzz,                          0 },
+    { "wav.throughput",                       test_wav_throughput,                    0 },
+    { "asset.skyline",                        test_asset_skyline,                     0 },
+    { "platform.dir_list",                    test_platform_dir_list,                 0 },
+    { "bake.names",                           test_bake_names,                        0 },
+    { "bake.fixture",                         test_bake_fixture,                      0 },
+    { "bake.errors",                          test_bake_errors,                       0 },
+    { "asset.load",                           test_asset_load,                        0 },
+    { "asset.corrupt",                        test_asset_corrupt,                     0 },
+    { "asset.fuzz",                           test_asset_fuzz,                        0 },
+    { "asset.texgen_noise",                   test_texgen_noise,                      0 },
+    { "asset.texgen_shapes",                  test_texgen_shapes,                     0 },
+    { "asset.texgen_atlas",                   test_texgen_atlas,                      0 },
+    { "asset.texgen_d3d11",                   test_texgen_d3d11,                      0 },
+    { "serve.sha1_base64",                    test_serve_sha1_base64,                 0 },
+    { "serve.websocket_frames",               test_serve_websocket_frames,            0 },
+    { "serve.http",                           test_serve_http,                        0 },
+    { "webgpu.goldens",                       test_webgpu_goldens,                    0 },
 
     { "shot.diff",                            test_shot_diff,                         0 },
     { "shot.size_flag",                       test_shot_size_flag,                    0 },
@@ -208,6 +272,7 @@ static const bmf_test_entry TESTS[] = {
     { "replay.roundtrip",                     test_replay_roundtrip,                  0 },
     { "replay.mutated",                       test_replay_mutated,                    0 },
     { "replay.session",                       test_replay_session,                    0 },
+    { "replay.expect",                        test_replay_expect,                     0 },
     { "replay.errors",                        test_replay_errors,                     0 },
 
     { "crash.null_write",                     test_crash_null_write,                  0 },
@@ -228,4 +293,75 @@ static const bmf_test_entry TESTS[] = {
     { "golden.update_names",                  test_golden_update_names,               0 },
     { "perf.budget_parse",                    test_perf_budget_parse,                 0 },
     { "perf.check",                           test_perf_check,                        0 },
+
+    { "physics.geom.hull_basic",              test_phys_hull_basic,                   0 },
+    { "physics.geom.hull_degenerate",         test_phys_hull_degenerate,              0 },
+    { "physics.geom.hull_random",             test_phys_hull_random,                  0 },
+    { "physics.geom.polygon_make",            test_phys_polygon_make,                 0 },
+    { "physics.geom.mass_analytic",           test_phys_mass_analytic,                0 },
+    { "physics.geom.aabb",                    test_phys_aabb,                         0 },
+    { "physics.geom.transform",               test_phys_transform,                    0 },
+    { "physics.geom.chain_segment",           test_phys_chain_segment,                0 },
+    { "physics.manifold.pairs",               test_phys_manifold_pairs,               0 },
+    { "physics.manifold.feature_ids",         test_phys_manifold_feature_ids,         0 },
+    { "physics.manifold.random_vs_gjk",       test_phys_manifold_random,              0 },
+    { "physics.manifold.chain_sweep",         test_phys_chain_sweep,                  0 },
+    { "physics.world.layout",                 test_phys_world_layout,                 0 },
+    { "physics.world.bodies_shapes",          test_phys_world_bodies_shapes,          0 },
+    { "physics.world.churn",                  test_phys_world_churn,                  0 },
+    { "physics.world.relocate",               test_phys_world_relocate,               0 },
+    { "physics.world.integrate",              test_phys_world_integrate,              0 },
+    { "physics.world.reflect",                test_phys_world_reflect,                0 },
+    { "physics.world.wrong_size_asserts",     test_phys_world_wrong_size_asserts,     1 },
+    { "physics.world.stale_handle_asserts",   test_phys_world_stale_handle_asserts,   1 },
+    { "physics.broad.reference",              test_phys_broad_reference,              0 },
+    { "physics.broad.deterministic",          test_phys_broad_deterministic,          0 },
+    { "physics.broad.circles_2k",             test_phys_broad_circles_2k,             0 },
+    { "physics.contact.touch_sequence",       test_phys_contact_touch_sequence,       0 },
+    { "physics.contact.warm_start",           test_phys_contact_warm_start,           0 },
+    { "physics.contact.sensors_and_rules",    test_phys_contact_sensors_and_rules,    0 },
+    { "physics.contact.overflow",             test_phys_contact_overflow,             0 },
+    { "physics.solver.box_stack",             test_phys_solver_box_stack,             0 },
+    { "physics.solver.circle_pile",           test_phys_solver_circle_pile,           0 },
+    { "physics.solver.restitution",           test_phys_solver_restitution,           0 },
+    { "physics.solver.restitution_touching",  test_phys_solver_restitution_touching,  0 },
+    { "physics.solver.push_out",              test_phys_solver_push_out,              0 },
+    { "physics.solver.friction_slope",        test_phys_solver_friction_slope,        0 },
+    { "physics.solver.deterministic",         test_phys_solver_deterministic,         0 },
+    { "physics.joint.pendulum",               test_phys_joint_pendulum,               0 },
+    { "physics.joint.chain",                  test_phys_joint_chain,                  0 },
+    { "physics.joint.ragdoll",                test_phys_joint_ragdoll,                0 },
+    { "physics.joint.motor",                  test_phys_joint_motor,                  0 },
+    { "physics.joint.distance",               test_phys_joint_distance,               0 },
+    { "physics.joint.weld",                   test_phys_joint_weld,                   0 },
+    { "physics.joint.mouse",                  test_phys_joint_mouse,                  0 },
+    { "physics.joint.angular_spring",         test_phys_joint_angular_spring,         0 },
+    { "physics.toi.no_tunnel",                test_phys_toi_no_tunnel,                0 },
+    { "physics.toi.spinning",                 test_phys_toi_spinning,                 0 },
+    { "physics.toi.lines_and_rolling",        test_phys_toi_lines_and_rolling,        0 },
+    { "physics.query.raycast",                test_phys_query_raycast,                0 },
+    { "physics.query.cast_shape",             test_phys_query_cast_shape,             0 },
+    { "physics.query.overlap",                test_phys_query_overlap,                0 },
+    { "physics.island.pile_sleeps",           test_phys_island_pile_sleeps,           0 },
+    { "physics.island.wake",                  test_phys_island_wake,                  0 },
+    { "physics.island.wake_more",             test_phys_island_wake_more,             0 },
+    { "physics.island.deterministic",         test_phys_island_deterministic,         0 },
+    { "physics.island.moving_member",         test_phys_island_moving_member,         0 },
+    { "job.parallel_for",                     test_job_parallel_for,                  0 },
+    { "physics.jobs.deterministic",           test_physics_jobs_deterministic,        0 },
+    { "physics.distance.gjk",                 test_phys_distance_gjk,                 0 },
+    { "physics.distance.shape_cast",          test_phys_shape_cast,                   0 },
+
+    { "audio.mixer.render_hash",              test_mixer_render_hash,                 0 },
+    { "audio.mixer.no_clicks",                test_mixer_no_clicks,                   0 },
+    { "audio.mixer.resampler",                test_mixer_resampler,                   0 },
+    { "audio.mixer.stealing",                 test_mixer_stealing,                    0 },
+    { "audio.mixer.command_ring",             test_mixer_command_ring,                0 },
+    { "audio.mixer.soft_clip",                test_mixer_soft_clip,                   0 },
+    { "audio.mixer.cost",                     test_mixer_cost,                        0 },
+    { "audio.synth.presets",                  test_synth_presets,                     0 },
+    { "audio.synth.oscillators",              test_synth_oscillators,                 0 },
+    { "audio.synth.envelope",                 test_synth_envelope,                    0 },
+    { "audio.synth.pitch",                    test_synth_pitch,                       0 },
+    { "audio.synth.filters",                  test_synth_filters,                     0 },
 };

@@ -658,3 +658,422 @@ Order note: 1A-08 (test runner) was done before 1A-06 because 1A-02's acceptance
 3. Perf: no hot path changed (the protocol BOM check runs once per request).
 4. Golden files updated: none in the repo (the agent's re-recorded goldens live with its game outside the repo).
 5. Open issues / proposals (owner): API.md token target vs reality (29 520 of 30 000, still two 25k-token reads: raise the target, split API.md, or trim bmf.h comments further); `expect PATH VALUE` in golden scripts; a `--help` flag; plus the earlier proposals (SPEC §11.4 crash path, `BMF_PHYS_DECL` signature, the PNG reader in release runtimes, SPEC §15 perf budget wording, SPEC §17 API.md contents).
+
+## 2026-11-22 — 1B-01 Geometry and mass
+
+1. What changed:
+   - `src/physics2d/physics2d.h` (new): engine-side physics geometry: `bmf_phys_transform` helpers, shape structs (circle, capsule, polygon <= 8 vertices with normals, centroid and radius, segment, chain segment with ghosts, tagged `bmf_phys_geometry`), hull, polygon construction, mass data, AABBs; contract comments on every function.
+   - `src/physics2d/phys_geom.c` (new): deterministic monotone-chain hull (weld, collinear removal, order independent), polygon builders, exact mass properties in f64 (capsule, rounded polygon via edge rectangles and vertex sectors), AABBs, chain segments.
+   - `src/bmf.c`: includes the physics header and `phys_geom.c` (runtime and tests, not the game DLL).
+   - `tests/physics/test_phys_geom.c` (new) + 8 entries in `tests/tests.c` (`physics.geom.*`).
+   - `src/physics2d/README.md`: geometry section and status. `PLAN.md`: M5 group box checked (all children were done), 1B-01 done with evidence and a Note.
+2. Test results: `build test`: unit 187/187 (8 new), goldens 13/13 (new: `lint.src/physics2d/phys_geom.c`), perf 3/3, host checks ok. Planted bugs caught 6/6.
+3. Perf: no hot path touched (geometry runs at shape creation; broadphase/solver come later).
+4. Golden files updated: none.
+5. Open issues: 1B-03 makes physics public in `bmf.h`; API.md is at 29 520 of SPEC §17's 30 000 tokens, so the owner must decide the API.md budget (raise, split by module, or trim) before 1B-03. `BMF_PHYS_DECL` signature (SPEC vs PLAN) also still open.
+
+## 2026-11-22 — 1B-02 Narrowphase manifolds
+
+1. What changed:
+   - `src/physics2d/physics2d.h`: segment distance, proxies, GJK distance, shape cast, manifold types and `bmf_phys_collide` (contracts, feature-id scheme, chain rules).
+   - `src/physics2d/phys_distance.c` (new): segment-segment closest points, GJK (Voronoi-region simplex), conservative-advancement shape cast.
+   - `src/physics2d/phys_manifold.c` (new): rounded-segment routine, SAT + clipping routine with vertex-vertex handling, one-sided chain filter with ghost vertices, dispatcher (A's frame, world output).
+   - `src/bmf.c`: includes both files. `tests/physics/test_phys_manifold.c` (new) + 7 entries in `tests/tests.c`.
+   - `src/physics2d/README.md`: narrowphase section. `PLAN.md`: 1B-02 done with evidence and a Note.
+2. Test results: `build test`: unit 192/193; the one failure is `gpu.d3d11_surface_present` ("a shown window presents its frames"), which needs an unlocked desktop and failed because the workstation was locked (LogonUI.exe running; docs/setup.md); no GPU code changed. Goldens 15/15 (new: lint of `phys_distance.c` and `phys_manifold.c`), perf 3/3. Physics 14/14. Planted bugs caught 10/10. Stress run of 300 000 random pairs: no missed contact.
+3. Perf: new code, not yet on a hot path; measured with circles-2k-pile in 1B-06.
+4. Golden files updated: none.
+5. Open issues: reference-face tie tolerance slop / 2 (not 0.1 slop) for id stability; API.md budget before 1B-03 (unchanged); `BMF_PHYS_DECL` signature (unchanged).
+
+## 2026-11-23 — 1B-03 blocked; 1B-20 Mixer
+
+1B-03 (world storage and API) is marked blocked in the tracker: making physics public in `bmf.h` pushes API.md past SPEC §17's 30 000-token target (29 520 today), which is the owner's decision (raise, split by module, or trim). 1B-04..1B-12 depend on it, so work moved to lane D (M7).
+
+1. What changed:
+   - `src/audio/mixer.h` (new): mixer types, constants and contracts (producer and consumer sides).
+   - `src/audio/mixer.c` (new): SPSC command ring, voice start/stop/steal with fade ramps and tail slots, linear-interpolation resampler on 32.32 positions, buses with gain ramps, soft clipper, render.
+   - `src/bmf.c`: includes the mixer. `tests/audio/test_mixer.c` (new) + 7 entries in `tests/tests.c`.
+   - `src/audio/README.md`: rewritten for the implemented mixer. `PLAN.md`: 1B-03 blocked, 1B-20 done with evidence and a Note.
+2. Test results: `build test`: unit 200/200, goldens 15/15, perf 3/3. Audio 7/7. Planted bugs caught 14/14 (the first run missed "no loop interpolation" because the loop table started at 0; the table is now a cosine).
+3. Perf: new code. 64 resampled voices: 45.5 us per 10 ms render call in -O2 + LTO (one-off release build of the test runner), 477 us in the -O0 test build.
+4. Golden files updated: none.
+5. Open issues: 1B-03 blocked on the API.md budget (above); `BMF_PHYS_DECL`: D-30's form (capacities only) can work without a name (an anonymous struct field whose header stores array offsets), so the PLAN wording should follow D-30 unless the owner prefers the named form.
+
+## 2026-11-23 — 1B-21 Procedural synth
+
+1. What changed:
+   - `src/audio/synth.h` (new): `bmf_sfx_desc` (physical units, per-field ranges), waves, preset ids, `bmf_sfx_preset`, `bmf_sfx_preset_name`, `bmf_sfx_frame_count`, `bmf_sfx_bake` (returns a `bmf_mixer_sound`).
+   - `src/audio/synth.c` (new): 8 presets, field checks, ADSR envelope, bake (4x oversampled oscillators, pitched noise, resonant state-variable low-pass, one-pole high-pass, sweeps, jump, vibrato, repeat).
+   - `src/bmf.c`: includes the synth. `tests/audio/test_synth.c` (new) + 5 entries in `tests/tests.c`.
+   - `src/audio/README.md`: synth sections. `PLAN.md`: 1B-21 done with evidence and a Note.
+2. Test results: `build test`: unit 205/205, goldens 15/15, perf 3/3. Synth 5/5. Planted bugs caught 15/15 (first pass: one plant did not compile and was re-planted; "phase reset at repeat" was missed, so the contract now promises a continuous phase and a test checks it).
+3. Perf: load-time code, not per frame: about 3.3 ms per second of sound in -O2 + LTO, 10 ms in the -O0 test build (both including WAV writes).
+4. Golden files updated: none.
+5. Open issues: `bmf_sfx_desc` and the presets wait for the API.md budget decision before moving to `bmf.h`; the optional phaser is not implemented.
+
+## 2026-11-23 — 1B-22 WASAPI backend (blocked on hardware for acceptance)
+
+1. What changed:
+   - `src/platform/platform.h`: audio device contract (`bmf_platform_audio_open/close/stats/reopen`, `bmf_audio_desc`, `bmf_audio_stats`, modes).
+   - `src/platform/win32/win32_audio.c` (new): audio thread (COM, MMCSS "Pro Audio"), IAudioClient3 low latency, IAudioClient event-driven fallback with AUTOCONVERTPCM, channel mapping, underrun rule, null device, reopen on default-device change (static IMMNotificationClient), device errors and stalls.
+   - `src/platform/win32/win32_api.h`: IAudioClient3, IMMNotificationClient, endpoint-notification slots, PROPERTYKEY, IIDs, HRESULTs. `tests/test_vtable_slots.c`: the new slots and struct.
+   - `build.c`: links `ole32` and `avrt`; the perf phase no longer runs budgets on stale binaries after a failed release build.
+   - `src/core/core.{h,c}`: `bmf_core_sound_set`, `bmf_core_audio_open/close/mixer`, `stats.sfx_silent`; events become mixer plays; `bmf_core_run` opens the stream. `src/bmf.c`: includes; audio headers before core.
+   - `src/audio/mixer.c`: release-build fix (unused variable with asserts compiled out).
+   - Tests: `tests/test_platform_audio.c` (new, 4 tests + `--audio-soak`), `core.sfx_to_mixer`, the core test game varies volume and pan; `tools/test/test_main.c` (`--audio-soak`).
+   - READMEs: platform, audio, core, tools/test. `PLAN.md`: 1B-22 blocked, evidence and Note.
+2. Test results: `build test` unit 210/210, goldens 15/15, perf 3/3 (exit 0). Planted bugs caught 15/15. The audio tests ran 25 times in a row without a failure after one flaky check was fixed (the null-device pace included the thread's start-up). The WASAPI stream path did not run: this machine has no audio output device.
+3. Perf: tick and draw unchanged within run-to-run noise (hello tick p50 0.020 us before and after; sprites10k draw p50 66.8 vs 66.7 us; draw2d_flush p50 jumps between 2.5 and 4.7 us across runs before and after).
+4. Golden files updated: none.
+5. Open issues: acceptance on a machine with a device (owner); the underrun rule is unconfirmed on hardware; correction: the full-pass reports of 1B-20 and 1B-21 were wrong (release builds failed, perf ran stale binaries), fixed here.
+
+## 2026-11-23 — 1B-30 Inflate, PNG and WAV decoding
+
+1. What changed:
+   - `src/base/base_inflate.{h,c}` (new, tools only): `bmf_inflate`, `bmf_zlib_inflate` (RFC 1951/1950).
+   - `tools/bake/png.{h,c}` (new): `bmf_png_decode`, every color type at bit depth 8, PLTE, tRNS, Adam7, 5 filters, all checks.
+   - `tools/bake/wav.{h,c}` (new): `bmf_wav_decode`, PCM16/float32, extensible, mono/stereo, windowed-sinc resampling to 48 kHz.
+   - `tools/test/test_main.c`: includes the three decoders. `build.c`: `tools/bake` in the runner's inputs.
+   - Tests: `tests/test_inflate.c`, `tests/test_png_decode.c`, `tests/test_wav.c` (18 tests), `tests/gen/deflate_ref.c` (test encoder), `tests/gen/inflate_vectors.h` (Python zlib vectors).
+   - READMEs: `tools/bake/README.md` (new), `src/base/README.md`, `tools/test/README.md`. `PLAN.md`: 1B-30 done with evidence and a Note.
+2. Test results: `build test` unit 225/225, goldens 15/15, perf 3/3 (exit 0). The 18 decoder tests also pass in an -O2 + LTO build. Planted bugs caught 31/31 (after closing 5 test gaps and re-planting 4 weak or equivalent plants; see the PLAN Note).
+3. Perf (bake time, not run time; -O2 + LTO / -O0): inflate 535 / 108 MB/s; PNG 256x256 RGBA 1.65 / 8.7 ms; WAV 1 s 44.1 kHz stereo to 48 kHz 1.76 / 14.6 ms. `build test` unit phase 15.3 s to 23.2 s (the three 100k fuzz loops).
+4. Golden files updated: none.
+5. Open issues: 16-bit and sub-byte PNGs are unsupported by plan; the test runner does not compile with BMF_DEBUG=0 (`tests/test_base_builtins.c:114`, a variable used only by an assert), which matters only for one-off release measurements.
+
+## 2026-11-23 — 1B-31 Baker, pak writer and `assets.h`
+
+1. What changed:
+   - `tools/bake/bake.{h,c}` (new): the baker (scan, names, collisions, decode, skyline atlas with extrusion and padding, pak, assets.h, incremental); `tools/bake/bake_main.c` (new): bake.exe.
+   - `src/asset/pak.h` (new): the pak format. `src/asset/skyline.{h,c}` (new): the packer (runtime too, for 1B-33).
+   - `src/platform/platform.h`, `win32/win32_core.c`: `bmf_platform_dir_list` (sorted). `src/bmf.c`: `BMF_BUILD_TOOL` mode, asset files.
+   - `build.c`: bake.exe build, `build bake`, bake step and pak copy in `build win64`, assets.h include path and input, api host check bakes and runs the typo probe, `run_process` capture includes stderr.
+   - `games/_assets/` (new): test game with 2 images and 2 sounds.
+   - Tests: `tests/test_bake.c` (new, 5 tests). READMEs: `tools/bake`, `src/asset`, `src/platform`, `tools/test`. `PLAN.md`: 1B-31 done with evidence and a Note.
+2. Test results: `build test` unit 230/230, goldens 15/15, perf 3/3 (exit 0); api host check `"asset_typo_checked":["_assets"]`. Planted bugs caught 22/22 (one test gap closed: a skyline tie between separate segments; one plant re-planted after a compile error).
+3. Perf: no runtime hot path touched (bake time only): `games/_assets` bakes in 4 ms, an unchanged bake in 1 ms; 2000 skyline inserts 18 ms (-O0).
+4. Golden files updated: none.
+5. Open issues: AGENTS.md quick reference lines for assets (owner); the loader (1B-32) decides whether to check `content_hash`.
+
+## 2026-11-23 — 1B-32 Runtime pak loader
+
+1. What changed:
+   - `src/asset/asset.{h,c}` (new): validate, open from file (mapped) or memory, page textures, sound binding, sprite and sound lookup, close.
+   - `src/bmf.c`: includes the loader. `src/core/core.{h,c}`: `bmf_core_run` opens `game.pak` next to the exe (`pak_invalid` on damage), closes it after the audio; start line `"assets":N`.
+   - `tests/test_asset.c` (new, 3 tests); `tests/test_protocol.c`: the pinned start line includes `"assets":0`.
+   - READMEs: `src/asset`, `src/core`. `PLAN.md`: 1B-32 done with evidence and a Note.
+2. Test results: `build test` unit 233/233, goldens 15/15, perf 3/3 (exit 0). Planted bugs caught 13/13. The unit phase took 38.7 s instead of about 24 s because the whole machine was slower (unchanged tests such as `inflate.fuzz` doubled too); perf budgets passed.
+3. Perf: no per-frame cost (O(1) lookups); open = validation plus one hash over the pak plus page uploads (`games/_assets`: 32 KB, instant).
+4. Golden files updated: none.
+5. Open issues: sprites for games (bmf.h) wait on the API.md budget decision; no pak hot reload.
+
+## 2026-11-23 — Owner decisions applied; 1B-03 World storage and API
+
+Decisions (delegated by the owner in session, logged in docs/decisions.md): API.md target 40k tokens (split reconsidered at Phase 2), `BMF_PHYS_DECL` per D-30, SPEC §11.4/§15/§17 wording, the stored PNG reader out of runtimes, follow-up tasks 1B-60..1B-64 (M11), AGENTS.md assets and physics lines; 1B-03 unblocked.
+
+1. What changed:
+   - `src/bmf.h`: Physics 2D section (geometry types and builders moved from physics2d.h; `BMF_PHYS_DECL`, world, bodies, shapes, chains, joints); `BMF_T_PHYS` field type.
+   - `src/physics2d/phys_world.c` (new): storage carving, pools, bodies, shapes, chains, joints, mass, AABBs, integrate-only step, reflection paths and NaN scan. `physics2d.h`: engine-only helpers, storage layout enum, hooks.
+   - `src/debug/reflect.c`: physics paths for get/dump, read-only for set/watch, NaN scan, field checks.
+   - `games/_physics/` (new test game). `tests/physics/test_phys_world.c` (new, 8 tests); `tests/test_reflect.c`, `tests/test_core.c`: the type tables include `BMF_T_PHYS`.
+   - SPEC.md (§11.4, §15, §17), build.c (40k target), src/bmf.c (PNG reader only in tests/tools), tests/test_base_builtins.c (release build), AGENTS.md, PLAN.md (M11 tasks, 1B-03 done), docs/decisions.md, docs/friction.md, READMEs (physics2d).
+2. Test results: `build test` unit 241/241, goldens 17/17, perf 3/3 (exit 0). Planted bugs caught 18/18 (4 test gaps closed: odd capacities for alignment, fixed rotation, velocity kept when the center moves, dense vs slot order in reflection). The relocation hash is identical at -O0 and -O2 + LTO.
+3. Perf: the integrate-only step is O(bodies); no budgets yet (circles-2k-pile comes with the solver).
+4. Golden files updated: none.
+5. Open issues: API.md at 37 788 of 40 000 tokens: 1B-60/61 plus the rest of physics will not fit, so the per-module split is likely needed sooner than Phase 2.
+
+## 2026-11-23 — 1B-04 Broadphase
+
+1. What changed: `src/physics2d/phys_broad.c` (new): uniform grid, radix-sorted cell keys, large-shape path, filtered, sorted and deduplicated pairs; `physics2d.h`: `phys_broadphase`, `phys_shapes_may_collide`, `BMF_PHYS_SPECULATIVE_DISTANCE`; `bmf.h`: `bmf_phys_world_desc.cell_size`; `tests/physics/test_phys_broad.c` (new, 3 tests); physics2d README; PLAN.
+2. Test results: `build test` unit 244/244, goldens 18/18, perf 3/3 (exit 0). Planted bugs caught 10/10 after giving the reference its own pair rule.
+3. Perf: 2 000 circles 147 us (-O2 + LTO), 1.5 ms (-O0).
+4. Golden files updated: none.
+5. Open issues: none new.
+
+## 2026-11-23 — 1B-05 Contact persistence and events
+
+1. What changed: `src/physics2d/phys_contact.c` (new): sorted contact table merged with broadphase pairs, warm start by feature id, material mixing, events with overflow counters; `phys_world.c`: contact/event storage, step uses a scratch arena, shape destruction ends contacts, protocol paths; `bmf.h`: events API, `hit_speed`; tests `tests/physics/test_phys_contact.c` (new, 4 tests), physics tests initialize engine memory; physics2d README; PLAN.
+2. Test results: `build test` unit 248/248, goldens 19/19, perf 3/3 (exit 0). Planted bugs caught 13/13.
+3. Perf: contacts run once per step on the broadphase pairs; measured with the solver (1B-06) on circles-2k-pile.
+4. Golden files updated: none.
+5. Open issues: API.md 38 644 / 40 000 tokens.
+
+## 2026-11-23 — 1B-06 Solver
+
+1. What changed: `src/physics2d/phys_solver.c` (new): soft-step substepped solver (prepare, integrate velocities, warm start, solve with soft bias and speculative points, integrate positions, relax), Coulomb friction, restitution that bounces inside the substep closing the gap plus step-end restitution for touching points; `phys_world.c`: step = contacts + solve; `phys_contact.c`: speculative distance + dt x relative speed; `phys_broad.c`: fat AABBs swept by velocity x dt; `physics2d.h`: `phys_solve` and updated contracts; `bmf.h`: solver fields in `bmf_phys_world_desc`; `tests/physics/test_phys_solver.c` (new, 7 tests), `test_phys_world.c` (integrate test at 4 substeps), `test_phys_contact.c` (warm start through the contact update); `tests/bench/circles2k/` (new bench scene, perf.budget, bench.script, replays); `tests/test_platform_audio.c` (the real-time check prints its numbers); `games/_physics/game.c` (comment); READMEs (physics2d, tools/test), PLAN.md.
+2. Test results: `build test` unit 253/255, goldens 23/23, perf 4/4. The 2 failures are the session, not the change: this run was an RDP session (`SESSIONNAME=RDP-Tcp#0`): `platform.audio.device` found the Remote Audio device consuming about 45 000 frames/s ("46278 rendered, 48196 expected in 1004092 us"), `gpu.d3d11_surface_present` saw 0/10 presents from a shown window. `build test physics` 36/36. Planted bugs caught 22/22 (2 test gaps closed: `push_out` for the push-out speed and the static stiffness, `restitution_touching` for the step-end restitution).
+3. Perf: circles-2k-pile tick p50 1.35..1.40 ms, p99 1.67..1.78 ms (win64 -O2 LTO, budget 2 000 us); no earlier number (the step had no solver).
+4. Golden files updated: `tests/bench/circles2k/tests/bench.60hz.bmfr` and `bench.120hz.bmfr` (new bench scene, recorded with `--update-golden circles2k.bench`).
+5. Open issues: bench margin about 12 % (the full suite once needed the perf runner's third run); the two RDP-session failures need a console session to confirm; rolling resistance not implemented (optional).
+
+## 2026-11-24 — 1B-07 Joints
+
+1. What changed: `src/physics2d/phys_joint.c` (new): distance (rod, spring, limits/rope), revolute (spring, motor, limits), weld (rigid or soft) and mouse joints as soft constraints in the solver substeps; `phys_solver.c`: joints warm-started, solved and relaxed before the contacts; `phys_world.c`: joint state (reference angle and named impulses), creation stores the reference angle and checks the new limits; `physics2d.h`: `phys_joints_*`; `bmf.h`: `min_length`/`max_length` in `bmf_phys_joint_desc`, joint docs; `src/bmf.c`: includes phys_joint.c; `tests/physics/test_phys_joint.c` (new, 8 tests); `games/_physics/game.c` (a pendulum); API.md (regenerated); README (physics2d), PLAN.md.
+2. Test results: `build test` unit 263/263, goldens 24/24, perf 4/4 (exit 0). Planted bugs caught 24/24 (5 test gaps closed: anchors off the center of mass, the angle wrap at +-pi, mouse spin damping, revolute and weld springs, the creation reference angle).
+3. Perf: worlds without joints skip the joint passes (circles-2k-pile tick p99 1.74 ms, as before); no joint bench in the plan.
+4. Golden files updated: none.
+5. Open issues: joints have no protocol paths beyond `phys.joint_count` (bodies are readable); API.md at 39 156 of 40 000 tokens. The two RDP-session failures of 1B-06 did not recur (still an RDP session, but no redirected audio device now: the audio test took its null path; the shown window presented), so they came from the remote client state, not the code.
+
+## 2026-11-24 — 1B-07 follow-ups (owner-delegated decisions)
+
+Owner: "pick the best options for the issues ... yourself and then continue". Decided and logged (docs/decisions.md, SPEC §17 2026-11-24):
+- Joint protocol paths: agent operability comes before the remaining zero-cost options, so joints became readable like bodies and shapes.
+- API.md size: physics (9.4k of 39.2k tokens) moves to its own generated file now instead of at the Phase 2 review; 1B-08..11 and 1B-60/61 would have crossed 40k, and games without physics stop paying for it.
+
+1. What changed: `build.c`: `build api` writes the Physics 2D section to `API-physics.md` (module table `api_modules`, target 20k tokens), API.md's contents names the file, the `api` host check compares both files and reports both estimates; `API.md`, `API-physics.md` (regenerated); `src/physics2d/phys_world.c`: reflection over three kinds (body, shape, joint), `phys.joint[i]` with handle, type, body_a, body_b, anchor_a, anchor_b, gap, angle, user_data, joints in the `phys` summary; `physics2d.h` (contract), `tests/physics/test_phys_world.c` (`physics.world.reflect`: joint paths and errors); SPEC.md §3 and §17, AGENTS.md, docs/decisions.md, docs/setup.md, tools/test/README.md, src/physics2d/README.md, PLAN.md (1B-07 note).
+2. Test results: `build test` unit 263/263, goldens 24/24, perf 4/4 (exit 0); a stale `API-physics.md` fails the `api` host check ("API-physics.md differs from what src/bmf.h generates: run build api"). Protocol: `get phys.joint[0]` in `games/_physics` answers the pendulum's anchors with gap 0.0004 m.
+3. Perf: no hot path touched (reflection only).
+4. Golden files updated: none.
+5. Open issues: none.
+
+## 2026-11-24 — 1B-08 Continuous collision
+
+1. What changed:
+   - `src/physics2d/phys_toi.c` (new): continuous collision after the solver. Pass 1: every fast dynamic body against the static shapes its motion box reaches. Pass 2: bullets against non-bullet moving bodies from the contact table. Conservative advancement with rotation; centroid and bare-centroid retries when touching at the start; landing hits ignored; one-sided segment rules.
+   - `src/physics2d/phys_solver.c`: separation from core points rotated with the bodies, velocity anchors fixed at the step start (fixes fast-spinning balls passing through walls); step-start poses saved; `phys_continuous` called; joints solved after the contacts.
+   - `src/physics2d/phys_joint.c`: crossed limits removed at full mass; comments for the new order.
+   - `src/physics2d/physics2d.h` (`phys_continuous`), `src/bmf.c` (include), `src/bmf.h` (bullet and joint comments), `API-physics.md`.
+   - `tests/physics/test_phys_toi.c` (new, 3 tests); `tests/tests.c`.
+   - `tests/bench/bullets1k/` (new bench: game.c, perf.budget, bench.script, replays); `tests/bench/circles2k/perf.budget` (new numbers).
+   - READMEs (physics2d, tools/test), PLAN.md.
+2. Test results: `build test` unit 266/266, goldens 28/28, perf 5/5 (exit 0). Planted bugs caught 16/16 (5 test gaps closed: the angular bound (a stick spinning in place), the bare-centroid retry (a disc squeezed into a wall), the landing rule (a plank landing while sliding), the chain side rule (exact pass-through height), filters).
+3. Perf (win64 -O2 LTO): circles-2k-pile tick p50 1.37..1.40 -> 1.22..1.25 ms, mean 1.30 -> 1.165 ms, p99 1.67..1.78 -> 1.40..1.60 ms (fixed anchors save rotations; the continuous pass rejects slow bodies before any atan2). bullets-1k (new): p50 0.18 ms, p99 0.31..0.35 ms.
+4. Golden files updated: `tests/bench/circles2k/tests/bench.60hz.bmfr` and `bench.120hz.bmfr` (the solver change alters every contact, so the recorded hashes changed); `tests/bench/bullets1k/tests/bench.60hz.bmfr` and `bench.120hz.bmfr` (new bench scene).
+5. Open issues: continuous collision now covers all fast dynamic bodies (not only bullets as the plan text said; SPEC §14.1's MUST is met for all bodies); static candidates are brute-force box tests (fast shapes x static shapes); spinning thin sticks still tunnel in 8 of 10 000 extreme shots.
+
+## 2026-11-24 — 1B-08 open issues decided (owner-delegated)
+
+Kept CCD for all fast dynamic bodies (SPEC §14.1 updated), joints after contacts with full-mass crossed limits, brute-force static candidates (no measured need for a grid); spinning-stick residual (8 of 10 000) documented after two failed fixes (128 iterations: 8; fully conservative bound: 6). Logged in docs/decisions.md; physics2d README limits updated. No code change kept; `src/physics2d/phys_toi.c` restored to the tested version. Next task: 1B-09 Queries (not started).
+
+## 2026-11-24 — 1B-09 Queries
+
+1. What changed:
+   - `src/physics2d/phys_query.c` (new): raycast (all, closest), shape cast, point and box overlaps; filters; deterministic order; analytic rays for every shape kind.
+   - `src/bmf.h`: the queries section (hit struct, filter helper, five functions); `src/bmf.c` (include); API-physics.md regenerated.
+   - `src/debug/protocol.c`: `phys query ray|point|aabb ... [FIELD]`.
+   - `tests/physics/test_phys_query.c` (new, 3 tests); `tests/test_protocol.c` (help and error lists, phys query errors, new `protocol.phys_query` on a game with two worlds); `tests/tests.c`.
+   - SPEC.md §11.2 row, AGENTS.md commands line, physics2d README, PLAN.md.
+2. Test results: `build test` unit 270/270, goldens 29/29, perf 5/5 (exit 0). Planted bugs caught 20/20 plus one equivalent mutant (a disc's inside check before the root: the entering root is already negative from inside). Test gaps closed: segment hits without a reference counted as errors (only area shapes may graze), casts must not hit chains from behind, FIELD selection.
+3. Perf: no existing hot path touched (bench numbers unchanged: circles-2k p99 within budget). A raycast through 2 003 shapes is below protocol timing noise (< 50 us, release).
+4. Golden files updated: none.
+5. Open issues: none.
+
+## 2026-11-24 — 1B-10 Sleeping and islands
+
+1. What changed:
+   - `src/physics2d/phys_island.c` (new): per-step islands (union-find over touching contacts and joints), island wake (awake member or moving kinematic contact), sleep timers and island sleep.
+   - `src/physics2d/phys_world.c`: asleep flag, `phys_body_active`, `phys_wake`, `phys_wake_touching`; setters, shapes, joints and gravity wake; `bmf_phys_body_is_awake/set_awake`, `bmf_phys_awake_body_count`; `time_to_sleep`; protocol paths `awake_count`, `body[i].awake`.
+   - `phys_broad.c` (pairs need an active body), `phys_contact.c` (inactive pairs keep their contact; removed contacts wake), `phys_solver.c` (islands before and after; sleeping bodies skipped), `phys_joint.c`, `phys_toi.c` (awake only), `physics2d.h`, `src/bmf.c`.
+   - `src/bmf.h`: `time_to_sleep` in the world desc and header, the sleep API; API-physics.md regenerated (11 356 tokens).
+   - `tests/physics/test_phys_island.c` (new, 5 tests); `tests/tests.c`.
+   - `tests/bench/circles2k/perf.budget` (comment), physics2d README, AGENTS.md physics line, PLAN.md.
+2. Test results: `build test` unit 275/275, goldens 30/30, perf 5/5 (exit 0). One earlier full run in an RDP session failed `platform.audio.device` and `gpu.d3d11_surface_present` for the environment (as in 1B-06; passed again on the next run). Planted bugs caught 19/19 plus one equivalent mutant (integrating positions of sleeping bodies, whose velocities are zero). Test gaps closed: an island with a moving member, a woken body's timer, `set_awake(0)` dropping velocity.
+3. Perf (win64 -O2 LTO, circles2k): awake steps unchanged (p50 1.24 ms, p99 1.35..1.37 ms before and after); asleep steps 0.165..0.17 ms (85 % less than the 1.17 ms awake mean). bullets1k unchanged (p99 0.33 ms; it never sleeps).
+4. Golden files updated: `tests/bench/circles2k/tests/bench.60hz.bmfr`, `bench.120hz.bmfr` and `tests/bench/bullets1k/tests/bench.60hz.bmfr`, `bench.120hz.bmfr`: sleep timers and flags are now in the physics state, so the recorded hashes changed (circles2k also sleeps from about 5 s).
+5. Open issues: none.
+
+## 2026-11-24 — 1B-11 Physics debug draw and validation
+
+1. What changed:
+   - `src/physics2d/phys_debug.c` (new): `bmf_phys_debug_draw` (shapes by body state, boxes, contacts, normals, joints) through draw2d.
+   - `src/bmf.h`: the debug draw section; `src/bmf.c` (include); API-physics.md regenerated (11 814 tokens).
+   - `src/draw2d/draw2d.{h,c}`: `bmf_draw2d_layer_camera`.
+   - `src/debug/protocol.{h,c}`: `phys draw on [FIELD]|off`, `bmf_protocol_after_draw`, help buffer 256; `src/core/core.c`: the draw hook.
+   - `games/_physics/game.c`: three seed-selected scenes, `view`/`zoom` fields, draws with the debug draw; `games/_physics/tests/{falling,stack,joints}.script` and their recordings and golden images.
+   - `tests/test_shot.c` (`protocol.phys_draw`), `tests/test_protocol.c` (usage strings), `tests/tests.c`.
+   - SPEC.md §11.2 row, AGENTS.md, physics2d README, PLAN.md.
+2. Test results: `build test` unit 274/276, goldens 61/61, perf 5/5. The 2 failing unit tests, `platform.audio.device` ("46278 rendered, 48105 expected") and `gpu.d3d11_surface_present` (0/10 presents), are the RDP-session environment (`query session`: rdp-tcp#0 active), as in 1B-06 and 1B-10; they passed in console runs. Planted bugs caught 14/15 (the miss: speculative points of a touching contact drawn, shown by no scene). Test gaps closed on the way: details too small for the golden tolerance (zoomed shots), the overlay's camera and line width, the mouse target (shot while the box moves).
+3. Perf: no hot path touched (draw only; nothing in tick).
+4. Golden files updated: new `games/_physics/tests/falling.{60,120}hz.bmfr`, `stack.*`, `joints.*` and `golden/d3d11/*.{png,shot}` (24 images: 12 shots per rate, 60 and 120 Hz: falling 5, stack 3, joints 4), the new physics scene goldens of this task.
+5. Open issues: none.
+
+## 2026-11-25 — 1B-12 Job system
+
+1. What changed:
+   - `src/job/job.h`, `src/job/job.c` (new): worker pool (min(cores - 1, 7)), bounded MPMC ring of 4 096 cells (Vyukov's algorithm from its published description), workers sleeping on the platform futex semaphore, `bmf_job_parallel_for` with fixed chunks and a participating caller, inline mode for 0 workers.
+   - `src/bmf.c`: includes the job module.
+   - `src/core/core.{h,c}`: option and flag `--jobs N` (0..7); `bmf_core_run` starts and stops the workers.
+   - `src/physics2d/phys_contact.c`: narrowphase manifolds computed by pair index (in parallel from 512 pairs), then the sequential contact merge.
+   - `tests/test_job.c` (new: `job.parallel_for`, `physics.jobs.deterministic`); `tests/tests.c`.
+   - `src/job/README.md` (rewritten), physics2d README, AGENTS.md flags line, PLAN.md.
+2. Test results: `build test` unit 278/278, goldens 61/61, perf 5/5. Determinism: identical hashes at 0, 1, 3 and 7 workers (10 000 ticks, 30 checkpoints), circles2k and bullets1k replays verify at every worker count (16 of 16). Planted bugs caught 6/7, run one at a time (the first background run was killed by the system for low memory): last chunk not clamped, full queue overwrites (hang, stopped by the runner's timeout), chunks counted once too few, inline runs one chunk, cell freed too early, manifold at the wrong index. Test gap closed: `cell freed too early` was missed at first (the ring stops reusing cells after one lap, so every chunk runs on the caller with correct results); `job.parallel_for` now checks that workers still run chunks after the ring wraps (8 of 8 repeated runs pass). Missed: a `static` local shared by all narrowphase jobs (a data race between a store and the next line's read; too narrow for a test to see reliably).
+3. Perf (win64 -O2 LTO, 8 threads): circles-2k-pile awake tick p50 1.24..1.26 ms inline, 1.19..1.25 ms with 7 workers (3..5 % faster); bullets-1k unchanged (0.19 ms, too few pairs for the parallel path). Perf phase p99: circles2k 1 358 us (budget 2 000), bullets1k 329 us (budget 1 000).
+4. Golden files updated: none.
+5. Open issues: the gain is small because only the narrowphase is parallel; proposed follow-up task: parallel solver (graph colouring of contacts and joints with a fixed colour order) and parallel contact merge. Shared mutable state inside a job function (the missed plant) is found only by review; a lint for `static` locals in functions passed to `bmf_job_parallel_for` could catch it.
+
+## 2026-11-25 — 1B-33 Procedural textures
+
+1. What changed:
+   - `src/asset/texgen.h`, `src/asset/texgen.c` (new): `bmf_tex_gen_image`; value and gradient noise (`bmf_tex_gen_noise_sample`, own lattice hash, quintic fade, optional periods) and fBm (`bmf_tex_gen_noise`, tileable); linear and radial gradients; anti-aliased SDF shapes (circle, rotated rounded rectangle, star, regular polygon; fill, outline, softness); straight-alpha "over" compositing; the runtime atlas (`bmf_tex_gen_atlas_begin/add/end/release`, `bmf_tex_gen_sprite`, page access) on the shared skyline packer with the baker's extrusion and padding.
+   - `src/bmf.c`: includes texgen.
+   - `tests/test_texgen.c` (new: `asset.texgen_noise`, `asset.texgen_shapes`, `asset.texgen_atlas`, `asset.texgen_d3d11`); `tests/tests.c`.
+   - `tests/golden/d3d11/texgen.atlas.png`, `texgen.sprites.png` (new).
+   - `src/asset/README.md`, PLAN.md (1B-33 done, 1B-61 now also publishes texgen), docs/decisions.md (texgen engine side until 1B-61, generated sprite ids).
+2. Test results: `build test` unit 282/282, goldens 61/61, perf 5/5 (exit 0). Planted bugs (16, one at a time): 15 caught (missing extrusion, missing padding (a test crash reading outside the page), over ignoring source alpha, linear fade, periods ignored, gradient noise scaling, rect rotation reversed, octaves sharing a seed, uv height, uncut pages, star radii swapped, radial by squared length, outline covering the inside, shape pixel box 1 pixel short, period y from x); 1 equivalent mutant (the even-odd crossing test counting to the left instead of the right: same parity). Test gap closed: the short pixel box was missed by the area checks at first; 40 off-grid circles are now compared with the coverage formula at every pixel.
+3. Perf: no per-frame path touched (load time only). The sample atlas (10 images, two 64 x 64 fBm noises of 5 and 6 octaves, gradients, 5 shapes) generates in about 5 ms in the debug test build. Bench budgets unchanged (perf phase p99: circles2k 1 392 us, bullets1k 323 us).
+4. Golden files updated: new `tests/golden/d3d11/texgen.atlas.png` (the sample atlas page, CPU output) and `texgen.sprites.png` (its sprites drawn on WARP), the acceptance goldens of this task.
+5. Open issues: none new. Games reach procedural textures with 1B-61 (public sprite API), whose scope now includes them.
+
+## 2026-11-30 — 1B-40 wasm build target
+
+1. What changed:
+   - `build.c`: `build wasm debug|release <game_dir>` (D-09 plus `--target=wasm32 -msimd128 -mbulk-memory -mnontrapping-fptoint`; debug `-O0 -g`, release `-O2 -flto`; link `--no-entry --import-memory --stack-first -z stack-size=1 MiB --max-memory=2 GiB --allow-undefined-file`), the game always linked in, `wasm_check` (import section: only `env.memory` and the names in imports.txt), the page from the `index.html` template with the memory limits read from the module, `bmf_web.js` and game.pak copied, `out/gen/shaders_web.h` (shader ids), the `wasm` host check in `build test`, usage line.
+   - `src/platform/web/web_platform.c`, `web_main.c`, `imports.txt`, `bmf_web.js`, `index.html` (new).
+   - `src/bmf.c`: web platform, shader ids and entry includes. `src/core/core.{h,c}`: `bmf_core_run_begin` / `bmf_core_run_end`. `src/debug/replay.c`: the web's recorder state reserve. `src/audio/mixer.c`, `src/gpu/gpu.c`: wasm-only warnings.
+   - `src/platform/README.md`, `src/core/README.md`, PLAN.md, docs/decisions.md (memory limits, the run split).
+2. Test results: `build test` unit 282/282, goldens 61/61, perf 5/5, host checks api, wasm (hello debug and release) and vtable_slots pass (exit 0). Planted: an undeclared JS import used by the runtime fails the build with `wasm_imports` naming `env.bmf_js_undeclared`; a link without `--import-memory` fails with the env.memory message (a first plant whose function LTO dropped imported nothing, correctly). Node 24 runs both modules: start line, 300 frames, no trap.
+3. Perf: no native hot path changed (the core loop is the same calls in the same order). Web numbers (Node, headless, null GPU, hello): release 0.026 ms per frame, debug 0.17 ms; module 85.7 KB release, 638 KB debug.
+4. Golden files updated: none.
+5. Open issues: none new. Browser runs (Edge headless through the dev server) come with 1B-41/1B-45; the determinism gate with 1B-46.
+
+## 2026-11-30 — 1B-45 Dev server
+
+1. What changed:
+   - `tools/serve/serve_core.{h,c}` (new): SHA-1, base64, WebSocket accept key and frames, HTTP request heads, MIME table.
+   - `tools/serve/serve_win32.h`, `serve_main.c` (new): the server (static files with COOP/COEP and no-store, WebSocket bridge, file-watch reload), the headless browser launch in a Job object, the stdin reader, control mode.
+   - `tools/serve/README.md` (new).
+   - `build.c`: the serve tool (`BIN_TOOL_SERVE`, `-lws2_32`), `build serve <game_dir> [flags]`, `run_process_input` (stdin from a file), the `serve` host check, 64 arguments.
+   - `src/debug/protocol.{h,c}`: the reader split into `bmf_protocol_feed` / `_feed_end` / `_started`; no reader thread and no blocking poll on the web.
+   - `src/platform/web/web_main.c`: `bmf_web_input_buffer`, `_capacity`, `bmf_web_input`, `bmf_web_input_end`. `src/platform/web/bmf_web.js`: the `/ws` bridge (output lines, input between frames, end of input, reload, exit code).
+   - `tests/test_serve.c` (new: `serve.sha1_base64`, `serve.websocket_frames`, `serve.http`); `tests/tests.c`; `tools/test/test_main.c` (includes serve_core.c).
+   - AGENTS.md (web builds line), `src/debug/README.md`, PLAN.md, docs/decisions.md.
+2. Test results: `build test` unit 285/285, goldens 61/61, perf 5/5, host checks api, wasm, serve (Edge and Chrome, 288 lines identical to native) and vtable_slots pass (exit 0). Planted bugs caught 10/10: a SHA-1 round constant, the 126-byte frame boundary, backslash paths, unmasking without the offset, long request lines not flagged (protocol.process), the protocol queue's room off by one (a crash in the serve check), untaken web input dropped, output lines without their newline, the end of input never sent, the web stdout writer dropping a byte.
+3. Perf: no runtime hot path changed (the protocol reader's queue logic moved into a function; same work per byte). A control-mode run of hello in headless Edge or Chrome takes about 2 s.
+4. Golden files updated: none.
+5. Open issues: none. 1B-41 (input, canvas, feature check) can now be verified in the browser.
+
+## 2026-11-30 — 1B-41 Web platform (code done; owner check pending)
+
+1. What changed:
+   - `src/platform/web/web_platform.c`: the event ring (256 records) and pad records the page fills, drained by `bmf_platform_poll_events` into platform events (keys, text, mouse move, summed deltas, buttons, wheel, touch and pen slots, focus with held keys and buttons released first, visibility), Standard-mapping gamepads with XInput's dead zones, `bmf_web_key` (key names to numbers), a canvas token for `bmf_platform_window_native`, static asserts pinning the event numbers.
+   - `src/platform/web/bmf_web.js` (rewritten, 410 lines): WebGPU feature check with the unsupported page, canvas sizing in physical pixels (ResizeObserver), keyboard by `code`, text, pointer events with capture, wheel, context menu, focus, visibility, gamepad polling, the hidden text field (`bmf.textInput`), `web` request lines (DOM input from the dev server).
+   - `src/platform/web/web_main.c`: the protocol input buffer renamed (`web_requests`).
+   - `tools/serve/serve_main.c`: `--scale F` (device pixel ratio). `build.c`: the `web_input` host check, release stripping of bmf_web.js.
+   - `src/platform/README.md`, `tools/serve/README.md`, AGENTS.md, PLAN.md (1B-41 blocked on the owner's check), docs/decisions.md.
+2. Test results: `build test` unit 285/285, goldens 61/61, perf 5/5, host checks api, wasm, serve, web_input (3 runs: Edge and Chrome at scale 1, Edge at scale 2) and vtable_slots pass (exit 0). Planted bugs caught 7/7: pointer coordinates without the device pixel ratio, focus loss releasing nothing, pointer x/y swapped, the canvas sized in CSS pixels, a `web` line sharing its frame with game requests, a held-key bit in the wrong word, a misspelled key name. A first form of the focus plant only failed to compile (an unused function); its `if (0)` form was caught by web_input.
+3. Perf: no native path changed. Release bmf_web.js 16 KB (source 23 KB).
+4. Golden files updated: none.
+5. Open issues: the owner's manual check (hello in desktop Edge and Chrome and Android Chrome) waits for the WebGPU backend (1B-42), since the null GPU draws nothing. The WebGPU-missing page was not exercised by a test (every headless browser here has WebGPU).
+
+## 2026-11-30 — 1B-42 WebGPU backend (goldens done; phone budget pending)
+
+1. What changed:
+   - `shaders/webgpu/draw2d.wgsl` (new): the draw2d shader ported from HLSL operation for operation.
+   - `src/gpu/webgpu/gpu_webgpu.c` (new): the C half (direct imports for objects, flat descriptor arrays, a per-frame command stream submitted once, readback copies). `src/gpu/gpu.c`: WebGPU dispatch at every backend point. `build.c`: `out/gen/shaders_web.h` with ids and WGSL sources (same shader names required in both folders), `build wasm release --agent`, the `webgpu` host check (five scenes, native and web shots), the serve check's web run with `--no-gpu`.
+   - `src/platform/web/bmf_web.js`: device acquisition before start, the GPU executor (objects by slot, WGSL-derived bind group layouts, passes and draws from the stream, async readback with 256-byte row padding and BGRA swizzle), device-lost and validation reporting, file writes to the server, uncaught-error reporting, the bridge handler installed before any await (a race that dropped early requests), setTimeout frames when headless, `web gpu`. `src/platform/web/web_platform.c`: file writes through the server. `imports.txt`: 12 new imports.
+   - `src/core/core.{h,c}`: `bmf_core_capture_begin/_end`; the web chooses WebGPU; the start line names it. `src/debug/shot.{h,c}`: `bmf_shot_begin/_finish`. `src/debug/protocol.c`: deferred `shot` responses.
+   - `tools/serve/serve_main.c`: `f` file messages, 1 GiB on-demand client buffers, SwiftShader without `--disable-gpu`.
+   - `tools/test/golden.c`: `test_golden_image_backend`. `tests/test_webgpu.c` (new: `webgpu.goldens`), `tests/tests.c`. `tests/golden/webgpu/webgpu.{hello,physics_falling,physics_stack,physics_joints,sprites10k}.png` (new). `tests/bench/sprites10k/game.c`: a striped texture.
+   - READMEs (gpu, platform, debug, core, serve), AGENTS.md, PLAN.md (1B-42 blocked on the phone measurement), docs/decisions.md.
+2. Test results: `build test` unit 286/286, goldens 61/61, perf 5/5, host checks api, wasm, serve, web_input, webgpu (10 shots) and vtable_slots pass (exit 0). Web vs WARP: shapes, text and physics debug draw at most 3 per channel apart, sprites at most 10. Planted bugs caught 8/8: coverage offset, transposed sprite uv (after the bench texture lost its symmetry: first missed), no BGRA swizzle, premultiplied blend as straight, readback rows not unpadded (needs the 300-pixel-wide scene), clear color red/blue swapped, stroke and softness swapped, pipeline blend/cull words swapped.
+3. Perf: native unchanged (sprites10k draw p99 103 us, flush 103 us; circles2k tick p99 1 292 us; bullets1k 326 us). Web (desktop Edge, release-agent wasm, SwiftShader): sprites-10k draw p50 0.145 ms, draw2d_flush p50 0.27..0.38 ms with the upload, about 0.5 ms; sprites10k release-agent module 188 KB.
+4. Golden files updated: new `tests/golden/webgpu/webgpu.hello.png`, `webgpu.physics_falling.png`, `webgpu.physics_stack.png`, `webgpu.physics_joints.png`, `webgpu.sprites10k.png`: the per-backend goldens of this task (hello re-recorded once at 300x170 to exercise row padding, sprites10k once after its striped texture).
+5. Open issues: the mobile-web budget needs the owner's phone (SPEC §12.3: < 2 ms on a mid-range 2023 Android phone). Hardware-adapter runs in headless Edge are not part of the tests.
+
+## 2026-11-30 — 1B-43 Web audio (owner check pending) and 1B-62 Protocol `audio` command
+
+1. What changed:
+   - `src/platform/web/web_audio.c` (new): the web audio device: renders the mixer ~40 ms ahead of the AudioWorklet (every frame and from a 10 ms page timer), null mode while the context does not run; moved out of `web_platform.c`. `src/platform/web/web_main.c`: the pump after each frame, `bmf_web_audio_pump`. `imports.txt`: `bmf_js_audio_status`, `bmf_js_audio_push`. `src/platform/platform.h`: `BMF_AUDIO_MODE_WEB`.
+   - `src/platform/web/bmf_web.js`: the AudioWorklet processor (inline Blob), AudioContext at 48 kHz, resume on the first gesture, the 10 ms audio timer, `web audio` (context state, frames sent and played, underruns, frame gaps).
+   - `src/debug/protocol.c`: the `audio` command (stream, mixer and sfx counters; mixer counters zero while no stream is open). `tests/test_protocol.c`: `protocol.audio`; help and unknown-command texts list `audio`. `tests/tests.c`.
+   - `tools/serve/serve_main.c`: `--autoplay-policy=no-user-gesture-required`. `build.c`: the `web_audio` host check.
+   - `games/_assets/game.c`: plays its sound every 30 ticks.
+   - SPEC §11.2 (`audio` row), AGENTS.md, platform and debug READMEs, PLAN.md, docs/decisions.md.
+2. Test results: `build test` unit 287/287, goldens 61/61, perf 5/5, host checks api, wasm, serve, web_input, webgpu, web_audio (11 sounds, 0 underruns in 5 s) and vtable_slots pass (exit 0). Planted bugs caught 3/3 (never rendering ahead, the running flag inverted, audio mode names shifted). A first full run failed `protocol.audio` because an earlier test left mixer counters behind; `audio` now reports none while no stream is open.
+3. Perf: a 5-minute session of `_assets` in headless Edge (release-agent): 605 sounds, 7 underrun quanta (about 19 ms of silence) during frame stalls of the headless browser (59 frame gaps over 40 ms, the longest 928 ms); without the 10 ms timer a one-minute run had 3 573 quanta, with it 3.
+4. Golden files updated: none.
+5. Open issues: the 1B-43 acceptance (no underruns over 5 minutes at a steady 60 fps) needs the owner's run in a normal browser. Incident: the disk filled up during this task (0 bytes free, not caused by this project: ours was about 240 MB) and truncated `tests/test_protocol.c` mid-write; it was rebuilt by replaying every recorded change since its last full write from the session transcript, checked against 176 lines captured earlier in the session, and its tests pass.
+
+## 2026-11-30 — 1B-46 Cross-platform determinism gate
+
+1. What changed:
+   - `build.c`: `golden_wasm_gate` (after the native golden runner, not with `--update-golden`): builds every game and bench scene with replays as release wasm with the agent tools, copies `tests/*.bmfr` next to it and verifies each with `serve --test -- --replay tests/<file> --verify --headless`; lines `golden.<g>.<replay>.wasm` and a `wasm_goldens` summary.
+   - `tools/serve/serve_main.c`: `--test` (browser and bridge without the protocol; stdin not read). `src/platform/web/bmf_web.js`: fetches the `--replay` file before start.
+   - `games/_math/` (new): `game.c` (14 math functions over 1 000 inputs each per tick, folded into per-function hashes in the state), `tests/math.script`, `tests/math.60hz.bmfr`, `tests/math.120hz.bmfr`.
+   - `tools/test/README.md`, `tools/serve/README.md`, AGENTS.md, PLAN.md, docs/decisions.md.
+2. Test results: `build test` unit 287/287, goldens 64/64, wasm goldens 16/16 (about 62 s), perf 5/5, host checks api, wasm, serve, web_input, webgpu, web_audio and vtable_slots pass (exit 0). Planted: `bmf_fast_sinf` in hello's tick caught by the lint; an evaluation-order divergence re-recorded natively passes natively and fails both wasm verifications; a corrupted replay fails on wasm (exit 1, `replay_corrupt`); a raw float-to-int cast is trapped by UBSan in the native debug recording.
+3. Perf: no runtime code changed. `_math` release wasm 194 KB.
+4. Golden files updated: new `games/_math/tests/math.60hz.bmfr` and `math.120hz.bmfr`, the recordings of the new math scenario (restored byte for byte after the planted-divergence run, which re-recorded them temporarily).
+5. Open issues: none.
+
+## 2026-12-01 — 1B-64 `--help` flag
+
+1. What changed:
+   - `src/core/core.c`, `core.h`: one flag table (`CORE_FLAGS`: name, value placeholder, description) feeding `bmf_core_print_help` and the unknown-argument message (which now lists `--size WxH`, `--jobs N`, `--help` too and points to `--help`); `bmf_core_options.help`; `--help` anywhere wins over every other argument.
+   - `src/platform/win32/win32_main.c`, `src/platform/web/web_main.c`: print the help and exit 0 before the game is resolved (native without game.dll too; web `?help`).
+   - `build.c`: host check `help` (native `--help`, `--seed x --help`, `--bogus`, web `?help` through `serve --test`); `build` usage points to `game.exe --help`.
+   - `tools/serve/serve_main.c`: the listening line says `"mode":"test"` in test mode.
+   - `tests/test_core.c`: `--help` parse cases and the full unknown-argument message.
+   - SPEC §11.1, AGENTS.md, `src/core/README.md`, `tools/serve/README.md`, PLAN.md, docs/decisions.md.
+2. Test results: `build test` unit 287/287, goldens 64/64, wasm goldens 16/16, perf 5/5, host checks api, wasm, serve, help, web_input, webgpu, web_audio, vtable_slots pass (exit 0). Planted 4/4 caught: a flag dropped from the table, `--help` exiting 1, the web entry not printing, `--help` recognized only as the first argument.
+3. Perf: startup only (argument parsing); no hot path touched.
+4. Golden files updated: none.
+5. Open issues: none.
+
+## 2026-12-01 — 1B-63 Golden script `expect PATH VALUE`
+
+1. What changed:
+   - `src/debug/protocol.c`, `protocol.h`: `expect PATH VALUE` (the value text `get` prints must equal VALUE; error `expect_failed` with `PATH: expected E, actual A`; a match is recorded).
+   - `src/debug/replay.c`, `replay.h`: record 0x04 (path, value text) between ticks, format version 2 (version 1 still read); the player checks it under `--verify` and stops with `{"event":"replay","verify":"expect_failed","tick":T,"path":P,"expected":E,"actual":A}`; `bmf_replay_note_expect`.
+   - `tools/test/golden.c`: failing-script fixtures (`tests/fixtures/golden/<game>.<stem>.script` with `# fails: TEXT`, test `golden.fixture.<game>.<stem>`); header documents `expect`.
+   - `tests/fixtures/golden/hello.expect_fail.script` (new), `games/hello/tests/bounce.script` (six `expect` lines), `tests/test_replay.c` (`replay.expect`), `tests/test_protocol.c` (help and command list), `tests/tests.c`.
+   - SPEC §11.2 and §11.4, AGENTS.md, `src/debug/README.md`, `tools/test/README.md`, PLAN.md, docs/decisions.md.
+2. Test results: `build test` unit 288/288, goldens 65/65 (with `golden.fixture.hello.expect_fail`), wasm goldens 16/16, perf 5/5, all 8 host checks pass (exit 0). Planted 4/4 caught: the player skipping expectations, `expect` never failing, expectations not recorded, a doctored hello replay (native and wasm verification fail with `expect_failed`).
+3. Perf: replay recording and playing only (debug and agent builds); no runtime hot path.
+4. Golden files updated: `games/hello/tests/bounce.60hz.bmfr` and `bounce.120hz.bmfr`, re-recorded because the script gained `expect` lines (the replays now carry them, version 2); the six hello images and sidecars were rewritten unchanged.
+5. Open issues: none.
+
+## 2026-12-01 — 1B-60 Public synth API
+
+1. What changed:
+   - `src/bmf.h`: `bmf_sfx_wave`, `bmf_sfx_desc`, `bmf_sfx_preset_id`, `bmf_sfx_preset`, `bmf_sfx_preset_name` (moved from synth.h, names unchanged), `BMF_SFX_MAX_SOUNDS`, `i32 bmf_sfx_bind(cx, sound, desc)`; `API.md` regenerated (32 042 tokens).
+   - `src/audio/synth.h`: the engine side only (`bmf_sfx_bake`, `bmf_sfx_frame_count`).
+   - `src/core/core.c`, `core.h`: `bmf_sfx_bind` (init only, bakes on `cx->level`, binds, marks the id), `bmf_core_sound_is_bound`; `BMF_CORE_MAX_SOUNDS` = `BMF_SFX_MAX_SOUNDS`.
+   - `src/asset/asset.c`: a pak whose sound ids include a bound id is refused.
+   - `games/_assets/game.c`: bakes a coin in init and plays it.
+   - Tests: `core.sfx_bind`, `core.sfx_bind_asset_id` (expected crash), the clash in `asset.load`.
+   - SPEC §14.2, AGENTS.md, `src/audio/README.md`, `src/core/README.md`, `src/asset/README.md`, PLAN.md, docs/decisions.md.
+2. Test results: `build test` unit 290/290, goldens 65/65, wasm goldens 16/16, perf 5/5, all 8 host checks pass (exit 0; `web_audio` now counts 20 plays with the coin). Planted 4/4 caught: binding skipped, the pak check removed, baking onto the frame arena, the asset-id assert removed.
+3. Perf: load time only (a bake is about 3.3 ms per second of sound, release); no per-frame cost.
+4. Golden files updated: none.
+5. Open issues: none.
+
+## 2026-12-01 — 1B-61 Public sprite API
+
+1. What changed:
+   - `src/bmf.h`: `bmf_draw_sprite(layer, sprite, center, size, rotation, tint)`, `bmf_sprite_size`; the generated-texture API (`bmf_tex_image`, `bmf_tex_gen_image/_noise_sample/_noise/_gradient/_shape`, their descs and kinds, `bmf_tex_gen_atlas_add`, `BMF_TEX_GEN_ID_BASE`, `_MAX_TEXTURES`, `_MAX_SIZE`) moved from texgen.h; API.md 35 456 tokens.
+   - `src/asset/asset.c`: the two public sprite calls (pak or generated lookup). `src/asset/texgen.{h,c}`: engine side only, plus `_upload`, `_unload`, `_open`; pages premultiplied.
+   - `src/core/core.c`, `core.h`: a generated-texture batch around every init (own `texgen` arena), upload on display open, unload on close.
+   - `src/draw2d/draw2d.{h,c}`: the textured quad renamed `bmf_draw_texture` (callers in tests and sprites10k).
+   - `shaders/d3d11/draw2d.hlsl`, `shaders/webgpu/draw2d.wgsl`: sprite texels are premultiplied.
+   - `tools/bake/bake.c`, `src/asset/pak.h`: premultiplied atlas pages, pak version 2.
+   - `build.c`: the arena reserves 8 GiB and commits 64 MiB steps (a rebuild of everything needed 281 MiB, over the old 256 MiB).
+   - `games/_assets/game.c` (draws its sprites and two generated textures), `games/_assets/tests/sprites.script` (new).
+   - Tests: `tests/test_bake.c`, `test_texgen.c`, `test_asset.c` (premultiplied pages, pak version), `test_draw2d.c` (rename).
+   - SPEC §14.3, AGENTS.md, `src/asset/README.md`, `asset.h`, `src/draw2d/README.md`, PLAN.md, docs/decisions.md.
+2. Test results: `build test` unit 290/290, goldens 69/69, wasm goldens 18/18, perf 5/5, all 8 host checks pass (exit 0). WebGPU shot of `_assets` matches the WARP golden by eye. Planted 5/5 caught: no extrusion in the baker, straight-alpha generated pages, no upload after init, a wrong sprite lookup, double texel alpha in the shader.
+3. Perf: draw2d hot path unchanged (one more branch in the sprite pixel path; sprites10k perf budget passes; WebGPU sprites10k host check passes). Load time: one premultiply per atlas texel.
+4. Golden files updated: new `games/_assets/tests/sprites.{60,120}hz.bmfr` and `golden/d3d11/sprites.{60,120}hz.sprites.{png,shot}` (the 1B-61 acceptance image); `tests/golden/d3d11/texgen.atlas.png` (pages are now premultiplied bytes) and `texgen.sprites.png` (soft edges no longer darkened by straight-alpha filtering).
+5. Open issues: none.
+
+## 2026-12-01 — 1B-44 Web input polish (code done; owner checklist pending)
+
+1. What changed:
+   - `src/bmf.h`: `bmf_touch_button_state`, `bmf_touch_stick`, `bmf_touch_button`, `bmf_draw_touch_stick`, `bmf_draw_touch_button`, `bmf_request_fullscreen`; API.md 36 543 tokens.
+   - `src/input/input.c` (the helpers), `src/draw2d/draw2d.c` (their drawing).
+   - `src/platform/web/web_platform.c`, `imports.txt` (`bmf_js_fullscreen`), `bmf_web.js` (fullscreen with retry; `touchmove`, `dblclick`, `gesturestart` refused), `index.html` (no zoom, no overscroll, no selection or tap highlight); `src/platform/win32/win32_window.c` (fullscreen no-op).
+   - `games/_touch/` (new): `game.c`, `tests/controls.script` and its replays and shots.
+   - `tests/test_input.c` (`input.touch_controls`), `tests/tests.c`.
+   - AGENTS.md, `src/input/README.md`, `src/platform/README.md`, PLAN.md (with the owner checklist), docs/decisions.md.
+2. Test results: `build test` unit 291/291, goldens 76/76, wasm goldens 20/20, perf 5/5, all 8 host checks pass (exit 0). In headless Edge through `serve --control`, DOM touches at the controls' screen positions give stick (0.5, 0) and one press; a fullscreen tap without a gesture is refused quietly. Planted 2/2 caught: the stick not clamped (unit test), `pressed` from `down` (unit test after adding the held case; the 120 Hz golden and its wasm replay caught it first).
+3. Perf: none (helpers are O(pointers), called by games).
+4. Golden files updated: new `games/_touch/tests/controls.{60,120}hz.bmfr` and `golden/d3d11/controls.{60,120}hz.{stick,button}.{png,shot}` (the new touch test game).
+5. Open issues: the acceptance is the owner's Android Chrome checklist (PLAN 1B-44 note). Pointer lock is left out (no relative mouse motion in `bmf_input`; proposed for Phase 2).
+
+## 2026-12-01 — 1B-50 Port target selection (owner choice pending)
+
+1. What changed: `docs/port/candidates.md` (new): LOC of 15 bounce-family games, the two smallest (Bounceback, FluidBall) with gameplay, parity checklists, tests and porting risks, the framework gaps they expose, and the recommendation (Bounceback). PLAN.md.
+2. Test results: no code changed.
+3. Perf: none.
+4. Golden files updated: none.
+5. Open issues: O-4 (the owner picks the game); then the TS baseline measurements and `docs/port/<game>.md`.

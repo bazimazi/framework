@@ -55,7 +55,9 @@ static void sprites_tick(bmf_ctx* cx, void* state, const bmf_input* in) {
 }
 
 // ---------------------------------------------------------------- presentation
-// Textures (presentation resources, not state): 4 small patterns, made on the first draw.
+// Textures (presentation resources, not state): 4 small patterns, made on the first draw. The last
+// one has vertical stripes (not symmetric under transposition), so the WebGPU image check sees a
+// sprite whose texture coordinates are swapped (task 1B-42).
 static bmf_gpu_texture sprites_textures[SPRITES_TEXTURES];
 
 static void sprites_make_textures(void) {
@@ -64,7 +66,7 @@ static void sprites_make_textures(void) {
     for (i32 t = 0; t < SPRITES_TEXTURES; t++) {
         for (i32 y = 0; y < SPRITES_TEXTURE_SIZE; y++)
             for (i32 x = 0; x < SPRITES_TEXTURE_SIZE; x++)
-                pixels[y * SPRITES_TEXTURE_SIZE + x] = ((x ^ y) & (t + 1)) ? colors[t] : 0xFFFFFFFFu;
+                pixels[y * SPRITES_TEXTURE_SIZE + x] = (t == SPRITES_TEXTURES - 1 ? (x & 2) : ((x ^ y) & (t + 1))) ? colors[t] : 0xFFFFFFFFu;
         bmf_gpu_texture_desc desc = { 0 };
         desc.format = BMF_GPU_FORMAT_RGBA8_UNORM;
         desc.usage = BMF_GPU_TEXTURE_SAMPLED;
@@ -109,7 +111,7 @@ static void sprites_draw(bmf_ctx* cx, const void* state, f32 alpha) {
         f32 x = sprites_bounce(sprites_unit(index, 0x1111u) + time * (0.05f + 0.25f * sprites_unit(index, 0x2222u)));
         f32 y = sprites_bounce(sprites_unit(index, 0x3333u) + time * (0.05f + 0.25f * sprites_unit(index, 0x4444u)));
         f32 rotation = time * (sprites_unit(index, 0x5555u) - 0.5f) * 4.0f;
-        bmf_draw_sprite(i % SPRITES_LAYERS, sprites_textures[(i / SPRITES_LAYERS) % SPRITES_TEXTURES], uv,
+        bmf_draw_texture(i % SPRITES_LAYERS, sprites_textures[(i / SPRITES_LAYERS) % SPRITES_TEXTURES], uv,
                         bmf_v2_make(x * view.x, y * view.y), bmf_v2_make(size, size), rotation, 0xFFFFFFFFu);
     }
 }

@@ -10,7 +10,7 @@
 // saturate(0.5 - d / (1 + softness)): every distance is an exact Euclidean distance in target
 // pixels (instances are in pixel space, so no derivatives are needed), which makes the result
 // independent of the rasterizer's derivative precision and reproducible on the CPU (tests).
-// Output: color * texture (SPRITE only) * coverage, premultiplied.
+// Output: color * texture (SPRITE only; texels premultiplied) * coverage, premultiplied.
 
 cbuffer draw2d_frame : register(b0) {
     float2 target_size;           // pixels
@@ -156,7 +156,11 @@ float4 ps_main(vs_out input) : SV_Target {
     if (stroke > 0.0) d = abs(d + stroke * 0.5) - stroke * 0.5;
     float coverage = saturate(0.5 - d / (1.0 + input.stroke_softness.y));
     float4 color = input.color;
-    if (input.kind == KIND_SPRITE) color *= sprite_texture.Sample(sprite_sampler, input.uv);
     float alpha = color.a * coverage;
+    if (input.kind == KIND_SPRITE) {
+        // Texels are premultiplied (atlas pages, D-19): tint, then scale by tint alpha and coverage.
+        float4 texel = sprite_texture.Sample(sprite_sampler, input.uv);
+        return float4(color.rgb * texel.rgb * alpha, texel.a * alpha);
+    }
     return float4(color.rgb * alpha, alpha);
 }

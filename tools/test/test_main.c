@@ -6,6 +6,8 @@
 //   test.exe --golden [filter] [--update-golden NAME]   game goldens and the lint (golden.c)
 //   test.exe --perf [filter]  perf budgets of games and bench scenes, benchmark history (perf.c)
 //   test.exe --run-one NAME   run exactly one test in this process (used for expected-crash tests)
+//   test.exe --audio-soak SECONDS   play silence on the default audio device and count underruns
+//                             (task 1B-22; test_audio_soak_main in tests/test_platform_audio.c)
 //   test.exe --game-child GAME FLAGS...   run a test game with bmf_core_run (protocol process tests;
 //                             tests/test_protocol.c: test_game_child_main)
 //
@@ -94,6 +96,11 @@ typedef struct {
     b32 expect_crash;      // runs in a child process; passes if the child dies with an exception
 } bmf_test_entry;
 
+#include "src/base/base_inflate.c"   // tools-only decoders (task 1B-30), tested by the runner
+#include "tools/bake/png.c"
+#include "tools/bake/wav.c"
+#include "tools/bake/bake.c"
+#include "tools/serve/serve_core.c"   // the dev server's protocol pieces (task 1B-45)
 #include "golden.c"        // golden images for unit tests, the game golden runner and the lint
 #include "perf.c"          // perf budgets and the benchmark history (uses golden.c's helpers)
 #include "tests/tests.c"   // via -I<root>; defines TESTS[] (explicit table, no auto-registration)
@@ -181,6 +188,14 @@ void bmf_win32_entry(void) {
     i32 test_count = (i32)(sizeof TESTS / sizeof TESTS[0]);
 
     if (bmf_cstr_eq(first, "--game-child")) bmf_platform_exit(test_game_child_main(args.count, args.values));
+    if (bmf_cstr_eq(first, "--audio-soak")) {
+        i32 seconds = 0;
+        if (bmf_parse_i32(bmf_str_from_cstr(second), &seconds) != BMF_OK || seconds < 1) {
+            bmf_platform_write(BMF_STREAM_STDOUT, "usage: test.exe --audio-soak SECONDS\n", 37);
+            bmf_platform_exit(2);
+        }
+        bmf_platform_exit(test_audio_soak_main(seconds));
+    }
     // --update-golden NAME (anywhere after the mode) selects goldens to rewrite.
     const char* positional[2] = { "", "" };
     i32 positional_count = 0;

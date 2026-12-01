@@ -1,0 +1,37 @@
+# tools/serve
+
+The dev server for web builds (SPEC §12.4, task 1B-45): `serve.exe`, a CRT-free tool on the engine like the baker, linked with `ws2_32` (D-02: dev server only). `build serve <game_dir> [serve flags]` builds the game for wasm (debug), builds `out/tools/win64-debug/serve.exe` and runs it on `out/<game>/wasm-debug`.
+
+```
+serve.exe <dir> [--port N] [--control] [--browser edge|chrome] [--gpu] [--scale F] [--timeout S] [-- <game flags>]
+```
+
+- **Static mode** (no `--control`): serves `<dir>` on `127.0.0.1:<port>` (default 8080) until killed; prints `{"serve":"listening","url":...,"mode":"static"}`. Pages connected to `/ws` reload when `index.html`, `bmf_web.js`, `game.wasm` or `game.pak` changed (once stable for one 250 ms poll); their output lines appear on stdout.
+- **Control mode** (`--control`): an ephemeral port, a headless browser opened at `index.html?control&<game flags>` (`-- --seed 3 --headless` becomes `seed=3&headless`), and the control protocol bridged: this process's stdin goes to the game, the game's stdout and stderr lines come out of this process's stdout and stderr exactly as a native `game.exe --control` prints them, and the exit code is the game's. So an agent drives a web build like a native one: `printf 'step 60\nhash\n' | build serve games/hello --control -- --headless`. The server's own line `{"serve":"listening",...}` goes to stderr. `--scale F` sets the browser's device pixel ratio (`--force-device-scale-factor`) to test high-DPI paths.
+- **Test mode** (`--test`, task 1B-46; the listening line says `"mode":"test"`): as control mode, but the page gets only the game flags (no `control`) and stdin is not read: for runs that end by themselves, like `-- --replay tests/x.bmfr --verify --headless` (the page fetches the replay file before start, relative to the served folder). The exit code is the game's.
+- **`web` lines** (control mode, task 1B-41): request lines that start with `web ` are run by the page as DOM input instead of going to the game, one per animation frame, so the game's input sees them before the next request: `web key CODE down|up [KEY]` (`KeyboardEvent.code`, e.g. `Space`, `KeyA`), `web pointer down|move|up X Y [mouse|touch|pen] [ID]` (CSS pixels from the canvas corner), `web wheel DX DY`, `web focus in|out`, `web visibility hidden|visible`, `web resize W H` (the canvas's CSS size), `web size` (prints canvas and CSS size and the scale), `web gpu` (the WebGPU adapter, whether it is the fallback (software) one, the readback state and live object counts). Each answers `{"ok":1}` (or the size), a bad one `{"ok":0,"error":"bad_web_command",...}`. DOM input reaches the game only in windowed runs (no `--headless`), as on win32.
+- Server errors: `{"serve":"error","error":CODE,"detail":...}` on stderr, exit 3 (`no_browser`, `browser_failed`, `page_timeout` after 30 s, `browser_exited`, `timeout` after `--timeout S`, `listen_failed`, `no_index`); bad arguments exit 2.
+
+## Files
+- `serve_core.{h,c}`: OS-independent pieces, unit-tested: SHA-1 (FIPS 180-4), base64 (RFC 4648), the WebSocket accept key and frames (RFC 6455), HTTP/1.1 request heads (case-insensitive headers, percent-decoded paths, `..`/backslash/NUL refused), the MIME table (`.wasm` is `application/wasm`).
+- `serve_win32.h`: Winsock 2 and Job-object declarations (hand-written, like `src/platform/win32/win32_api.h`).
+- `serve_main.c`: the server loop, the browser launch, the stdin reader, the file watch, the entry.
+
+## Invariants
+- Listens on 127.0.0.1 only. Every response has `Cache-Control: no-store` and COOP/COEP (`same-origin` / `require-corp`), ready for SharedArrayBuffer later.
+- The browser runs with a fresh profile (`%TEMP%\bmf_serve_<pid>`, deleted at the end), its stdio on `NUL` (its own logging never mixes with the game's lines) and inside a Job object with kill-on-close, started suspended until it is in the job: when the server ends, the browser and all its child processes end. Headless flags from spike P0-07: `--headless=new`, a SwiftShader WebGPU adapter unless `--gpu` (`--use-webgpu-adapter=swiftshader`: the same software rasterizer everywhere; not P0-07's `--disable-gpu`, which loses the device as soon as a canvas presents, task 1B-42), background throttling off (rAF keeps running).
+- Bridge messages (WebSocket text, first byte = kind): server to page `i` request bytes, `e` end of input, `r` reload; page to server `h` hello (it becomes the bridge), `o` stdout text, `e` stderr text, `x` exit code, `f` a file the game wrote (binary: u32 path length, path, contents; written relative to the server's working directory, so `shot out/a.png` lands where a native run would put it). Clients must mask their frames; control frames over 125 bytes, reserved bits, unknown opcodes close the connection. Pings get pongs.
+- The page side is `src/platform/web/bmf_web.js`: it connects to `/ws` before calling `bmf_web_start` (so the start line goes through), sends each output line, feeds request bytes into the module between frames (`bmf_web_input`, as many as the protocol's 64-line queue takes; the rest after the next frame) and the end of input once all bytes went in.
+
+## Data layout
+- 32 client slots, each with a receive buffer and a message buffer of 1 GiB address space, committed as they fill (a page's shot PNG arrives as one message: up to 256 MiB at 8192 x 8192) and given back when the connection closes; a 1 MiB stdin ring (one reader thread, the main loop drains it); a 512 MiB address-space file arena reset per request.
+
+## Hot paths
+None that matter: one `WSAPoll` loop with a 10 ms timeout; files are read whole per request and sent with blocking `send` (localhost). A control-mode run of hello (start Edge, load the page, a few requests, quit) takes about 2 s.
+
+## Limits
+- Windows only; one bridge page per server; no HTTPS, no range requests, no POST bodies (ignored); files up to 2 GiB; `--control` needs a build with the protocol (`build wasm debug`).
+- Replay verification through the browser (`serve --test`) and the cross-platform hash gate are task 1B-46.
+
+## Tests
+`tests/test_serve.c` (`serve.sha1_base64`: FIPS 180 vectors incl. 56- and 112-byte messages and one million 'a', RFC 4648 section 10, the RFC 6455 accept key; `serve.websocket_frames`: the RFC 6455 section 5.7 frames, incomplete and refused heads, head round trips at the 125/126/65535/65536 length boundaries; `serve.http`: the RFC 6455 opening handshake, partial heads, query and headers, HTTP/1.0, malformed requests, MIME types). The `serve` host check of `build test` runs a 1A-31-style protocol script (the 5000-byte line, an unknown command, a comment and a blank line, watches, `set`, `hash`, a burst of 160 requests, more than the 64-line queue holds, end of input instead of `quit`) against `games/hello` natively (win64 debug) and through `serve --control` in each installed browser (Edge, Chrome); the outputs must be identical (288 lines, state hashes and float text included; only the start line's `link` and the quit line's frame count are not compared). The `web_input` host check runs hello windowed with `web` lines in Edge and Chrome at scale 1 and in Edge at scale 2: a Space press, a lost focus releasing the held key (the second press counts: jumps 2), a mouse click and a touch tap whose spawn points equal the protocol's `pointer ... screen` at the same place, and the canvas size after `web resize` (640 x 360 physical for 320 x 180 CSS at scale 2).

@@ -15,6 +15,11 @@ void bmf_win32_entry(void) {
         bmf_core_print_error("bad_args", error);
         bmf_platform_exit(1);
     }
+    if (options.help) {   // before the game is resolved: works without game.dll
+        bmf_core_print_help();
+        bmf_platform_flush(BMF_STREAM_STDOUT);
+        bmf_platform_exit(0);
+    }
 #if defined(BMF_GAME_LINK_DLL)
     const bmf_game_desc* game = bmf_core_dll_open(error, (i32)sizeof error);
     if (!game) {

@@ -1,7 +1,7 @@
 // platform.h: the internal platform contract (SPEC §9). Every OS folder under src/platform/
 // implements it; nothing here is in bmf.h. Task 1A-11 covers process start, stdio, time, files,
 // threads, atomics, futex, semaphore, FPU state and DLL loading. Window and events (1A-12), the
-// audio device (1B) and stdin for the control protocol (1A-3x) are added by their tasks.
+// audio device (1B-22) and stdin for the control protocol (1A-3x) are added by their tasks.
 // Virtual memory hooks (bmf_platform_reserve/commit/decommit) are declared in base/base_memory.h.
 //
 // Thread rules: functions marked "main thread only" must be called from the thread that called
@@ -126,6 +126,18 @@ bmf_err bmf_platform_file_write_atomic_parts(const char* path, const void* const
 // Creates the folder `path` (its parent must exist). BMF_OK when it exists already. Errors:
 // BMF_ERR_NOT_FOUND (parent missing), BMF_ERR_RANGE, BMF_ERR_IO. Uses only stack memory. O(1).
 bmf_err bmf_platform_dir_create(const char* path);
+
+typedef struct bmf_dir_entry {
+    const char* name;   // UTF-8, NUL-terminated, without the folder
+    b32 is_dir;
+} bmf_dir_entry;
+
+// Lists the folder `path` (not recursive; no "." or ".."), sorted by name in byte order so the
+// result never depends on the file system's order (task 1B-31). The entries and their names
+// are pushed on `arena`. Errors: BMF_ERR_NOT_FOUND (no such folder), BMF_ERR_RANGE (path too
+// long), BMF_ERR_IO; on an error nothing stays on the arena. Tools (the baker); any thread that
+// owns the arena. O(entries * log entries + name bytes), plus one insertion sort (O(n^2)).
+bmf_err bmf_platform_dir_list(const char* path, bmf_arena* arena, bmf_dir_entry** entries, i32* count);
 
 // Deletes a file. Errors: BMF_ERR_NOT_FOUND, BMF_ERR_RANGE, BMF_ERR_IO. O(1).
 bmf_err bmf_platform_file_delete(const char* path);
@@ -263,6 +275,71 @@ i32 bmf_platform_cpu_count(void);
 
 // 1 on the thread that called bmf_platform_init. Any thread. O(1).
 b32 bmf_platform_is_main_thread(void);
+
+// ================================================================ audio device (task 1B-22)
+// One output stream for the whole process, fed by a render callback on a platform audio thread.
+// The stream is always 48 kHz interleaved stereo f32 for the callback; the backend converts to
+// the device (win32: WASAPI shared mode, event driven; channel mapping in bmf, other sample rates
+// and sample formats through the WASAPI converter). Without a usable device (none present,
+// unplugged, or `null_device`), the thread keeps calling the callback at real-time pace and
+// discards the output, so the producer side behaves the same; it retries the default device every
+// BMF_AUDIO_RETRY_MS and at once when the system's default device changes (win32: endpoint
+// notifications), and reopens the stream when the device is invalidated or stalls.
+enum {
+    BMF_AUDIO_SAMPLE_RATE = 48000,
+    BMF_AUDIO_TARGET_PERIOD_FRAMES = 480,   // 10 ms: the period asked for when the device allows a choice
+    BMF_AUDIO_MAX_CALLBACK_FRAMES = 1024,   // the callback is never asked for more frames at once
+    BMF_AUDIO_RETRY_MS = 200,               // default-device retry interval while no device is open
+    BMF_AUDIO_STALL_MS = 200,               // an open device silent this long is reopened
+};
+
+// Fills frame_count (1..BMF_AUDIO_MAX_CALLBACK_FRAMES) interleaved stereo frames, each sample in
+// [-1, 1]. Runs on the audio thread: must not block, allocate, or call main-thread-only functions.
+typedef void (*bmf_audio_render_fn)(void* user, f32* out, i32 frame_count);
+
+typedef struct bmf_audio_desc {
+    bmf_audio_render_fn render;
+    void* user;
+    b32 null_device;   // 1: never open a device (headless runs, tests); the callback still runs in real time
+} bmf_audio_desc;
+
+typedef enum bmf_audio_mode {
+    BMF_AUDIO_MODE_CLOSED = 0,       // bmf_platform_audio_open not called (or closed)
+    BMF_AUDIO_MODE_NULL = 1,         // no device: rendered in real time and discarded
+    BMF_AUDIO_MODE_LOW_LATENCY = 2,  // WASAPI IAudioClient3 shared stream at the device's own format
+    BMF_AUDIO_MODE_SHARED = 3,       // WASAPI IAudioClient event-driven shared stream
+    BMF_AUDIO_MODE_WEB = 4,          // Web Audio: an AudioWorklet fed by the main thread (task 1B-43)
+} bmf_audio_mode;
+
+typedef struct bmf_audio_stats {
+    bmf_audio_mode mode;
+    i32 device_rate;        // the device's mix format (0 in null mode)
+    i32 device_channels;
+    i32 period_frames;      // device period in 48 kHz frames (null mode: BMF_AUDIO_TARGET_PERIOD_FRAMES)
+    i32 buffer_frames;      // stream buffer in 48 kHz frames (0 in null mode)
+    i64 frames_rendered;    // frames the callback produced since open (all modes)
+    i64 wakes;              // device buffer events since open (elapsed time / wakes = the measured period)
+    i64 underruns;          // device wakes that found the stream buffer already empty: an audible gap
+    i64 opens;              // successful device opens (the first one plus every reopen)
+    i64 open_failures;      // attempts that found no usable device
+    i64 last_open_ns;       // bmf_platform_time_ns() when the current device was opened (0: none)
+    i64 wake_max_ns;        // longest time between two device wakes since the last open
+    i64 render_max_ns;      // longest single callback since open
+} bmf_audio_stats;
+
+// Starts the audio thread, which opens the default output device (or the null device) and calls
+// desc->render from then on. Returns at once; the device opens on the audio thread. At most one
+// stream at a time. Main thread only. O(1) plus thread start.
+void bmf_platform_audio_open(const bmf_audio_desc* desc);
+// Stops the stream and joins the audio thread; the callback is not called afterwards. Safe when
+// not open. Main thread only. O(1) plus waiting for the thread (< one period).
+void bmf_platform_audio_close(void);
+// Counters of the current stream (all zero when closed). Each field is read atomically; fields
+// may come from slightly different moments. Any thread. O(1).
+bmf_audio_stats bmf_platform_audio_stats(void);
+// Asks the audio thread to close and reopen the default device, exactly as when the system's
+// default device changes. Any thread. O(1).
+void bmf_platform_audio_reopen(void);
 
 // ================================================================ keys (task 1A-12)
 // bmf_key is public (bmf.h).

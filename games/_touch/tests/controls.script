@@ -1,0 +1,19 @@
+# games/_touch golden scenario (task 1B-44): the stick held right then up, a button tap.
+# Pointer positions are world meters (the field's camera); the replays check the helpers
+# natively and on wasm.
+seed 1
+size 320x180
+step 5
+pointer 0 -5.0 -2.6 down
+step 30
+pointer 0 -6.2 -1.0 move
+step 30
+golden stick
+pointer 0 -6.2 -1.0 up
+pointer 1 6.4 -2.8 down
+step 1
+golden button
+pointer 1 6.4 -2.8 up
+step 10
+expect presses 1
+expect color 1

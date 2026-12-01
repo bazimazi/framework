@@ -541,3 +541,36 @@ void bmf_input_inject_pointer(i32 slot_index, bmf_input_pointer_change change, b
         slot->owner = INPUT_OWNER_NONE;
     }
 }
+
+// ---------------------------------------------------------------- virtual touch controls (bmf.h, task 1B-44)
+bmf_v2 bmf_touch_stick(const bmf_input* in, bmf_v2 center, f32 radius) {
+    BMF_ASSERT(in && radius > 0.0f && "bmf_touch_stick: input and radius > 0");
+    for (i32 i = 0; i < BMF_INPUT_MAX_POINTERS; i++) {
+        const bmf_pointer* p = &in->pointer[i];
+        if (!p->id || !p->down) continue;
+        bmf_v2 offset = bmf_v2_sub(p->world, center);
+        f32 distance_squared = bmf_v2_dot(offset, offset);
+        if (distance_squared > 2.25f * radius * radius) continue;
+        bmf_v2 value = bmf_v2_scale(offset, 1.0f / radius);
+        f32 length_squared = bmf_v2_dot(value, value);
+        if (length_squared > 1.0f) value = bmf_v2_scale(value, 1.0f / bmf_sqrtf(length_squared));
+        return value;
+    }
+    return bmf_v2_make(0.0f, 0.0f);
+}
+
+bmf_touch_button_state bmf_touch_button(const bmf_input* in, bmf_v2 center, f32 radius) {
+    BMF_ASSERT(in && radius > 0.0f && "bmf_touch_button: input and radius > 0");
+    bmf_touch_button_state state = { 0, 0, 0 };
+    for (i32 i = 0; i < BMF_INPUT_MAX_POINTERS; i++) {
+        const bmf_pointer* p = &in->pointer[i];
+        if (!p->id && !p->released) continue;
+        bmf_v2 offset = bmf_v2_sub(p->world, center);
+        if (bmf_v2_dot(offset, offset) > radius * radius) continue;
+        state.down |= p->down != 0;
+        state.pressed |= p->pressed != 0;
+        state.released |= p->released != 0;
+    }
+    return state;
+}
+

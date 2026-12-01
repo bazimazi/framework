@@ -85,6 +85,7 @@ _framework/
   AGENTS.md            rules for agents (load every session)
   SPEC.md              this file
   API.md               generated compact public-API reference (§17)
+  API-physics.md       generated: its Physics 2D section (§17)
   build.c              the build program (§4)
   bootstrap.bat        builds build.exe from build.c (§4)
   src/
@@ -359,6 +360,7 @@ game.exe --headless --control    agent mode (most common)
 game.exe --replay f.bmfr [--verify]   play replay; --verify checks embedded hashes, exit code
 game.exe --seed N --tick-rate N --scale N
 game.exe --headless --control --no-gpu   simulation only: null GPU backend (D-38), fastest tests
+game.exe --help                  every flag with a one-line description (plain text), exit code 0
 ```
 In `--control` mode, time advances **only** on `step` commands. The game is paused by default, so agent experiments are deterministic.
 
@@ -375,6 +377,7 @@ Requests are one line of space-separated tokens (easy for agents to write). Resp
 | `key NAME down\|up` | raw key (tests bindings) |
 | `get PATH` | `{"ok":1,"path":"ball.pos[3]","value":[1.5,2.0]}` |
 | `set PATH VALUE...` | write a reflected field |
+| `expect PATH VALUE` | fail (`expect_failed`, with field, expected and actual value) unless `get PATH` prints exactly VALUE; recordings keep it and `--verify` checks it |
 | `dump [PREFIX]` | all reflected fields (respecting live counts) |
 | `watch PATH` / `unwatch PATH` | emit `{"event":"watch",...}` each tick when the value changes |
 | `hash` | `{"ok":1,"tick":T,"hash":"16 hex"}`: state-block hash |
@@ -384,7 +387,9 @@ Requests are one line of space-separated tokens (easy for agents to write). Resp
 | `replay PATH` | load replay. Following `step`s consume its inputs |
 | `profile N` | run N ticks, return per-zone stats (§11.3) |
 | `mem` | arena usage and high-water marks |
-| `phys query ...` | ray, point and AABB queries for test assertions |
+| `audio` | audio stream and mixer state: mode, device rate, period, frames rendered, underruns, voices, plays, steals, drops, silent sfx events |
+| `phys query ray X Y DX DY [FIELD]`, `phys query point X Y [FIELD]`, `phys query aabb MINX MINY MAXX MAXY [FIELD]` | ray, point and AABB queries for test assertions (on the first physics field unless FIELD names one) |
+| `phys draw on [FIELD]`, `phys draw off` | the physics debug overlay (bmf_phys_debug_draw) on layer 255 with the camera the game left on layer 0 |
 | `log [LEVEL]` | drain the log ring buffer as a JSON array |
 | `reload` | force game DLL reload |
 | `quit` | exit 0 |
@@ -398,8 +403,8 @@ Errors are reported as `{"ok":0,"error":"unknown_path","detail":"no field 'bal.p
 - GPU timestamp queries: Phase 2.
 
 ### 11.4 Replays and crash dumps
-- Replay file `.bmfr`: header (magic, version, build id, game name, seed, tick_rate, state_layout_hash), then one `bmf_input` per tick (delta + RLE compressed with own codec), then optional `(tick, hash)` checkpoints.
-- On assert failure, crash or `bmf_panic`, the runtime writes `out/crash/<time>.bmfr` (full input log since start) and `.state` (state block at the last good tick), and prints one JSON line to stderr: `{"event":"crash","reason":"...","file":"...","line":N,"tick":T,"replay":"..."}`. Agents reproduce with `--replay`.
+- Replay file `.bmfr`: header (magic, version, build id, game name, seed, tick_rate, state_layout_hash), then one `bmf_input` per tick (delta + RLE compressed with own codec), with state writes and field expectations (`expect`) between ticks, then optional `(tick, hash)` checkpoints.
+- On assert failure, crash or `bmf_panic`, the runtime writes `<exe folder>/crash/<UTC time>-<game>.bmfr` (full input log since start) and `.state` (state block at the last good tick), next to the executable so games outside this repository get them too, and prints one JSON line to stderr: `{"event":"crash","reason":"...","file":"...","line":N,"tick":T,"replay":"..."}`. Agents reproduce with `--replay`.
 
 ### 11.5 Logging
 - `bmf_log(level, fmt, ...)` writes into a ring buffer, and to stderr as JSON lines in `--control` mode.
@@ -463,7 +468,7 @@ It is written from scratch, including SHA-1 and base64 for the WebSocket handsha
 - Bodies: static, kinematic, dynamic, stored SoA. Shapes: circle, capsule, convex polygon (≤ 8 vertices), segment, chain (static only). Sensors. Collision filtering with `category`/`mask` `u32`, plus a group index.
 - Solver: substepped soft-constraint solver (TGS-soft family). Defaults are 4 substeps and 1 relax iteration, with restitution and friction per shape pair (mix rules: max/geometric mean). Warm starting is stored in state.
 - Broadphase: uniform spatial hash with cell size chosen per world. It is rebuilt each tick (derived data) using radix-sorted cell keys.
-- CCD: speculative contacts for all dynamic bodies, plus a TOI sweep for bodies flagged `bullet`. Fast balls MUST NOT tunnel through 0.1 m walls at 100 m/s at 60 Hz.
+- CCD: speculative contacts for all dynamic bodies, plus a TOI sweep (conservative advancement with rotation) of every fast dynamic body against static shapes; bodies flagged `bullet` are also swept against non-bullet moving bodies. Fast balls MUST NOT tunnel through 0.1 m walls at 100 m/s at 60 Hz.
 - **D-40** Sleeping and islands: islands are built deterministically (union-find over contacts and joints in contact-table order); bodies at rest past a sleep timer stop being simulated; contact or explicit API wakes them. Island and sleep state lives in the state block. Needed for pile performance.
 - Joints (Phase 1): distance, revolute, weld, mouse/target.
 - Events: begin-touch, end-touch, hit (with approach speed above a threshold), and sensor enter/exit. They are written to fixed arrays in state and readable within the same tick.
@@ -472,14 +477,14 @@ It is written from scratch, including SHA-1 and base64 for the WebSocket handsha
 
 ### 14.2 Audio (`src/audio/`)
 - Mixer: f32 stereo 48 kHz, fixed voice count (default 64), per-voice gain/pan/pitch, linear-interpolation resampler, and buses (master/music/sfx) with a smoothed gain.
-- **Procedural synth**, the first-class sound source for agents: a `bmf_sfx_desc` POD (oscillator waveform, ADSR, pitch slide, vibrato, noise, a simple low-pass/high-pass filter, duty, repeat). Agents author sounds as data in code. `bmf_sfx_bake` renders to a sample buffer at load time.
+- **Procedural synth**, the first-class sound source for agents: a `bmf_sfx_desc` POD (oscillator waveform, ADSR, pitch slide, vibrato, noise, a simple low-pass/high-pass filter, duty, repeat). Agents author sounds as data in code. `bmf_sfx_bind(cx, id, &desc)` (in init) renders it to a sample buffer on the level arena at load time and binds it to a sound id for `bmf_sfx_play`; `bmf_sfx_preset` gives starting points.
 - Sampled audio: 16-bit PCM from the pak. Streaming music: Phase 2 (own simple ADPCM-style codec; no Vorbis/MP3 decoders).
 - Backends: WASAPI shared mode, event-driven, ~10 ms period. Web: AudioWorklet fed by `postMessage` chunks (~40 ms latency), upgraded to a SharedArrayBuffer ring when `crossOriginIsolated`.
 
 ### 14.3 Assets (`src/asset/`, `tools/bake/`)
 - The baker reads `games/<g>/assets/` and writes `game.pak` plus `out/gen/<g>/assets.h`.
-- `assets.h` contains an enum of asset IDs, such as `BMF_ASSET_TEX_PLAYER`. A typo in an asset name is a **compile error**, not a runtime failure.
-- Pak format: header, table of contents (id, type, offset, size, params), and 64-byte-aligned blobs in final GPU/mixer-ready format (RGBA8 textures pre-packed into atlases, PCM16 audio). The runtime does no decoding or parsing beyond the table of contents.
+- `assets.h` contains an enum of asset IDs, such as `BMF_ASSET_TEX_PLAYER`. A typo in an asset name is a **compile error**, not a runtime failure. Games draw texture assets with `bmf_draw_sprite(layer, id, center, size, rotation, tint)`; textures generated in init (`bmf_tex_gen_*`, ids from `BMF_TEX_GEN_ID_BASE`) draw the same way.
+- Pak format: header, table of contents (id, type, offset, size, params), and 64-byte-aligned blobs in final GPU/mixer-ready format (RGBA8 textures pre-packed into atlases with premultiplied alpha, PCM16 audio). The runtime does no decoding or parsing beyond the table of contents.
 - Native: the pak is memory-mapped. Web: it is fetched once into linear memory.
 - Baker decoders written from scratch: PNG (inflate, all filter types, 8-bit RGB/RGBA/palette/gray) and WAV (PCM16/float32). Phase 2: TTF (glyf quadratic outlines) to MSDF.
 
@@ -491,9 +496,9 @@ It is written from scratch, including SHA-1 and base64 for the WebSocket handsha
 
 1. **Unit tests** (`tests/`): base, math (ULP bounds vs high-precision reference tables), sort, pool, physics primitives, and the PNG round-trip. A plain C runner produces JSON-line results.
 2. **Golden replays** (`games/<g>/tests/*.bmfr`): run with `--replay --verify`. Embedded `(tick, hash)` checkpoints must match.
-3. **Golden images** (`games/<g>/tests/golden/<backend>/*.png`, D-41): kept **per backend** (`d3d11` rendered on WARP, `webgpu` rendered on SwiftShader), because rasterizers differ slightly in antialiasing. Per-pixel tolerance is ±2 per channel, and the max differing-pixel fraction is 0.1%. A cross-backend comparison at a looser tolerance checks shader parity. A failure writes a diff PNG to `out/test/`.
+3. **Golden images** (`games/<g>/tests/golden/<backend>/*.png`, D-41; the engine's own goldens use the same layout under `tests/golden/<backend>/`): kept **per backend** (`d3d11` rendered on WARP, `webgpu` rendered on SwiftShader), because rasterizers differ slightly in antialiasing. Per-pixel tolerance is ±2 per channel, and the max differing-pixel fraction is 0.1%. A cross-backend comparison at a looser tolerance checks shader parity. A failure writes a diff PNG to `out/test/`.
 4. **Cross-platform determinism**: the same replays run in the wasm build (headless Chromium through `tools/serve`) and must produce identical hashes to win64.
-5. **Perf budgets** (`games/<g>/perf.budget`): lines like `zone=tick p99_us<=1500`, run against benchmark replays in release `BMF_AGENT=1` builds. An over-budget result fails the test, and the output gives the zone breakdown.
+5. **Perf budgets** (`games/<g>/perf.budget`): `replay=<file>` lines (the benchmark replays), an optional `size=WxH`, and limits like `zone=tick p99_us<=1500` (also `p50_us`, `mean_us`, `max_us`), run in release `BMF_AGENT=1` builds on the null GPU backend: budgets measure the CPU work of the engine and the game, not the GPU. An over-budget result fails the test, and the output gives the zone breakdown.
 6. **Framework benchmark scenes** (`tests/bench/`): sprites-10k, circles-2k-pile, bullets-1k. Results go to `out/bench/history.jsonl`, so perf regressions are visible over time.
 
 Golden file updates MUST be explicit (`build test --update-golden NAME`) and called out in the change summary. They are never silent.
@@ -516,7 +521,7 @@ Golden file updates MUST be explicit (`build test --update-golden NAME`) and cal
 
 - `AGENTS.md`: the working rules, short. Loaded every session.
 - `SPEC.md`: this file, the architecture and decisions. Read the relevant section before changing a module.
-- `API.md`: **generated** by `build api` from `bmf.h` (signatures plus contract comments, nothing else). It targets under 30k tokens so it fits in context next to game code. Game-building agents read `API.md`, not the framework sources.
+- `API.md`: **generated** by `build api` from `bmf.h`: the signatures with their contract comments plus the types, enums, constants and macros a game uses (nothing else). It targets under 40k tokens (estimated as bytes / 2.07, calibrated against a real tokenizer count) so it fits in context next to game code; `build test` fails above the target. The sections of optional modules (a game may not use them) go to their own generated files, listed in API.md's contents with the file name, each under 20k tokens: `API-physics.md` (Physics 2D). Game-building agents read `API.md` (and a module file when the game uses that module), not the framework sources.
 - Each module directory has a `README.md` header block, under 60 lines, listing invariants, data layout, hot paths and known limits. This is the module's "memory".
 - `docs/decisions.md`: append-only log. Format: `D-xx | date | decision | reason | supersedes`.
 

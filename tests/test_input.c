@@ -481,6 +481,48 @@ static void test_input_bindings(bmf_test* t) {
     bmf_check(t, in.axis[INPUT_TEST_MOVE].x < 0.0f && in.axis[INPUT_TEST_MOVE].y < 0.0f, __FILE__, __LINE__, "dpad down-left");
 }
 
+// ---------------------------------------------------------------- input.touch_controls
+// Task 1B-44: the stateless virtual stick and button over bmf_input.pointer[] (world positions).
+static void test_input_touch_controls(bmf_test* t) {
+    bmf_input in;
+    bmf_memset(&in, 0, sizeof in);
+    bmf_v2 stick = bmf_v2_make(-6.0f, -3.0f);
+    bmf_v2 zero = bmf_touch_stick(&in, stick, 2.0f);
+    bmf_check(t, zero.x == 0.0f && zero.y == 0.0f, __FILE__, __LINE__, "no pointer: (0, 0)");
+    in.pointer[1] = (bmf_pointer){ bmf_v2_make(-5.0f, -3.0f), bmf_v2_make(0.0f, 0.0f), 3, 1, 1, 0, 0 };   // 1 m right of the center
+    bmf_v2 half = bmf_touch_stick(&in, stick, 2.0f);
+    bmf_check(t, half.x == 0.5f && half.y == 0.0f, __FILE__, __LINE__, "half deflection to the right");
+    in.pointer[1].world = bmf_v2_make(-6.0f, -0.5f);   // 2.5 m up: inside 1.5 x radius, clamped to length 1
+    bmf_v2 full = bmf_touch_stick(&in, stick, 2.0f);
+    bmf_check(t, full.x == 0.0f && full.y == 1.0f, __FILE__, __LINE__, "clamped to length 1, +y up");
+    in.pointer[1].world = bmf_v2_make(-6.0f, 0.5f);    // 3.5 m: outside 1.5 x radius
+    bmf_v2 outside = bmf_touch_stick(&in, stick, 2.0f);
+    bmf_check(t, outside.x == 0.0f && outside.y == 0.0f, __FILE__, __LINE__, "outside 1.5 x radius: ignored");
+    in.pointer[1].down = 0;
+    in.pointer[1].world = bmf_v2_make(-5.0f, -3.0f);
+    bmf_v2 up = bmf_touch_stick(&in, stick, 2.0f);
+    bmf_check(t, up.x == 0.0f && up.y == 0.0f, __FILE__, __LINE__, "a pointer that is up does not steer");
+
+    // Button: down, pressed and released from any slot inside the circle.
+    bmf_v2 button = bmf_v2_make(6.0f, -3.0f);
+    bmf_memset(&in, 0, sizeof in);
+    bmf_touch_button_state none = bmf_touch_button(&in, button, 1.0f);
+    bmf_check(t, !none.down && !none.pressed && !none.released, __FILE__, __LINE__, "button: nothing");
+    in.pointer[0] = (bmf_pointer){ bmf_v2_make(5.0f, 5.0f), bmf_v2_make(0.0f, 0.0f), 1, 1, 0, 0, 0 };    // elsewhere
+    in.pointer[2] = (bmf_pointer){ bmf_v2_make(6.5f, -3.5f), bmf_v2_make(0.0f, 0.0f), 4, 1, 1, 0, 0 };   // inside, just down
+    bmf_touch_button_state pressed = bmf_touch_button(&in, button, 1.0f);
+    bmf_check(t, pressed.down && pressed.pressed && !pressed.released, __FILE__, __LINE__, "button pressed");
+    in.pointer[2].pressed = 0;   // the next tick: still held
+    bmf_touch_button_state held = bmf_touch_button(&in, button, 1.0f);
+    bmf_check(t, held.down && !held.pressed && !held.released, __FILE__, __LINE__, "button held: down, not pressed again");
+    in.pointer[2].down = 0; in.pointer[2].pressed = 0; in.pointer[2].released = 1;
+    bmf_touch_button_state released = bmf_touch_button(&in, button, 1.0f);
+    bmf_check(t, !released.down && !released.pressed && released.released, __FILE__, __LINE__, "button released");
+    in.pointer[2].world = bmf_v2_make(7.5f, -3.0f);
+    bmf_touch_button_state missed = bmf_touch_button(&in, button, 1.0f);
+    bmf_check(t, !missed.released, __FILE__, __LINE__, "released outside the circle: not this button");
+}
+
 static void test_input_pointers(bmf_test* t) {
     input_test_init(t);
     bmf_draw2d_view view = { 200, 100, 2.0f };   // 100 x 50 logical pixels

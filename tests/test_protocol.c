@@ -228,12 +228,12 @@ static void test_protocol_commands(bmf_test* t) {
     protocol_expect(t, "\xEF\xBB\xBFhello", "{\"ok\":1,\"bmf\":0,\"game\":\"protocol_test\",\"tick_rate\":60}\n", __LINE__);   // a BOM is skipped
     protocol_expect(t, "help",
         "{\"ok\":1,\"commands\":[\"help\",\"hello\",\"step N (N >= 0)\",\"run\",\"pause\",\"press ACTION [TICKS >= 1]\",\"axis ACTION X Y [TICKS >= 1]\","
-        "\"pointer I(0..3) X Y down|up|move [world|screen]\",\"key NAME down|up\",\"get PATH\",\"set PATH VALUE...\",\"dump [PREFIX]\",\"watch PATH\",\"unwatch PATH\","
-        "\"reload\",\"quit\",\"shot PATH.png [W H]\",\"record start PATH | record stop\",\"replay PATH\",\"snap save|load NAME\",\"hash\",\"profile N (N >= 0)\",\"mem\","
-        "\"log [debug|info|warn|error]\",\"phys query ... (task 1B-09)\"]}\n", __LINE__);
+        "\"pointer I(0..3) X Y down|up|move [world|screen]\",\"key NAME down|up\",\"get PATH\",\"set PATH VALUE...\",\"expect PATH VALUE (VALUE as get prints it)\",\"dump [PREFIX]\",\"watch PATH\",\"unwatch PATH\","
+        "\"reload\",\"quit\",\"shot PATH.png [W H]\",\"audio\",\"record start PATH | record stop\",\"replay PATH\",\"snap save|load NAME\",\"hash\",\"profile N (N >= 0)\",\"mem\","
+        "\"log [debug|info|warn|error]\",\"phys query ray X Y DX DY [FIELD] | phys query point X Y [FIELD] | phys query aabb MINX MINY MAXX MAXY [FIELD] | phys draw on [FIELD] | phys draw off\"]}\n", __LINE__);
     protocol_expect(t, "help me", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: help\"}\n", __LINE__);
     protocol_expect(t, "stpe 1", "{\"ok\":0,\"error\":\"unknown_command\",\"detail\":\"no command 'stpe'; did you mean 'step'?\"}\n", __LINE__);
-    protocol_expect(t, "frobnicate", "{\"ok\":0,\"error\":\"unknown_command\",\"detail\":\"no command 'frobnicate' (help, hello, step, run, pause, press, axis, pointer, key, get, set, dump, watch, unwatch, hash, snap, shot, record, replay, profile, mem, log, reload, quit)\"}\n", __LINE__);
+    protocol_expect(t, "frobnicate", "{\"ok\":0,\"error\":\"unknown_command\",\"detail\":\"no command 'frobnicate' (help, hello, step, run, pause, press, axis, pointer, key, get, set, expect, dump, watch, unwatch, hash, snap, shot, audio, record, replay, profile, mem, log, phys, reload, quit)\"}\n", __LINE__);
     protocol_expect(t, "step", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: step N (N >= 0)\"}\n", __LINE__);
     protocol_expect(t, "step -1", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: step N (N >= 0)\"}\n", __LINE__);
     protocol_expect(t, "step x", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: step N (N >= 0)\"}\n", __LINE__);
@@ -269,11 +269,14 @@ static void test_protocol_commands(bmf_test* t) {
     protocol_expect(t, "mem all", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: mem\"}\n", __LINE__);
     protocol_expect(t, "log loud", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"no log level 'loud' (debug, info, warn, error)\"}\n", __LINE__);
 
-    // Commands of later tasks.
-    struct { const char* request; const char* expected; } later[] = {
-        { "phys query ray 0 0 1 0", "{\"ok\":0,\"error\":\"not_implemented\",\"detail\":\"phys arrives with task 1B-09\"}\n" },
-    };
-    for (i32 i = 0; i < (i32)(sizeof later / sizeof later[0]); i++) protocol_expect(t, later[i].request, later[i].expected, __LINE__);
+    // phys query (1B-09): this game has no physics field; malformed requests answer with the usage.
+    const char* phys_usage = "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: phys query ray X Y DX DY [FIELD] | phys query point X Y [FIELD] | phys query aabb MINX MINY MAXX MAXY [FIELD] | phys draw on [FIELD] | phys draw off\"}\n";
+    protocol_expect(t, "phys query ray 0 0 1 0", "{\"ok\":0,\"error\":\"unknown_path\",\"detail\":\"the game has no physics field (BMF_T_PHYS)\"}\n", __LINE__);
+    protocol_expect(t, "phys query point 0 0 world", "{\"ok\":0,\"error\":\"unknown_path\",\"detail\":\"no physics field 'world'\"}\n", __LINE__);
+    protocol_expect(t, "phys query ray 0 0 1", phys_usage, __LINE__);
+    protocol_expect(t, "phys query cone 0 0", phys_usage, __LINE__);
+    protocol_expect(t, "phys ask point 0 0", phys_usage, __LINE__);
+    protocol_expect(t, "phys query point 0 nan", phys_usage, __LINE__);
 
     // Error codes are a closed set with spellings.
     for (i32 e = 0; e < BMF_PROTOCOL_ERROR_COUNT; e++)
@@ -310,6 +313,112 @@ static void test_protocol_large_response(bmf_test* t) {
     // 400 000 x "255," is 1.6 MB: over the 1 MiB response limit.
     protocol_expect(t, "dump", "{\"ok\":0,\"error\":\"response_too_large\",\"detail\":\"the response is over 1048576 bytes (use dump PREFIX or get PATH[i])\"}\n", __LINE__);
     protocol_expect(t, "get bytes[399999]", "{\"ok\":1,\"path\":\"bytes[399999]\",\"value\":255}\n", __LINE__);
+    protocol_test_finish();
+}
+
+// ---------------------------------------------------------------- protocol.phys_query
+// A game with two physics worlds: `a` holds a static 1 x 1 box at the origin, `b` a disc of radius
+// 0.5 at (5, 0). `phys query` answers on the first world unless FIELD names one.
+typedef struct protocol_phys_state {
+    BMF_PHYS_DECL(4, 4, 0, 4) a;
+    BMF_PHYS_DECL(4, 4, 0, 4) b;
+} protocol_phys_state;
+
+static const bmf_field PROTOCOL_PHYS_FIELDS[] = {
+    { "a", BMF_T_PHYS, offsetof(protocol_phys_state, a.world), 1, 0 },
+    { "b", BMF_T_PHYS, offsetof(protocol_phys_state, b.world), 1, 0 },
+};
+
+static void protocol_phys_init(bmf_ctx* cx, void* state, u64 seed) {
+    protocol_phys_state* s = (protocol_phys_state*)state;
+    bmf_phys_world_desc d = bmf_phys_world_desc_default();
+    d.max_bodies = 4;
+    d.max_shapes = 4;
+    d.max_joints = 0;
+    d.max_contacts = 4;
+    bmf_phys_init(&s->a.world, sizeof s->a, &d);
+    bmf_phys_init(&s->b.world, sizeof s->b, &d);
+    bmf_phys_body_desc bd = bmf_phys_body_desc_default();
+    bd.type = BMF_PHYS_STATIC;
+    bmf_phys_shape_desc sd = bmf_phys_shape_desc_default();
+    sd.geometry = bmf_phys_geometry_polygon(bmf_phys_polygon_make_box(0.5f, 0.5f));
+    bmf_phys_shape_create(&s->a.world, bmf_phys_body_create(&s->a.world, &bd), &sd);
+    bd.position = bmf_v2_make(5.0f, 0.0f);
+    sd.geometry = bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.5f);
+    bmf_phys_shape_create(&s->b.world, bmf_phys_body_create(&s->b.world, &bd), &sd);
+}
+
+static void test_protocol_phys_query(bmf_test* t) {
+    bmf_game_desc game = protocol_test_game();
+    game.name = "protocol_phys";
+    game.state_size = (i32)sizeof(protocol_phys_state);
+    game.fields = PROTOCOL_PHYS_FIELDS;
+    game.field_count = 2;
+    game.state_layout_hash = bmf_fields_hash(PROTOCOL_PHYS_FIELDS, 2);
+    game.init = protocol_phys_init;   // tick and draw stay the protocol test game's: never called here
+    protocol_test_start(t, &game);
+    protocol_expect(t, "phys query point 0 0", "{\"ok\":1,\"field\":\"a\",\"count\":1,\"shapes\":[1]}\n", __LINE__);
+    protocol_expect(t, "phys query point 0 0 b", "{\"ok\":1,\"field\":\"b\",\"count\":0,\"shapes\":[]}\n", __LINE__);
+    protocol_expect(t, "phys query point 5 0.25 b", "{\"ok\":1,\"field\":\"b\",\"count\":1,\"shapes\":[1]}\n", __LINE__);
+    protocol_expect(t, "phys query ray -5 0 10 0",
+                    "{\"ok\":1,\"field\":\"a\",\"count\":1,\"hits\":[{\"shape\":1,\"body\":1,\"point\":[-0.5,0],\"normal\":[-1,0],\"fraction\":0.45}]}\n", __LINE__);
+    protocol_expect(t, "phys query ray 0 0 10 0 b",
+                    "{\"ok\":1,\"field\":\"b\",\"count\":1,\"hits\":[{\"shape\":1,\"body\":1,\"point\":[4.5,0],\"normal\":[-1,0],\"fraction\":0.45}]}\n", __LINE__);
+    protocol_expect(t, "phys query aabb -1 -1 1 1 b", "{\"ok\":1,\"field\":\"b\",\"count\":0,\"shapes\":[]}\n", __LINE__);
+    protocol_expect(t, "phys query aabb -1 -1 1 1", "{\"ok\":1,\"field\":\"a\",\"count\":1,\"shapes\":[1]}\n", __LINE__);
+    protocol_expect(t, "phys query point 0 0 c", "{\"ok\":0,\"error\":\"unknown_path\",\"detail\":\"no physics field 'c'\"}\n", __LINE__);
+    protocol_test_finish();
+}
+
+// ---------------------------------------------------------------- protocol.audio (task 1B-62)
+// The game plays sound 7 (bound to a 0.1 s tone) and sound 8 (unbound) in its first tick.
+static void protocol_audio_tick(bmf_ctx* cx, void* state, const bmf_input* in) {
+    protocol_test_state* s = (protocol_test_state*)state;
+    s->ticks++;
+    if (s->ticks == 1) {
+        bmf_sfx_play(cx, 7, 1.0f, 0.0f);
+        bmf_sfx_play(cx, 8, 0.5f, 0.0f);
+    }
+}
+
+// The `audio` response without its counters that depend on the audio thread's timing.
+static b32 protocol_audio_has(const char* text, const char* part) {
+    return bmf_str_find(bmf_str_from_cstr(text), bmf_str_from_cstr(part), 0) >= 0;
+}
+
+static void test_protocol_audio(bmf_test* t) {
+    bmf_game_desc game = protocol_test_game();
+    game.name = "protocol_audio";
+    game.tick = protocol_audio_tick;
+    protocol_test_start(t, &game);
+    protocol_expect(t, "audio", "{\"ok\":1,\"mode\":\"closed\",\"device_rate\":0,\"device_channels\":0,\"period_frames\":0,\"buffer_frames\":0,"
+                    "\"frames_rendered\":0,\"underruns\":0,\"opens\":0,\"voices_playing\":0,\"plays\":0,\"voices_stolen\":0,\"plays_dropped\":0,"
+                    "\"commands_dropped\":0,\"sfx_played\":0,\"sfx_silent\":0,\"sfx_dropped\":0}\n", __LINE__);
+    static i16 tone[4800];
+    for (i32 i = 0; i < 4800; i++) tone[i] = (i16)((i / 50) % 2 ? 8000 : -8000);
+    bmf_mixer_sound sound = { tone, 4800, 1, 48000 };
+    bmf_core_sound_set(7, sound);
+    bmf_core_audio_open(1);   // the null device: the audio thread renders in real time and discards
+    protocol_expect(t, "step 1", "{\"ok\":1,\"tick\":1}\n", __LINE__);
+    // The play reaches the mixer when the audio thread next renders (within one 10 ms period). Wait
+    // for both counters: the mixer counts the play when a render starts, the stream its frames after it returns.
+    i64 waited = 0;
+    while ((bmf_atomic_load_i64(&bmf_core_audio_mixer()->stats.plays) < 1 || bmf_platform_audio_stats().frames_rendered == 0) && waited < 2000000000) {
+        bmf_platform_sleep_ns(1000000);
+        waited += 1000000;
+    }
+    protocol_capture.length = 0;
+    bmf_protocol_execute(bmf_str_from_cstr("audio"));
+    const char* text = protocol_capture.text;
+    char message[1400];
+    bmf_fmt_buf(message, (i32)sizeof message, "audio after a bound and an unbound sfx: %s", text);
+    bmf_check(t, protocol_audio_has(text, "\"mode\":\"null\"") && protocol_audio_has(text, "\"period_frames\":480") &&
+              protocol_audio_has(text, "\"plays\":1,") && protocol_audio_has(text, "\"plays_dropped\":0,\"commands_dropped\":0,\"sfx_played\":2,\"sfx_silent\":1,\"sfx_dropped\":0}") &&
+              !protocol_audio_has(text, "\"frames_rendered\":0,"), __FILE__, __LINE__, message);
+    bmf_test_note(t, text);
+    bmf_core_audio_close();
+    bmf_mixer_sound none = { 0, 0, 0, 0 };
+    bmf_core_sound_set(7, none);
     protocol_test_finish();
 }
 
@@ -387,7 +496,7 @@ static void test_protocol_process(bmf_test* t) {
     length += bmf_fmt_buf(script + length, (i32)sizeof script - length, "bogus\n# a comment\n\nquit\nstep 1\n");
     u32 code = protocol_test_spawn("--headless --control --no-gpu", script, length, out, (i32)sizeof out);
     const char* expected =
-        "{\"event\":\"start\",\"game\":\"protocol_test\",\"tick_rate\":60,\"seed\":0,\"mode\":\"headless\",\"gpu\":\"null\",\"link\":\"static\"}\n"
+        "{\"event\":\"start\",\"game\":\"protocol_test\",\"tick_rate\":60,\"seed\":0,\"mode\":\"headless\",\"gpu\":\"null\",\"assets\":0,\"link\":\"static\"}\n"
         "{\"ok\":1,\"bmf\":0,\"game\":\"protocol_test\",\"tick_rate\":60}\n"
         "{\"ok\":1,\"tick\":3}\n"
         "{\"ok\":1}\n"
@@ -397,7 +506,7 @@ static void test_protocol_process(bmf_test* t) {
         "{\"ok\":1,\"path\":\"jump.releases\",\"value\":1}\n"
         "{\"ok\":1,\"fields\":{\"jump.down\":0,\"jump.presses\":1,\"jump.releases\":1}}\n"
         "{\"ok\":0,\"error\":\"line_too_long\",\"detail\":\"a request line is at most 4095 bytes\"}\n"
-        "{\"ok\":0,\"error\":\"unknown_command\",\"detail\":\"no command 'bogus' (help, hello, step, run, pause, press, axis, pointer, key, get, set, dump, watch, unwatch, hash, snap, shot, record, replay, profile, mem, log, reload, quit)\"}\n"
+        "{\"ok\":0,\"error\":\"unknown_command\",\"detail\":\"no command 'bogus' (help, hello, step, run, pause, press, axis, pointer, key, get, set, expect, dump, watch, unwatch, hash, snap, shot, audio, record, replay, profile, mem, log, phys, reload, quit)\"}\n"
         "{\"ok\":1}\n"
         "{\"event\":\"quit\",\"tick\":5,";   // frames depends on how lines were batched
     char message[2048];

@@ -27,6 +27,13 @@ static struct {
     b32 sfx_in_draw;           // expected-crash test
 } core_test_log;
 
+// Procedural sound settings of the test game (1B-60); not reset by core_test_start.
+static struct {
+    u32 bind_sound;            // init binds BMF_SFX_PRESET_COIN to this id when not 0
+    i32 bound_frames;          // what that bmf_sfx_bind returned
+    u32 play_sound;            // tick plays this id when not 0
+} core_test_sound;
+
 static void core_test_init(bmf_ctx* cx, void* state, u64 seed) {
     core_test_state* s = (core_test_state*)state;
     b32 zero = 1;
@@ -35,6 +42,10 @@ static void core_test_init(bmf_ctx* cx, void* state, u64 seed) {
     s->init_calls++;
     s->seed = seed;
     s->dt_bits = bmf_f32_bits(cx->dt);
+    if (core_test_sound.bind_sound) {
+        bmf_sfx_desc coin = bmf_sfx_preset(BMF_SFX_PRESET_COIN);
+        core_test_sound.bound_frames = bmf_sfx_bind(cx, core_test_sound.bind_sound, &coin);
+    }
 }
 
 static void core_test_tick(bmf_ctx* cx, void* state, const bmf_input* in) {
@@ -46,7 +57,9 @@ static void core_test_tick(bmf_ctx* cx, void* state, const bmf_input* in) {
         s->released[s->tick_calls] = in->released;
     }
     s->tick_calls++;
-    for (i32 i = 0; i < s->sfx_per_tick; i++) bmf_sfx_play(cx, (u32)i, 1.0f, 0.0f);
+    // Odd ids: volume 0.75, pan 0.5 (right); even ids: volume 0.5, pan -0.5.
+    for (i32 i = 0; i < s->sfx_per_tick; i++) bmf_sfx_play(cx, (u32)i, i % 2 ? 0.75f : 0.5f, i % 2 ? 0.5f : -0.5f);
+    if (core_test_sound.play_sound) bmf_sfx_play(cx, core_test_sound.play_sound, 1.0f, 0.0f);
 }
 
 static void core_test_draw(bmf_ctx* cx, const void* state, f32 alpha) {
@@ -159,7 +172,7 @@ static void test_core_check_game(bmf_test* t) {
         { "no_fields", "field_count 2 out of range 0..4096 (or no table)" },
         { "bad_name", "field 0 \"bad name\": name must be 1..63 bytes of a-z A-Z 0-9 _ ." },
         { "duplicate", "field 1 \"a\": duplicate name (also field 0)" },
-        { "bad_type", "field 0 \"a\": unknown type 12" },
+        { "bad_type", "field 0 \"a\": unknown type 13" },
         { "reserved", "field 0 \"tick\": the name is a built-in path" },
         { "layout_hash", "state_layout_hash 0x5 does not match the field table: set it to 0x" },
         { "zero_count", "field 0 \"a\": count 0 must be >= 1" },
@@ -230,9 +243,14 @@ static void test_core_parse_args(bmf_test* t) {
     bmf_check_eq_u64(t, bmf_f32_bits(o.time_scale), bmf_f32_bits(0.5f), __FILE__, __LINE__, "time scale");
     const char* profiled[] = { "game.exe", "--headless", "--replay", "x.bmfr", "--profile" };
     bmf_check(t, core_test_parse(5, profiled, &o, error) == BMF_OK && o.profile && !o.verify, __FILE__, __LINE__, "--profile with --replay");
+    bmf_check(t, !o.help, __FILE__, __LINE__, "help is off by default");
+    // --help (1B-64) wins over everything, a malformed flag before it included; nothing else is set.
+    const char* help[] = { "game.exe", "--headless", "--seed", "x", "--help", "--bogus" };
+    bmf_check(t, core_test_parse(6, help, &o, error) == BMF_OK && o.help && !o.headless && o.seed == 0, __FILE__, __LINE__, "--help");
 
     struct { i32 count; const char* values[3]; const char* expected; } bad[] = {
-        { 2, { "game.exe", "--bogus" }, "unknown argument \"--bogus\"" },
+        { 2, { "game.exe", "--bogus" }, "unknown argument \"--bogus\" (flags: --headless --control --no-gpu --replay FILE --verify --profile "
+                                        "--seed N --tick-rate N --scale X --size WxH --jobs N --help; --help describes them)" },
         { 2, { "game.exe", "headless" }, "unknown argument \"headless\"" },
         { 2, { "game.exe", "--seed" }, "--seed needs a value" },
         { 3, { "game.exe", "--seed", "-1" }, "--seed \"-1\": expected an integer 0..9223372036854775807" },
@@ -382,6 +400,115 @@ static void test_core_tick_input_events(bmf_test* t) {
     bmf_core_step(1);
     bmf_check_eq_i64(t, bmf_core_get_stats().sfx_played, 7 + BMF_CORE_MAX_SFX_PER_TICK, __FILE__, __LINE__, "the queue is empty again after a tick");
     bmf_core_stop();
+}
+
+// ---------------------------------------------------------------- core.sfx_to_mixer
+// bmf_sfx_play events reach the mixer while the stream is open (null device: no sound card
+// needed); unbound ids and events while closed are counted as silent.
+static void test_core_sfx_to_mixer(bmf_test* t) {
+    static i16 samples[4800];
+    for (i32 i = 0; i < 4800; i++) samples[i] = 8000;
+    bmf_mixer_sound sound = { samples, 4800, 1, 48000 };
+    bmf_core_sound_set(1, sound);
+    bmf_game_desc game = core_test_game();
+    bmf_core_options options = core_test_options();
+    core_test_state* s = core_test_start(t, &game, &options);
+
+    s->sfx_per_tick = 3;   // ids 0, 1, 2: only 1 is bound
+    bmf_core_step(1);
+    bmf_core_stats stats = bmf_core_get_stats();
+    bmf_check(t, stats.sfx_played == 3 && stats.sfx_silent == 3, __FILE__, __LINE__, "stream closed: delivered, all silent");
+
+    bmf_core_audio_open(1);
+    bmf_mixer* mixer = bmf_core_audio_mixer();
+    bmf_core_step(1);
+    stats = bmf_core_get_stats();
+    bmf_check(t, stats.sfx_played == 6 && stats.sfx_silent == 5, __FILE__, __LINE__, "stream open: the bound id plays, ids 0 and 2 are silent");
+    i64 plays = 0;
+    for (i32 waited = 0; waited < 500 && plays == 0; waited += 5) {
+        plays = bmf_atomic_load_i64(&mixer->stats.plays);
+        if (plays == 0) bmf_platform_sleep_ns(5000000);
+    }
+    bmf_check_eq_i64(t, plays, 1, __FILE__, __LINE__, "the audio thread applied the play");
+    bmf_core_audio_close();
+    const bmf_mixer_play_desc* play = &mixer->commands[0].play;
+    bmf_check(t, mixer->commands[0].type == BMF_MIXER_COMMAND_PLAY && play->sound.samples == samples && play->sound.frame_count == 4800 &&
+                 play->gain == 0.75f && play->pan == 0.5f && play->pitch == 1.0f && play->bus == BMF_MIXER_BUS_SFX &&
+                 play->priority == 0 && !play->loop,
+              __FILE__, __LINE__, "play: the bound sound, volume as gain, pan, pitch 1, sfx bus");
+
+    bmf_core_step(1);
+    bmf_check_eq_i64(t, bmf_core_get_stats().sfx_silent, 8, __FILE__, __LINE__, "closed again: silent");
+    bmf_core_audio_close();   // safe when closed
+    bmf_mixer_sound none = { 0, 0, 0, 0 };
+    bmf_core_sound_set(1, none);
+    bmf_core_stop();
+}
+
+// ---------------------------------------------------------------- core.sfx_bind
+// Task 1B-60: a game bakes a preset in init (bmf_sfx_bind) and plays it with bmf_sfx_play; the
+// mixer receives exactly the baked samples, which live on the level arena.
+static void test_core_sfx_bind(bmf_test* t) {
+    bmf_game_desc game = core_test_game();
+    bmf_core_options options = core_test_options();
+    core_test_sound.bind_sound = 900;
+    core_test_sound.play_sound = 900;
+    core_test_start(t, &game, &options);
+    bmf_sfx_desc coin = bmf_sfx_preset(BMF_SFX_PRESET_COIN);
+    i32 frames = bmf_sfx_frame_count(&coin);
+    bmf_check_eq_i64(t, core_test_sound.bound_frames, frames, __FILE__, __LINE__, "bmf_sfx_bind returns the frame count");
+    bmf_arena* level = bmf_core_ctx()->level;
+    bmf_check(t, level->used >= (i64)frames * 2 && bmf_core_sound_is_bound(900) && !bmf_core_sound_is_bound(899), __FILE__, __LINE__, "samples on the level arena, id 900 bound");
+
+    bmf_core_audio_open(1);
+    bmf_mixer* mixer = bmf_core_audio_mixer();
+    bmf_core_step(1);
+    bmf_core_stats stats = bmf_core_get_stats();
+    bmf_check(t, stats.sfx_played == 1 && stats.sfx_silent == 0, __FILE__, __LINE__, "the bound id plays");
+    i64 plays = 0;
+    for (i32 waited = 0; waited < 500 && plays == 0; waited += 5) {
+        plays = bmf_atomic_load_i64(&mixer->stats.plays);
+        if (plays == 0) bmf_platform_sleep_ns(5000000);
+    }
+    bmf_core_audio_close();
+    bmf_check_eq_i64(t, plays, 1, __FILE__, __LINE__, "the audio thread applied the play");
+    const bmf_mixer_play_desc* play = &mixer->commands[0].play;
+    const u8* samples = (const u8*)play->sound.samples;
+    u64 at = (u64)(size_t)samples, level_start = (u64)(size_t)level->base;
+    char message[256];
+    bmf_fmt_buf(message, (i32)sizeof message, "the play: the baked mono 48 kHz sound, on the level arena (type %i, frames %i, samples %lx, level %lx + %li)",
+                (i32)mixer->commands[0].type, play->sound.frame_count, at, level_start, level->used);
+    bmf_check(t, mixer->commands[0].type == BMF_MIXER_COMMAND_PLAY && play->sound.frame_count == frames && play->sound.channel_count == 1 &&
+                 play->sound.sample_rate == 48000 && at >= level_start && at + (u64)frames * 2 <= level_start + (u64)level->used,
+              __FILE__, __LINE__, message);
+    // The same desc baked again elsewhere gives the same samples (deterministic bake).
+    bmf_arena* scratch = &bmf_core_memory()->scratch[0];
+    i64 mark = bmf_arena_mark(scratch);
+    bmf_mixer_sound again = bmf_sfx_bake(&coin, scratch);
+    bmf_check(t, again.frame_count == frames && samples && bmf_memcmp(again.samples, samples, (i64)frames * 2) == 0, __FILE__, __LINE__, "the mixer got exactly the baked samples");
+    bmf_arena_pop_to(scratch, mark);
+
+    // A reset reload runs init again: it binds the id again (replacing it is allowed).
+    bmf_core_stop();
+    core_test_start(t, &game, &options);
+    bmf_check_eq_i64(t, core_test_sound.bound_frames, frames, __FILE__, __LINE__, "binding a bound id again replaces it");
+    bmf_core_stop();
+    bmf_mixer_sound none = { 0, 0, 0, 0 };
+    bmf_core_sound_set(900, none);
+    bmf_check(t, !bmf_core_sound_is_bound(900), __FILE__, __LINE__, "unbound by bmf_core_sound_set");
+    core_test_sound.bind_sound = 0;
+    core_test_sound.play_sound = 0;
+}
+
+// An id that holds an asset sound asserts (expected crash).
+static void test_core_sfx_bind_asset_id(bmf_test* t) {
+    static i16 samples[480];
+    bmf_mixer_sound sound = { samples, 480, 1, 48000 };
+    bmf_core_sound_set(5, sound);   // as the pak loader binds asset sounds
+    bmf_game_desc game = core_test_game();
+    bmf_core_options options = core_test_options();
+    core_test_sound.bind_sound = 5;
+    core_test_start(t, &game, &options);
 }
 
 // ---------------------------------------------------------------- core.swap

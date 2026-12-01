@@ -17,6 +17,10 @@
 //   key NAME down|up              a raw key event (bmf_key_name spelling), through the bindings
 //   get PATH                      {"ok":1,"path":PATH,"value":V}
 //   set PATH VALUE...             writes one element: {"ok":1,"path":PATH,"value":V} (the new value)
+//   expect PATH VALUE             fails unless `get PATH` prints exactly VALUE (its tokens joined by
+//                                 one space): {"ok":1,"path":PATH,"value":V}, else expect_failed with
+//                                 "PATH: expected E, actual A"; recordings store it (replay.h record
+//                                 0x04), so --replay --verify checks it at the same point (task 1B-63)
 //   dump [PREFIX]                 {"ok":1,"fields":{PATH:V,...}} (live elements only)
 //   watch PATH | unwatch PATH     after every tick whose end changes the value (or its error):
 //                                 {"event":"watch","path":PATH,"tick":T,"value":V} (or "error")
@@ -89,6 +93,7 @@ typedef enum bmf_protocol_error {
     BMF_PROTOCOL_UNKNOWN_SNAP,          // "unknown_snap": snap load of a name never saved (or saved with another layout)
     BMF_PROTOCOL_TOO_MANY_SNAPS,        // "too_many_snaps": snap save of a 17th name
     BMF_PROTOCOL_NONFINITE_STATE,       // "nonfinite_state": hash found NaN/Inf in a reflected float (D-37 rule 11)
+    BMF_PROTOCOL_EXPECT_FAILED,         // "expect_failed": `expect PATH VALUE` found another value
     BMF_PROTOCOL_ERROR_COUNT,
 } bmf_protocol_error;
 
@@ -109,11 +114,25 @@ void bmf_protocol_begin(bmf_protocol_output_fn output, void* user);
 void bmf_protocol_end(void);
 
 // bmf_protocol_begin with stdout, plus the stdin reader thread. Once per process: the reader is
-// never joined (it blocks in a read until the process exits). O(1) plus thread start.
+// never joined (it blocks in a read until the process exits). O(1) plus thread start. On the web
+// there is no thread: the page feeds the request bytes with bmf_protocol_feed (task 1B-45).
 void bmf_protocol_start(void);
 
+// 1 after bmf_protocol_start. O(1).
+b32 bmf_protocol_started(void);
+
+// Appends request bytes (lines end with '\n'; a '\r' before it is ignored by the parser) to the
+// queue the main thread executes in bmf_protocol_poll. Returns how many bytes were taken: fewer
+// than `length` when the queue holds BMF_PROTOCOL_QUEUE_LINES lines (feed the rest later). One
+// producer at a time: the stdin reader thread natively, the main thread on the web. O(length).
+i32 bmf_protocol_feed(const char* data, i32 length);
+
+// The end of the input (a last line without '\n' is queued first): the main thread quits when it
+// gets there. Returns 0 when the queue is full (call again later). O(1).
+b32 bmf_protocol_feed_end(void);
+
 // Executes every request line the reader has queued. When `wait` is set and no line is queued,
-// blocks until one arrives (headless and paused: nothing else to do). At the end of stdin it
+// blocks until one arrives (headless and paused: nothing else to do; never on the web). At the end of stdin it
 // requests quit (bmf_core_request_quit). O(lines).
 void bmf_protocol_poll(b32 wait);
 
@@ -132,5 +151,11 @@ b32 bmf_protocol_running(void);
 // protocol is active, input holds count down (a hold that ends is released before the next
 // tick samples input) and watches report changes. O(actions + watches x value size).
 void bmf_protocol_after_tick(void);
+
+// Draw hook, called by the engine right after the game's draw callback: with `phys draw on`, draws
+// the chosen physics world (bmf_phys_debug_draw, everything) on layer 255 with the camera the game
+// left on layer 0 (a screen camera there: the default world camera), lines 1.5 logical pixels.
+// O(shapes + contacts + joints) while on, O(1) off.
+void bmf_protocol_after_draw(void);
 
 #endif // BMF_PROTOCOL_H

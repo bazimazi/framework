@@ -1,6 +1,9 @@
 // replay.c: recording and replaying input (task 1A-33). Format and contracts in replay.h.
 
-enum { REPLAY_TAG_INPUT = 1, REPLAY_TAG_INPUT_SAME = 2, REPLAY_TAG_STATE = 3 };
+enum { REPLAY_TAG_INPUT = 1, REPLAY_TAG_INPUT_SAME = 2, REPLAY_TAG_STATE = 3, REPLAY_TAG_EXPECT = 4 };
+
+// Input records advance the tick; state and expectation records sit between ticks.
+static b32 replay_tag_is_tick(u8 tag) { return tag == REPLAY_TAG_INPUT || tag == REPLAY_TAG_INPUT_SAME; }
 
 // ---------------------------------------------------------------- RLE codec
 i64 bmf_replay_rle_bound(i64 n) { return n + n / 128 + 2; }
@@ -85,12 +88,21 @@ static i64 replay_record_size(const u8* stream, i64 size, i64 at) {
         }
         return 9 + consumed;
     }
+    if (tag == REPLAY_TAG_EXPECT) {
+        if (size - at < 5) return -1;
+        u16 path_length, value_length;
+        bmf_memcpy(&path_length, stream + at + 1, 2);
+        bmf_memcpy(&value_length, stream + at + 3, 2);
+        if (path_length < 1 || path_length > BMF_REPLAY_EXPECT_PATH_MAX || value_length > BMF_REPLAY_EXPECT_VALUE_MAX) return -1;
+        i64 n = 5 + (i64)path_length + value_length;
+        return n <= size - at ? n : -1;
+    }
     return -1;
 }
 
 static b32 replay_header_valid(const bmf_replay_header* h, i64 size) {
     if (size < (i64)sizeof *h || bmf_memcmp(h->magic, "BMFR", 4) != 0) return 0;
-    if (h->version != BMF_REPLAY_VERSION || h->header_size != sizeof *h) return 0;
+    if (h->version < 1 || h->version > BMF_REPLAY_VERSION || h->header_size != sizeof *h) return 0;
     if (h->state_size < 1 || h->field_count < 0 || h->field_count > BMF_FIELD_MAX_COUNT || h->checkpoint_count < 0) return 0;
     if (h->end_tick < h->start_tick || h->tick_rate < BMF_CORE_MIN_TICK_RATE || h->tick_rate > BMF_CORE_MAX_TICK_RATE) return 0;
     i64 stride = 16 + 8 * (i64)h->field_count;
@@ -109,10 +121,10 @@ i64 bmf_replay_input_offset(const u8* file, i64 size, i64 tick) {
     i64 current = h.start_tick;
     for (i64 at = 0; at < h.stream_bytes;) {
         u8 tag = stream[at];
-        if (tag != REPLAY_TAG_STATE && current == tick) return h.stream_offset + at + 1;
+        if (replay_tag_is_tick(tag) && current == tick) return h.stream_offset + at + 1;
         i64 n = replay_record_size(stream, h.stream_bytes, at);
         if (n < 0) return -1;
-        if (tag != REPLAY_TAG_STATE) current++;
+        if (replay_tag_is_tick(tag)) current++;
         at += n;
     }
     return -1;
@@ -197,7 +209,9 @@ static void replay_checkpoint(replay_recorder* rec) {
 }
 
 static void replay_recorder_begin(replay_recorder* rec) {
-    i64 state_reserve = BMF_CORE_MAX_STATE_SIZE;   // address space only: any game, any reload
+    // Address space only: any game, any reload. The web has no hot reload, and wasm memory grows
+    // to cover everything below a commit, so there it is the game's own state reserve.
+    i64 state_reserve = BMF_OS_WEB ? bmf_core_memory()->game_state.reserved : (i64)BMF_CORE_MAX_STATE_SIZE;
     if (!rec->reserved) {
         rec->reserved = replay_reserve(&rec->state, rec->name, bmf_replay_rle_bound(state_reserve) + 64) &&
                         replay_reserve(&rec->stream, rec->name, BMF_REPLAY_STREAM_RESERVE) &&
@@ -279,6 +293,18 @@ static void replay_recorder_state_write(replay_recorder* rec, i32 offset, i32 si
     bmf_memcpy(p + 5, &s, 4);
     i64 n = bmf_replay_rle_encode((const u8*)bmf_core_state() + offset, size, p + 9);
     bmf_arena_pop_to(&rec->stream, bmf_arena_mark(&rec->stream) - bound + 9 + n);
+}
+
+static void replay_recorder_expect(replay_recorder* rec, bmf_str path, bmf_str value) {
+    if (!rec->active || rec->broken) return;
+    u8* p = replay_push(&rec->stream, 5 + (i64)path.len + value.len);
+    if (!p) { rec->broken = "out of record memory"; return; }
+    u16 path_length = (u16)path.len, value_length = (u16)value.len;
+    p[0] = REPLAY_TAG_EXPECT;
+    bmf_memcpy(p + 1, &path_length, 2);
+    bmf_memcpy(p + 3, &value_length, 2);
+    bmf_memcpy(p + 5, path.ptr, path.len);
+    bmf_memcpy(p + 5 + path.len, value.ptr, value.len);
 }
 
 static void replay_recorder_after_tick(replay_recorder* rec) {
@@ -441,29 +467,70 @@ static void replay_player_check(void) {
     }
 }
 
-// Applies state records up to the next input record; at the end of the stream, ends the replay.
+// An expectation record (verify only): the field's value text must equal the recorded one. On a
+// difference reports it and stops the replay (returns 0).
+static b32 replay_player_expect(const u8* record) {
+    if (!replay_player.verify) return 1;
+    u16 path_length, value_length;
+    bmf_memcpy(&path_length, record + 1, 2);
+    bmf_memcpy(&value_length, record + 3, 2);
+    bmf_str path = bmf_str_make((const char*)record + 5, path_length);
+    bmf_str expected = bmf_str_make((const char*)record + 5 + path_length, value_length);
+    bmf_reflect r = bmf_core_reflect();
+    bmf_json_writer value;
+    bmf_json_init(&value, replay_value, (i32)sizeof replay_value);
+    char detail[256];
+    detail[0] = 0;
+    b32 resolved = bmf_reflect_get(&r, path, &value, detail, (i32)sizeof detail) == BMF_REFLECT_OK && !value.overflow;
+    bmf_str actual = resolved ? bmf_str_make(replay_value, value.len) : bmf_str_from_cstr(detail);
+    if (resolved && bmf_str_eq(actual, expected)) return 1;
+    bmf_json_writer w;
+    bmf_json_init(&w, replay_line, (i32)sizeof replay_line);
+    bmf_json_object_begin(&w);
+    bmf_json_key(&w, "event"); bmf_json_string(&w, "replay");
+    bmf_json_key(&w, "verify"); bmf_json_string(&w, "expect_failed");
+    bmf_json_key(&w, "tick"); bmf_json_i64(&w, bmf_core_ctx()->tick);
+    bmf_json_key(&w, "path"); bmf_json_str(&w, path);
+    bmf_json_key(&w, "expected"); bmf_json_str(&w, expected);
+    bmf_json_key(&w, "actual"); bmf_json_str(&w, actual);
+    bmf_json_object_end(&w);
+    bmf_protocol_write_event(replay_line, w.len);
+    replay_player.mismatch = 1;
+    replay_player_close();
+    return 0;
+}
+
+// Applies state and expectation records up to the next input record (a failed expectation closes
+// the player); at the end of the stream, ends the replay.
 static void replay_player_apply_state_records(void) {
     const u8* s = replay_player.stream;
     i64 size = replay_player.header.stream_bytes;
-    while (replay_player.at < size && s[replay_player.at] == REPLAY_TAG_STATE) {
+    while (replay_player.active && replay_player.at >= 0 && replay_player.at < size && !replay_tag_is_tick(s[replay_player.at])) {
         i64 n = replay_record_size(s, size, replay_player.at);
+        if (n < 0) { replay_player.at = -1; return; }
+        if (s[replay_player.at] == REPLAY_TAG_EXPECT) {
+            const u8* record = s + replay_player.at;
+            replay_player.at += n;
+            replay_player_expect(record);
+            continue;
+        }
         u32 offset, length;
         bmf_memcpy(&offset, s + replay_player.at + 1, 4);
         bmf_memcpy(&length, s + replay_player.at + 5, 4);
-        if (n < 0 || (u64)offset + length > (u64)replay_player.header.state_size) { replay_player.at = -1; return; }
+        if ((u64)offset + length > (u64)replay_player.header.state_size) { replay_player.at = -1; return; }
         bmf_replay_rle_decode(s + replay_player.at + 9, n - 9, (u8*)bmf_core_state() + offset, length);
         bmf_replay_note_state_write((i32)offset, (i32)length);
         replay_player.at += n;
     }
 }
 
-// 1 when an input record follows (state records before it are skipped, not applied: they apply
-// just before that input, i.e. after anything the caller does between the ticks).
+// 1 when an input record follows (state and expectation records before it are skipped, not
+// applied: they apply just before that input, i.e. after anything the caller does between the ticks).
 static b32 replay_player_input_ahead(void) {
     const u8* s = replay_player.stream;
     i64 size = replay_player.header.stream_bytes;
     for (i64 at = replay_player.at; at >= 0 && at < size;) {
-        if (s[at] != REPLAY_TAG_STATE) return 1;
+        if (replay_tag_is_tick(s[at])) return 1;
         i64 n = replay_record_size(s, size, at);
         if (n < 0) return 1;   // malformed: next_input reports it
         at += n;
@@ -474,7 +541,8 @@ static b32 replay_player_input_ahead(void) {
 static void replay_player_finish_if_done(void) {
     if (!replay_player.active) return;
     if (replay_player.at >= 0 && replay_player_input_ahead()) return;
-    replay_player_apply_state_records();   // trailing state writes, then the end
+    replay_player_apply_state_records();   // trailing state writes and expectations, then the end
+    if (!replay_player.active) return;      // a failed expectation ended it
     if (replay_player.at < 0) {
         bmf_core_print_error("replay_corrupt", "the replay's record stream is malformed");
         replay_player.mismatch = 1;
@@ -500,7 +568,7 @@ bmf_err bmf_replay_peek(const char* path, bmf_replay_header* out, char* error, i
     }
     bmf_platform_file_unmap(&map);
     if (!valid) {
-        bmf_fmt_buf(error, error_capacity, "'%s' is not a version %i .bmfr replay", path, (i32)BMF_REPLAY_VERSION);
+        bmf_fmt_buf(error, error_capacity, "'%s' is not a .bmfr replay of version 1..%i", path, (i32)BMF_REPLAY_VERSION);
         return BMF_ERR_INVALID;
     }
     return BMF_OK;
@@ -571,6 +639,7 @@ b32 bmf_replay_verified(void) { return !replay_player.mismatch; }
 b32 bmf_replay_next_input(bmf_input* out) {
     if (!replay_player.active) return 0;
     replay_player_apply_state_records();
+    if (!replay_player.active) return 0;   // a failed expectation ended it
     const u8* s = replay_player.stream;
     i64 size = replay_player.header.stream_bytes;
     if (replay_player.at < 0 || replay_player.at >= size) { replay_player_finish_if_done(); return 0; }
@@ -608,6 +677,13 @@ void bmf_replay_after_tick(void) {
         replay_player_check();
         replay_player_finish_if_done();
     }
+}
+
+b32 bmf_replay_note_expect(bmf_str path, bmf_str value) {
+    if (path.len < 1 || path.len > BMF_REPLAY_EXPECT_PATH_MAX || value.len > BMF_REPLAY_EXPECT_VALUE_MAX) return 0;
+    replay_recorder_expect(&replay_session, path, value);
+    replay_recorder_expect(&replay_explicit, path, value);
+    return 1;
 }
 
 void bmf_replay_note_state_write(i32 offset, i32 size) {

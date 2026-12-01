@@ -26,7 +26,9 @@
 // Scripts: one request per line, as for --control, with these differences: tick counts (`step N`,
 // `press A N`, `axis A X Y N`) are in ticks of the game's own rate and are scaled to each recorded
 // rate (they must divide evenly); `golden LABEL` takes a golden shot; `seed N` and `size WxH`
-// (default 320x180) set the run's options. The recording covers the whole script from tick 0.
+// (default 320x180) set the run's options; `expect PATH VALUE` is passed on as the protocol command
+// (task 1B-63: a wrong value fails the recording, and the replay keeps the expectation for --verify).
+// The recording covers the whole script from tick 0. Failing-script fixtures: see golden_fixtures.
 // Paths must not contain spaces (protocol tokens).
 //
 // Windows only so far (process spawning, directory listing); the web mode is task 1B-50.
@@ -149,19 +151,19 @@ static b32 golden_compare_image(const char* golden_path, const u8* actual, i32 w
     return ok;
 }
 
-// For unit tests that render on WARP: compares `rgba` with tests/golden/d3d11/<name>.png, or
+// Compares `rgba` with tests/golden/<backend>/<name>.png (A-08: one golden set per backend), or
 // rewrites that file when --update-golden selects `name`. One check on `t`.
-static void test_golden_image(bmf_test* t, const char* name, const u8* rgba, i32 width, i32 height) {
+static void test_golden_image_backend(bmf_test* t, const char* backend, const char* name, const u8* rgba, i32 width, i32 height) {
     golden_init();
     char golden_path[1200], out_stem[1200], message[1024];
-    bmf_fmt_buf(golden_path, (i32)sizeof golden_path, "%s/tests/golden/d3d11/%s.png", golden_root_dir, name);
+    bmf_fmt_buf(golden_path, (i32)sizeof golden_path, "%s/tests/golden/%s/%s.png", golden_root_dir, backend, name);
     if (golden_update_matches(name)) {
         i64 mark = bmf_arena_mark(&golden_arena);
         i64 capacity = bmf_png_write_size(width, height);
         u8* png = (u8*)bmf_arena_push_aligned(&golden_arena, capacity, 16);
         bmf_fmt_buf(message, (i32)sizeof message, "%s/tests/golden", golden_root_dir);
         bmf_platform_dir_create(message);
-        bmf_fmt_buf(message, (i32)sizeof message, "%s/tests/golden/d3d11", golden_root_dir);
+        bmf_fmt_buf(message, (i32)sizeof message, "%s/tests/golden/%s", golden_root_dir, backend);
         bmf_platform_dir_create(message);
         b32 written = golden_write(golden_path, png, bmf_png_write(rgba, width, height, png, capacity), 0, 0);
         bmf_arena_pop_to(&golden_arena, mark);
@@ -171,6 +173,11 @@ static void test_golden_image(bmf_test* t, const char* name, const u8* rgba, i32
     bmf_fmt_buf(out_stem, (i32)sizeof out_stem, "%s/out/test/golden/%s", golden_root_dir, name);
     b32 ok = golden_compare_image(golden_path, rgba, width, height, out_stem, message, (i32)sizeof message);
     bmf_check(t, ok, __FILE__, __LINE__, message);
+}
+
+// For unit tests that render on WARP: tests/golden/d3d11/<name>.png.
+static void test_golden_image(bmf_test* t, const char* name, const u8* rgba, i32 width, i32 height) {
+    test_golden_image_backend(t, "d3d11", name, rgba, width, height);
 }
 
 // ---------------------------------------------------------------- lint (D-37)
@@ -707,10 +714,61 @@ static void golden_lint(const char* filter) {
 
 // `test.exe --golden [filter]`: lint, then every game and bench scene with a tests/ folder. Exit
 // 0 if all passed.
+// Failing-script fixtures (task 1B-63): tests/fixtures/golden/<game>.<stem>.script is a script for
+// games/<game> that must NOT record: a line "# fails: TEXT" names text the failure message must
+// contain (e.g. an `expect` with the wrong value: the field, the expected and the actual value).
+// Recorded at the game's rate into out/test/golden/fixtures; one result `golden.fixture.<game>.<stem>`.
+static void golden_fixtures(const char* filter) {
+    static char names[GOLDEN_MAX_NAMES][128];
+    char dir[1200], out_dir[1200];
+    bmf_fmt_buf(dir, (i32)sizeof dir, "%s/tests/fixtures/golden", golden_root_dir);
+    bmf_fmt_buf(out_dir, (i32)sizeof out_dir, "%s/out/test/golden/fixtures", golden_root_dir);
+    i32 count = golden_list(dir, ".script", 0, names, GOLDEN_MAX_NAMES);
+    for (i32 i = 0; i < count; i++) {
+        char name[256], game[128], stem[128], exe[1200], path[1200], message[4096], expected[512];
+        bmf_str file_stem = bmf_str_make(names[i], bmf_cstr_len(names[i]) - 7);   // without ".script"
+        bmf_fmt_buf(name, (i32)sizeof name, "golden.fixture.%S", file_stem);
+        if (bmf_str_find(bmf_str_from_cstr(name), bmf_str_from_cstr(filter), 0) < 0) continue;
+        i64 start = bmf_platform_time_ns();
+        i32 dot = bmf_str_find(file_stem, bmf_str_from_cstr("."), 0);
+        if (dot <= 0) { golden_result(name, 0, 0, "fixture names are <game>.<stem>.script"); continue; }
+        bmf_fmt_buf(game, (i32)sizeof game, "%S", bmf_str_slice(file_stem, 0, dot));
+        bmf_fmt_buf(stem, (i32)sizeof stem, "%S", bmf_str_slice(file_stem, dot + 1, file_stem.len));
+        bmf_fmt_buf(exe, (i32)sizeof exe, "%s/out/%s/win64-debug/game.exe", golden_root_dir, game);
+        bmf_fmt_buf(path, (i32)sizeof path, "%s/%s", dir, names[i]);
+        i64 mark = bmf_arena_mark(&golden_arena);
+        bmf_str script;
+        i32 rate = golden_game_rate(exe);
+        if (rate <= 0 || !golden_read(path, &script)) {
+            bmf_fmt_buf(message, (i32)sizeof message, rate <= 0 ? "'%s' is not built" : "cannot read '%s'", rate <= 0 ? exe : path);
+            golden_result(name, 0, 0, message);
+            bmf_arena_pop_to(&golden_arena, mark);
+            continue;
+        }
+        i32 marker = bmf_str_find(script, bmf_str_from_cstr("# fails: "), 0);
+        expected[0] = 0;
+        if (marker >= 0) {
+            i32 end = marker + 9;
+            while (end < script.len && script.ptr[end] != '\n' && script.ptr[end] != '\r') end++;
+            bmf_fmt_buf(expected, (i32)sizeof expected, "%S", bmf_str_slice(script, marker + 9, end));
+        }
+        bmf_platform_dir_create(out_dir);
+        b32 recorded = golden_record(game, exe, out_dir, stem, script, rate, rate, message, (i32)sizeof message);
+        bmf_arena_pop_to(&golden_arena, mark);
+        b32 ok = expected[0] && !recorded && bmf_str_find(bmf_str_from_cstr(message), bmf_str_from_cstr(expected), 0) >= 0;
+        char report[4800];
+        if (!expected[0]) bmf_fmt_buf(report, (i32)sizeof report, "%s: no '# fails: TEXT' line", path);
+        else if (recorded) bmf_fmt_buf(report, (i32)sizeof report, "%s recorded, but must fail with '%s'", path, expected);
+        else bmf_fmt_buf(report, (i32)sizeof report, "the failure lacks '%s': %s", expected, message);
+        golden_result(name, ok, (bmf_platform_time_ns() - start) / 1000000, report);
+    }
+}
+
 static i32 golden_main(const char* filter) {
     golden_init();
     i64 start = bmf_platform_time_ns();
     golden_lint(filter);
+    golden_fixtures(filter);
     char dir[1200];
     static char games[GOLDEN_MAX_NAMES][128];
     const char* parents[2] = { "games", "tests/bench" };

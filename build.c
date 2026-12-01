@@ -7,7 +7,8 @@
 //                                          first by win64 and test when shader files changed)
 //   build test [filter] [--update-golden NAME]
 //                                          host checks (vtable slots vs SDK headers; the public header:
-//                                          contract comments, games compile with bmf.h alone), then
+//                                          contract comments, games compile with bmf.h alone plus their
+//                                          baked assets.h, a misspelled asset id does not), then
 //                                          build and run the unit-test runner (out/test/win64-debug/),
 //                                          then build every game that has a tests/ folder (win64 debug)
 //                                          and run the golden tests and the lint (test.exe --golden,
@@ -18,7 +19,12 @@
 //                                          the perf budgets (test.exe --perf, tools/test/perf.c) of every
 //                                          folder with a perf.budget, built with --agent (a filter runs
 //                                          them only when it starts with "perf").
-//   build api                              API.md from src/bmf.h (contract-comment check, token target)
+//   build bake <game_dir> [--force]        assets/ to out/gen/<game>/game.pak + assets.h with
+//                                          out/tools/win64-debug/bake.exe (tools/bake; built first when
+//                                          its sources changed); skipped when the inputs are unchanged.
+//                                          `build win64` bakes first for a game with an assets/ folder
+//                                          and copies game.pak next to game.exe
+//   build api                              API.md and API-physics.md from src/bmf.h (contract-comment check, token targets)
 //   build clean                            delete out/
 //
 // Every binary is one translation unit (D-08): build.c writes a tiny generated root to
@@ -41,14 +47,24 @@
 #include "src/platform/win32/win32_api.h"
 
 // ================================================================ memory: one linear arena
-// The build program is short-lived, so it never frees. 256 MiB is committed lazily by the OS.
+// The build program is short-lived, so it never frees. 8 GiB of address space is reserved and
+// committed in 64 MiB steps as it fills (a `build test` that rebuilds every game and web build
+// after a shader change needs more than 256 MiB).
 static u8* arena_base;
 static i64 arena_used;
-static const i64 ARENA_SIZE = 256ll << 20;
+static i64 arena_committed;
+static const i64 ARENA_SIZE = 8ll << 30;
+static const i64 ARENA_COMMIT_STEP = 64ll << 20;
 
 static void* push(i64 size) {
     i64 aligned = (arena_used + 15) & ~15ll;
     if (aligned + size > ARENA_SIZE) bmf_panic("build: arena exhausted");
+    if (aligned + size > arena_committed) {
+        i64 target = (aligned + size + ARENA_COMMIT_STEP - 1) / ARENA_COMMIT_STEP * ARENA_COMMIT_STEP;
+        if (target > ARENA_SIZE) target = ARENA_SIZE;
+        if (!VirtualAlloc(arena_base + arena_committed, (size_t)(target - arena_committed), WIN32_MEM_COMMIT, WIN32_PAGE_READWRITE)) bmf_panic("build: out of memory");
+        arena_committed = target;
+    }
     arena_used = aligned + size;
     return arena_base + aligned;   // fresh VirtualAlloc memory is zero and never reused
 }
@@ -335,9 +351,14 @@ static void sb_put_arg(sbuf* b, const char* arg) {
 }
 
 // Runs `args[0]` with the given arguments and waits. stdout/stderr are inherited (diagnostics
-// pass through unchanged) unless `capture` is non-null, in which case stdout is captured into it
-// (NUL-terminated, at most capture_cap-1 bytes). Returns the exit code, or -1 if it cannot start.
-static i32 run_process(const char* const* args, i32 arg_count, char* capture, i32 capture_cap) {
+// pass through unchanged) unless `capture` is non-null, in which case stdout and stderr are
+// captured into it (NUL-terminated, at most capture_cap-1 bytes; then the pipe is closed and the
+// child's further output is lost). Returns the exit code, or -1 if it cannot start.
+// Runs args[0] with the command line args[0..arg_count) and waits for it. Standard handles are
+// this process's, except stdin from the file `stdin_path` when given and stdout plus stderr into
+// capture[0..capture_cap) (NUL-terminated) when capture is given. Returns the exit code, -1 when
+// it did not start.
+static i32 run_process_input(const char* const* args, i32 arg_count, const char* stdin_path, char* capture, i32 capture_cap) {
     sbuf cmd = sb_make(64 * 1024);
     for (i32 i = 0; i < arg_count; i++) sb_put_arg(&cmd, args[i]);
 
@@ -348,17 +369,25 @@ static i32 run_process(const char* const* args, i32 arg_count, char* capture, i3
     si.hStdInput = GetStdHandle((u32)WIN32_STD_INPUT_HANDLE);
     si.hStdOutput = GetStdHandle((u32)WIN32_STD_OUTPUT_HANDLE);
     si.hStdError = GetStdHandle((u32)WIN32_STD_ERROR_HANDLE);
-    HANDLE pipe_read = 0, pipe_write = 0;
+    HANDLE pipe_read = 0, pipe_write = 0, input = 0;
+    if (stdin_path) {
+        SECURITY_ATTRIBUTES isa = { sizeof(SECURITY_ATTRIBUTES), 0, 1 };
+        input = CreateFileW(wide(stdin_path), (u32)WIN32_GENERIC_READ, WIN32_FILE_SHARE_READ, &isa, WIN32_OPEN_EXISTING, 0, 0);
+        if (input == WIN32_INVALID_HANDLE_VALUE) return -1;
+        si.hStdInput = input;
+    }
     if (capture) {
         SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), 0, 1 };
         if (!CreatePipe(&pipe_read, &pipe_write, &sa, 0)) return -1;
         SetHandleInformation(pipe_read, WIN32_HANDLE_FLAG_INHERIT, 0);
         si.hStdOutput = pipe_write;
+        si.hStdError = pipe_write;
     }
     PROCESS_INFORMATION pi;
     bmf_memset(&pi, 0, sizeof pi);
     b32 started = CreateProcessW(wide(args[0]), wide(cmd.buf), 0, 0, 1, 0, 0, 0, &si, &pi) != 0;
     if (capture) CloseHandle(pipe_write);
+    if (input) CloseHandle(input);
     if (!started) { if (capture) CloseHandle(pipe_read); return -1; }
     if (capture) {
         i32 len = 0;
@@ -377,6 +406,10 @@ static i32 run_process(const char* const* args, i32 arg_count, char* capture, i3
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     return (i32)code;
+}
+
+static i32 run_process(const char* const* args, i32 arg_count, char* capture, i32 capture_cap) {
+    return run_process_input(args, arg_count, 0, capture, capture_cap);
 }
 
 // ================================================================ command line
@@ -532,7 +565,17 @@ static const char* const FLAGS_WIN64_RELEASE[] = { "-O2", "-DBMF_DEBUG=0", "-flt
 static const char* const LINK_WIN64_EXE[] = { "-Wl,/entry:bmf_win32_entry", "-Wl,/subsystem:console", "-Wl,/noimplib", 0 };
 static const char* const LINK_WIN64_EXE_EXPORTS[] = { "-Wl,/entry:bmf_win32_entry", "-Wl,/subsystem:console", 0 };   // debug exe: /def + /implib
 static const char* const LINK_WIN64_DLL[] = { "-shared", "-Wl,/entry:bmf_dll_entry", "-Wl,/noimplib", 0 };
-static const char* const LIBS_WIN64[] = { "-lkernel32", "-lsynchronization", "-luser32", 0 };
+static const char* const LIBS_WIN64[] = { "-lkernel32", "-lsynchronization", "-luser32", "-lole32", "-lavrt", 0 };
+// wasm32 (task 1B-40, spike P0-04): no UBSan (D-09: native targets only). The module imports its
+// memory (bmf_web.js creates it), puts the 1 MiB stack first so an overflow traps below address 0
+// instead of overwriting data, exports only what web_main.c names (export_name), and may import
+// only the JS functions in src/platform/web/imports.txt (checked after the link: wasm_check).
+static const char* const FLAGS_WASM[] = { "--target=wasm32", "-msimd128", "-mbulk-memory", "-mnontrapping-fptoint", 0 };
+static const char* const FLAGS_WASM_DEBUG[] = { "-O0", "-g", "-DBMF_DEBUG=1", 0 };
+static const char* const FLAGS_WASM_RELEASE[] = { "-O2", "-DBMF_DEBUG=0", "-flto", 0 };
+enum { WASM_MAX_PAGES = 32768 };   // 2 GiB (docs/decisions.md 2026-11-30)
+static const char* const LINK_WASM[] = { "-Wl,--no-entry", "-Wl,--import-memory", "-Wl,--stack-first", "-Wl,-z,stack-size=1048576",
+                                         "-Wl,--max-memory=2147483648", 0 };
 
 // Flags that are never allowed (D-09): checked against every table at startup.
 static const char* const FLAGS_BANNED[] = {
@@ -554,17 +597,18 @@ static void check_banned(const arg_list* l) {
 }
 
 // ================================================================ building one binary
-typedef enum { BIN_RUNTIME_EXE, BIN_GAME_DLL, BIN_TESTS } binary_kind;
+typedef enum { BIN_RUNTIME_EXE, BIN_GAME_DLL, BIN_TESTS, BIN_TOOL_BAKE, BIN_TOOL_SERVE } binary_kind;
 typedef enum { BUILD_FAILED, BUILD_BUILT, BUILD_UP_TO_DATE } build_status;
 
 typedef struct {
     binary_kind kind;
-    const char* name;       // "runtime", "game_dll", "tests" (for JSON and generated file names)
+    const char* name;       // "runtime", "game_dll", "tests", "bake" (for JSON and generated file names)
     b32 release;
     const char* game_dir;   // full path, or 0
     const char* gen_dir;    // folder for the generated root
     const char* out_file;   // full path of the .exe/.dll
     b32 agent;              // release with BMF_AGENT=1 (agent tools kept: perf budgets, SPEC §15.5)
+    b32 wasm;               // wasm32 module (BIN_RUNTIME_EXE only; the game is always linked in)
 } binary_desc;
 
 static const char* const SOURCE_EXTS[] = { ".c", ".h", ".hlsl", ".wgsl", ".inc", 0 };
@@ -617,19 +661,27 @@ static i32 write_exports_def(const char* obj_path, const char* def_path) {
 }
 
 static build_status build_binary(const toolchain* tc, const binary_desc* d) {
-    b32 includes_game = d->kind == BIN_GAME_DLL || (d->kind == BIN_RUNTIME_EXE && d->release);
+    b32 includes_game = d->kind == BIN_GAME_DLL || (d->kind == BIN_RUNTIME_EXE && (d->release || d->wasm));
+    char* wasm_imports = cat2(tc->root, "\\src\\platform\\web\\imports.txt");
     // 0. Input files: every source the binary is compiled from.
     char* list_items[8192];
     path_list inputs = { list_items, 0, 8192 };
     list_files(&inputs, cat2(tc->root, "\\src"), SOURCE_EXTS);
     list_files(&inputs, cat2(tc->root, "\\shaders"), SOURCE_EXTS);
-    char* generated_shaders = cat2(tc->root, "\\out\\gen\\shaders_d3d11.h");   // written by generate_shaders, which runs first
+    char* generated_shaders = cat2(tc->root, d->wasm ? "\\out\\gen\\shaders_web.h" : "\\out\\gen\\shaders_d3d11.h");   // written by generate_shaders (generate_shader_ids_web), which runs first
     if (file_exists(generated_shaders)) inputs.items[inputs.count++] = generated_shaders;
     char* generated_test_shaders = cat2(tc->root, "\\out\\gen\\test_shaders_d3d11.h");
     if (d->kind == BIN_TESTS && file_exists(generated_test_shaders)) inputs.items[inputs.count++] = generated_test_shaders;
     if (includes_game) list_files(&inputs, d->game_dir, SOURCE_EXTS);
+    char* generated_assets = d->game_dir ? cat3(tc->root, "\\out\\gen\\", cat2(path_name(d->game_dir), "\\assets.h")) : 0;
+    if (includes_game && file_exists(generated_assets)) inputs.items[inputs.count++] = generated_assets;   // written by the bake step, which runs first
+    if (d->kind == BIN_TOOL_BAKE) list_files(&inputs, cat2(tc->root, "\\tools\\bake"), SOURCE_EXTS);
+    if (d->kind == BIN_TOOL_SERVE) list_files(&inputs, cat2(tc->root, "\\tools\\serve"), SOURCE_EXTS);
+    if (d->wasm) inputs.items[inputs.count++] = wasm_imports;
     if (d->kind == BIN_TESTS) {
         list_files(&inputs, cat2(tc->root, "\\tools\\test"), SOURCE_EXTS);
+        list_files(&inputs, cat2(tc->root, "\\tools\\bake"), SOURCE_EXTS);   // decoders the runner tests (1B-30)
+        list_files(&inputs, cat2(tc->root, "\\tools\\serve"), SOURCE_EXTS);  // the dev server's protocol pieces (1B-45)
         list_files(&inputs, cat2(tc->root, "\\tests"), SOURCE_EXTS);
     }
     sort_paths(&inputs);
@@ -641,6 +693,7 @@ static build_status build_binary(const toolchain* tc, const binary_desc* d) {
     u64 source_id = hash_cstr(HASH_SEED, tc->clang_version);
     source_id = hash_cstr(source_id, d->release ? "release" : "debug");
     if (d->agent) source_id = hash_cstr(source_id, "agent");
+    if (d->wasm) source_id = hash_cstr(source_id, "wasm");
     source_id = hash_bytes(source_id, &d->kind, sizeof d->kind);
     i32 root_len = cstr_len(tc->root);
     i32 game_len = d->game_dir ? cstr_len(d->game_dir) : 0;
@@ -664,13 +717,16 @@ static build_status build_binary(const toolchain* tc, const binary_desc* d) {
     if (d->agent) sb_put(&root, "#define BMF_AGENT 1\n");
     if (d->kind == BIN_RUNTIME_EXE) {
         sb_put(&root, "#define BMF_BUILD_RUNTIME_EXE 1\n");
-        sb_put(&root, d->release ? "#define BMF_GAME_LINK_STATIC 1\n" : "#define BMF_GAME_LINK_DLL 1\n");
+        sb_put(&root, d->release || d->wasm ? "#define BMF_GAME_LINK_STATIC 1\n" : "#define BMF_GAME_LINK_DLL 1\n");
     }
     if (d->kind == BIN_GAME_DLL) sb_put(&root, "#define BMF_BUILD_GAME_DLL 1\n");
     if (d->kind == BIN_TESTS) sb_put(&root, "#define BMF_BUILD_TESTS 1\n");
+    if (d->kind == BIN_TOOL_BAKE || d->kind == BIN_TOOL_SERVE) sb_put(&root, "#define BMF_BUILD_TOOL 1\n");
     sb_put(&root, "#include \""); sb_put(&root, src); sb_put(&root, "/bmf.c\"\n");
     if (includes_game) { sb_put(&root, "#include \""); sb_put(&root, slashes_forward(d->game_dir)); sb_put(&root, "/game.c\"\n"); }
     if (d->kind == BIN_TESTS) { sb_put(&root, "#include \""); sb_put(&root, slashes_forward(tc->root)); sb_put(&root, "/tools/test/test_main.c\"\n"); }
+    if (d->kind == BIN_TOOL_BAKE) { sb_put(&root, "#include \""); sb_put(&root, slashes_forward(tc->root)); sb_put(&root, "/tools/bake/bake_main.c\"\n"); }
+    if (d->kind == BIN_TOOL_SERVE) { sb_put(&root, "#include \""); sb_put(&root, slashes_forward(tc->root)); sb_put(&root, "/tools/serve/serve_main.c\"\n"); }
     if (d->kind == BIN_GAME_DLL) sb_put(&root, "BMF_EXPORT u64 bmf_game_build_id(void);\nBMF_EXPORT u64 bmf_game_build_id(void) { return BMF_BUILD_ID; }\n");
     char* root_path = cat3(d->gen_dir, "\\", cat2(d->name, ".c"));
 
@@ -679,22 +735,33 @@ static build_status build_binary(const toolchain* tc, const binary_desc* d) {
     arg_list args = { items, 0 };
     args_add(&args, tc->clang);
     args_add_all(&args, FLAGS_COMMON);
-    args_add_all(&args, FLAGS_WIN64);
-    if (d->release) args_add_all(&args, FLAGS_WIN64_RELEASE);
-    else args_add_all(&args, FLAGS_WIN64_DEBUG);
+    if (d->wasm) {
+        args_add_all(&args, FLAGS_WASM);
+        args_add_all(&args, d->release ? FLAGS_WASM_RELEASE : FLAGS_WASM_DEBUG);
+    } else {
+        args_add_all(&args, FLAGS_WIN64);
+        args_add_all(&args, d->release ? FLAGS_WIN64_RELEASE : FLAGS_WIN64_DEBUG);
+    }
     args_add(&args, cat2("-I", slashes_forward(tc->root)));
     args_add(&args, cat2("-I", slashes_forward(cat2(tc->root, "\\src"))));   // forward slashes: clean __FILE__ paths
+    if (includes_game) args_add(&args, cat2("-I", slashes_forward(cat3(tc->root, "\\out\\gen\\", path_name(d->game_dir)))));   // assets.h
     args_add(&args, root_path);
     args_add(&args, "-o");
     args_add(&args, d->out_file);
-    if (!d->release) args_add(&args, cat3("-Wl,/pdb:", d->out_file, ".pdb"));   // game.exe.pdb / game.dll.pdb: no collision
-    b32 exports = d->kind == BIN_RUNTIME_EXE && !d->release;
+    b32 exports = d->kind == BIN_RUNTIME_EXE && !d->release && !d->wasm;
     char* implib_path = cat2(path_dir(d->out_file), "\\game.lib");
-    if (d->kind == BIN_GAME_DLL) { args_add_all(&args, LINK_WIN64_DLL); args_add(&args, implib_path); }
-    else if (exports) args_add_all(&args, LINK_WIN64_EXE_EXPORTS);
-    else args_add_all(&args, LINK_WIN64_EXE);
-    args_add(&args, cat2("-L", tc->sdk_lib));
-    args_add_all(&args, LIBS_WIN64);
+    if (d->wasm) {
+        args_add_all(&args, LINK_WASM);
+        args_add(&args, cat2("-Wl,--allow-undefined-file=", slashes_forward(wasm_imports)));
+    } else {
+        if (!d->release) args_add(&args, cat3("-Wl,/pdb:", d->out_file, ".pdb"));   // game.exe.pdb / game.dll.pdb: no collision
+        if (d->kind == BIN_GAME_DLL) { args_add_all(&args, LINK_WIN64_DLL); args_add(&args, implib_path); }
+        else if (exports) args_add_all(&args, LINK_WIN64_EXE_EXPORTS);
+        else args_add_all(&args, LINK_WIN64_EXE);
+        args_add(&args, cat2("-L", tc->sdk_lib));
+        args_add_all(&args, LIBS_WIN64);
+        if (d->kind == BIN_TOOL_SERVE) args_add(&args, "-lws2_32");   // Winsock: the dev server only (D-02)
+    }
     check_banned(&args);
 
     // 3. Input hash: clang version, command line (minus the clang path), generated root, inputs.
@@ -921,7 +988,7 @@ static i32 api_check_contracts(const char* line_prefix, const char* path, const 
 
 // ================================================================ build api (1A-43)
 // API.md, the API reference agents read instead of the sources (SPEC §17), is generated from
-// src/bmf.h by a line parser that relies on the header's layout (SPEC §16 and bmf.h's top comment):
+// src/bmf.h (the sections of optional modules into their own files, see api_modules) by a line parser that relies on the header's layout (SPEC §16 and bmf.h's top comment):
 //   - the comment block before `#ifndef BMF_H` becomes the introduction;
 //   - a section is a `// ====` banner, a `// Title` line and another banner: `## Title`;
 //   - a subsection is a `// ------ name` line: `### name`;
@@ -939,9 +1006,18 @@ static i32 api_check_contracts(const char* line_prefix, const char* path, const 
 // The top line gives the API version, the function count and a token estimate: bytes / 2.07,
 // rounded up. The ratio is calibrated on this file: 66 461 bytes in 1 402 lines read as 32 133
 // tokens by a Claude file reader (line numbers included), 2026-11-22; C declarations and comments
-// tokenize far denser than prose. SPEC §17 targets under 30 000 tokens; above that `build api`
+// tokenize far denser than prose. SPEC §17 targets under 40 000 tokens; above that `build api`
 // and the `api` host check fail.
-enum { API_TOKEN_TARGET = 30000 };
+enum { API_TOKEN_TARGET = 40000 };
+
+// Module files: the sections of an optional module (one a game may not use) go to their own file,
+// so an agent reads them only when the game needs them (docs/decisions.md, 2026-11-24). API.md's
+// contents list names the file. Each module file targets under API_MODULE_TOKEN_TARGET tokens.
+typedef struct api_module { const char* section; const char* file; } api_module;
+static const api_module api_modules[] = {
+    { "Physics 2D", "API-physics.md" },
+};
+enum { API_MODULE_COUNT = (i32)(sizeof api_modules / sizeof api_modules[0]), API_MODULE_TOKEN_TARGET = 20000 };
 
 static void sb_put_n(sbuf* b, const char* s, i32 n) {
     if (b->len + n + 1 > b->cap) bmf_panic("build: string buffer overflow");
@@ -1018,9 +1094,10 @@ static void api_put_prose(sbuf* out, const char* s, i32 n) {
     sb_put_char(out, '\n');
 }
 
-// Generates API.md from the text of bmf.h into *out. `functions` is the count from
-// api_check_contracts. Returns the token estimate.
-static i32 api_generate(const char* text, i64 len, i32 functions, sbuf* out) {
+// Generates API.md from the text of bmf.h into *out and the module files into module_out[] (their
+// estimates into module_tokens[]). `functions` is the count from api_check_contracts. Returns
+// API.md's token estimate.
+static i32 api_generate(const char* text, i64 len, i32 functions, sbuf* out, sbuf* module_out, i32* module_tokens) {
     enum { MAX_LINES = 16384 };
     static i32 starts[MAX_LINES], lengths[MAX_LINES];
     i32 line_count = 0;
@@ -1035,7 +1112,10 @@ static i32 api_generate(const char* text, i64 len, i32 functions, sbuf* out) {
         i = end + 1;
     }
     sbuf intro = sb_make(16384);
-    sbuf body = sb_make((i32)len + 65536);
+    sbuf core_body = sb_make((i32)len + 65536);
+    sbuf module_body[API_MODULE_COUNT];
+    for (i32 m = 0; m < API_MODULE_COUNT; m++) module_body[m] = sb_make((i32)len + 65536);
+    sbuf* body = &core_body;
     sbuf contents = sb_make(8192);
     char version[32] = "?";
     i32 l = 0;
@@ -1079,22 +1159,29 @@ static i32 api_generate(const char* text, i64 len, i32 functions, sbuf* out) {
                       api_is_banner(text + starts[l + 2], lengths[l + 2]);
         b32 subsection = depth == 0 && api_is_subheading(s, n);
         if (section || subsection) {
-            if (in_code) { sb_put(&body, "```\n"); in_code = 0; }
+            if (in_code) { sb_put(body, "```\n"); in_code = 0; }
             pending_blank = 0;
-            while (body.len >= 2 && body.buf[body.len - 1] == '\n' && body.buf[body.len - 2] == '\n') body.buf[--body.len] = 0;   // one blank line before a heading
+            while (body->len >= 2 && body->buf[body->len - 1] == '\n' && body->buf[body->len - 2] == '\n') body->buf[--body->len] = 0;   // one blank line before a heading
             if (section) {
                 const char* title = text + starts[l + 1] + 2;
                 i32 title_length = lengths[l + 1] - 2;
                 while (title_length > 0 && *title == ' ') { title++; title_length--; }
-                sb_put(&body, "\n## "); api_put_without_references(&body, title, title_length); sb_put(&body, "\n\n");
+                if (in_code) { sb_put(body, "```\n"); in_code = 0; }
+                i32 module = -1;   // the section's file: a module file, or API.md
+                for (i32 m = 0; m < API_MODULE_COUNT; m++) if (starts_with(title, api_modules[m].section)) module = m;
+                body = module >= 0 ? &module_body[module] : &core_body;
+                while (body->len >= 2 && body->buf[body->len - 1] == '\n' && body->buf[body->len - 2] == '\n') body->buf[--body->len] = 0;
+                sb_put(body, "\n## "); api_put_without_references(body, title, title_length); sb_put(body, "\n\n");
                 i32 short_length = 0;   // the contents list leaves out a trailing "(SPEC ...)" / "(D-..)"
                 while (short_length < title_length && !(title[short_length] == ' ' && short_length + 1 < title_length && title[short_length + 1] == '(')) short_length++;
-                sb_put(&contents, "- "); sb_put_n(&contents, title, short_length); sb_put_char(&contents, '\n');
+                sb_put(&contents, "- "); sb_put_n(&contents, title, short_length);
+                if (module >= 0) { sb_put(&contents, ": in `"); sb_put(&contents, api_modules[module].file); sb_put(&contents, "` (read it when the game uses it)"); }
+                sb_put_char(&contents, '\n');
                 l += 2;
             } else {
                 i32 at = 3;
                 while (at < n && (s[at] == '-' || s[at] == ' ')) at++;
-                sb_put(&body, "\n### "); api_put_without_references(&body, s + at, n - at); sb_put(&body, "\n\n");
+                sb_put(body, "\n### "); api_put_without_references(body, s + at, n - at); sb_put(body, "\n\n");
             }
             after_heading = 1;
             continue;
@@ -1111,8 +1198,8 @@ static i32 api_generate(const char* text, i64 len, i32 functions, sbuf* out) {
             b32 prose = end >= line_count || lengths[end] == 0 || api_is_banner(text + starts[end], lengths[end]) ||
                         api_is_subheading(text + starts[end], lengths[end]);
             if (prose) {
-                for (i32 k = l; k < end; k++) api_put_prose(&body, text + starts[k], lengths[k]);
-                sb_put_char(&body, '\n');
+                for (i32 k = l; k < end; k++) api_put_prose(body, text + starts[k], lengths[k]);
+                sb_put_char(body, '\n');
                 l = end - 1;
                 after_heading = 0;
                 continue;
@@ -1120,8 +1207,8 @@ static i32 api_generate(const char* text, i64 len, i32 functions, sbuf* out) {
         }
         after_heading = 0;
         // Code.
-        if (!in_code) { sb_put(&body, "```c\n"); in_code = 1; pending_blank = 0; }
-        if (pending_blank) { sb_put_char(&body, '\n'); pending_blank = 0; }
+        if (!in_code) { sb_put(body, "```c\n"); in_code = 1; pending_blank = 0; }
+        if (pending_blank) { sb_put_char(body, '\n'); pending_blank = 0; }
         i32 delta = api_brace_delta(s, n);
         if (depth == 0 && (starts_with(s, "static inline") || inline_pending)) {
             // A static inline function: the signature only.
@@ -1129,14 +1216,14 @@ static i32 api_generate(const char* text, i64 len, i32 functions, sbuf* out) {
             for (i32 k = 0; k < n && brace < 0; k++) if (s[k] == '{') brace = k;
             if (brace < 0) {
                 if (s[n - 1] == ';') continue;   // a forward declaration: the definition's signature follows
-                sb_put_n(&body, s, n); sb_put_char(&body, '\n');
+                sb_put_n(body, s, n); sb_put_char(body, '\n');
                 inline_pending = 1;
                 continue;
             }
             inline_pending = 0;
             i32 cut = brace;
             while (cut > 0 && s[cut - 1] == ' ') cut--;
-            sb_put_n(&body, s, cut); sb_put(&body, ";\n");
+            sb_put_n(body, s, cut); sb_put(body, ";\n");
             if (delta > 0) { depth = delta; skipping_body = 1; }
             continue;
         }
@@ -1148,41 +1235,65 @@ static i32 api_generate(const char* text, i64 len, i32 functions, sbuf* out) {
             if (s[k] == ' ' && k + 1 < n && s[k + 1] == ' ') continue;
             collapsed[used++] = s[k];
         }
-        api_put_without_references(&body, collapsed, used);
-        sb_put_char(&body, '\n');
+        api_put_without_references(body, collapsed, used);
+        sb_put_char(body, '\n');
         depth += delta;
         if (depth < 0) depth = 0;
     }
-    if (in_code) sb_put(&body, "```\n");
+    if (in_code) sb_put(body, "```\n");
+    body = &core_body;
 
     // The head: title, the numbers, contents. The estimate covers the whole file.
     sbuf head = sb_make(16384);
     sb_put(&head, "# bmf API\n\nGenerated by `build api` from `src/bmf.h`; do not edit (regenerate after changing bmf.h).\n");
     sb_put(&head, "API version "); sb_put(&head, version);
     sb_put(&head, ", "); sb_put_i64(&head, functions); sb_put(&head, " functions, about ");
-    i64 total = head.len + 64 + intro.len + contents.len + 32 + body.len;
+    i64 total = head.len + 64 + intro.len + contents.len + 32 + body->len;
     i32 tokens = (i32)((total * 100 + 206) / 207);   // bytes / 2.07, rounded up
     sb_put_i64(&head, tokens); sb_put(&head, " tokens (estimate: bytes / 2.07).\n\n");
     while (intro.len > 0 && intro.buf[intro.len - 1] == '\n') intro.buf[--intro.len] = 0;
     sb_put(&head, intro.buf);
     sb_put(&head, "\n\n## Contents\n\n"); sb_put(&head, contents.buf); sb_put_char(&head, '\n');
-    *out = sb_make(head.len + body.len + 16);
+    *out = sb_make(head.len + body->len + 16);
     sb_put(out, head.buf);
-    sb_put(out, body.buf);
+    sb_put(out, body->buf);
+    // The module files: a short head, then their sections.
+    for (i32 m = 0; m < API_MODULE_COUNT; m++) {
+        sbuf module_head = sb_make(1024);
+        sb_put(&module_head, "# bmf API: "); sb_put(&module_head, api_modules[m].section);
+        sb_put(&module_head, "\n\nGenerated by `build api` from `src/bmf.h`; do not edit (regenerate after changing bmf.h). ");
+        sb_put(&module_head, "Part of the API reference: `API.md` holds the rest (types, math, memory, drawing, input, the game model) and the conventions; ");
+        sb_put(&module_head, "read it first. About ");
+        i64 module_total = module_head.len + 64 + module_body[m].len;
+        module_tokens[m] = (i32)((module_total * 100 + 206) / 207);
+        sb_put_i64(&module_head, module_tokens[m]); sb_put(&module_head, " tokens (estimate: bytes / 2.07).\n");
+        module_out[m] = sb_make(module_head.len + module_body[m].len + 16);
+        sb_put(&module_out[m], module_head.buf);
+        sb_put(&module_out[m], module_body[m].buf);
+    }
     return tokens;
 }
 
 // Generates API.md from bmf.h into *out after the contract check. Returns the number of failures
 // (one JSON line each, starting with `line_prefix`): functions without a contract comment, and
 // an estimate over API_TOKEN_TARGET.
-static i32 api_build(const toolchain* tc, const char* line_prefix, sbuf* out, i32* out_functions, i32* out_tokens) {
+static i32 api_build(const toolchain* tc, const char* line_prefix, sbuf* out, sbuf* module_out, i32* module_tokens, i32* out_functions, i32* out_tokens) {
     char* header = cat2(tc->root, "\\src\\bmf.h");
     i64 len = 0;
     char* text = (char*)read_file(header, &len);
     if (!text) fail_json("read_failed", header);
     i32 failures = 0;
     i32 functions = api_check_contracts(line_prefix, header, text, len, &failures);
-    i32 tokens = api_generate(text, len, functions, out);
+    i32 tokens = api_generate(text, len, functions, out, module_out, module_tokens);
+    for (i32 m = 0; m < API_MODULE_COUNT; m++) {
+        if (module_tokens[m] <= API_MODULE_TOKEN_TARGET) continue;
+        sbuf b = sb_make(512);
+        sb_put(&b, line_prefix); sb_put(&b, "\"ok\":0,\"error\":\"api_over_token_target\",\"file\":"); sb_put_json(&b, api_modules[m].file);
+        sb_put(&b, ",\"tokens\":"); sb_put_i64(&b, module_tokens[m]);
+        sb_put(&b, ",\"target\":"); sb_put_i64(&b, API_MODULE_TOKEN_TARGET); sb_put(&b, "}");
+        out_line(b.buf);
+        failures++;
+    }
     if (tokens > API_TOKEN_TARGET) {
         sbuf b = sb_make(512);
         sb_put(&b, line_prefix); sb_put(&b, "\"ok\":0,\"error\":\"api_over_token_target\",\"tokens\":"); sb_put_i64(&b, tokens);
@@ -1197,17 +1308,25 @@ static i32 api_build(const toolchain* tc, const char* line_prefix, sbuf* out, i3
 
 // `build api`: writes API.md at the framework root unless a check fails.
 static i32 command_api(const toolchain* tc) {
-    sbuf md;
-    i32 functions = 0, tokens = 0;
+    sbuf md, module_md[API_MODULE_COUNT];
+    i32 functions = 0, tokens = 0, module_tokens[API_MODULE_COUNT];
     const char* prefix = "{\"build\":\"fail\",\"target\":\"api\",";
-    i32 failures = api_build(tc, prefix, &md, &functions, &tokens);
+    i32 failures = api_build(tc, prefix, &md, module_md, module_tokens, &functions, &tokens);
     char* path = cat2(tc->root, "\\API.md");
     if (!failures && !write_file(path, md.buf, md.len)) fail_json("write_failed", path);
+    for (i32 m = 0; m < API_MODULE_COUNT && !failures; m++) {
+        char* module_path = cat3(tc->root, "\\", api_modules[m].file);
+        if (!write_file(module_path, module_md[m].buf, module_md[m].len)) fail_json("write_failed", module_path);
+    }
     sbuf b = sb_make(1024);
     sb_put(&b, "{\"build\":"); sb_put(&b, failures ? "\"fail\"" : "\"ok\"");
     sb_put(&b, ",\"target\":\"api\",\"functions\":"); sb_put_i64(&b, functions);
     sb_put(&b, ",\"bytes\":"); sb_put_i64(&b, md.len);
     sb_put(&b, ",\"tokens\":"); sb_put_i64(&b, tokens);
+    for (i32 m = 0; m < API_MODULE_COUNT; m++) {
+        sb_put(&b, ",\""); sb_put(&b, api_modules[m].file); sb_put(&b, "\":{\"bytes\":"); sb_put_i64(&b, module_md[m].len);
+        sb_put(&b, ",\"tokens\":"); sb_put_i64(&b, module_tokens[m]); sb_put(&b, "}");
+    }
     if (failures) { sb_put(&b, ",\"failures\":"); sb_put_i64(&b, failures); }
     else { sb_put(&b, ",\"out\":"); sb_put_json(&b, slashes_forward(path)); }
     sb_put(&b, ",\"ms\":"); sb_put_i64(&b, elapsed_ms()); sb_put(&b, "}");
@@ -1216,29 +1335,38 @@ static i32 command_api(const toolchain* tc) {
 }
 
 // Returns 0 when all checks pass, 1 otherwise (each problem is one JSON line or clang diagnostic).
+static i32 bake_step(const toolchain* tc, const char* game_dir, b32 force);   // the bake section, below
+
 static i32 host_check_api(const toolchain* tc) {
     char* header = cat2(tc->root, "\\src\\bmf.h");
     i64 len = 0;
     char* text = (char*)read_file(header, &len);
     if (!text) fail_json("read_failed", header);
-    sbuf md;
-    i32 functions = 0, tokens = 0;
-    i32 failures = api_build(tc, "{\"host_check\":\"api\",", &md, &functions, &tokens);
-    // API.md must be what build api writes now (compared without '\r').
-    i64 md_len = 0;
-    char* current = (char*)read_file(cat2(tc->root, "\\API.md"), &md_len);
-    b32 same = current != 0;
-    i64 a = 0, b_at = 0;
-    while (same && (a < md_len || b_at < md.len)) {
-        if (a < md_len && current[a] == '\r') { a++; continue; }
-        if (a >= md_len || b_at >= md.len || current[a] != md.buf[b_at]) same = 0;
-        a++;
-        b_at++;
-    }
-    if (!same) {
-        host_check_line("api", current ? "\"ok\":0,\"error\":\"api_md_stale\",\"detail\":\"API.md differs from what src/bmf.h generates: run build api\""
-                                       : "\"ok\":0,\"error\":\"api_md_missing\",\"detail\":\"no API.md: run build api\"");
-        failures++;
+    sbuf md, module_md[API_MODULE_COUNT];
+    i32 functions = 0, tokens = 0, module_tokens[API_MODULE_COUNT];
+    i32 failures = api_build(tc, "{\"host_check\":\"api\",", &md, module_md, module_tokens, &functions, &tokens);
+    // API.md and the module files must be what build api writes now (compared without '\r').
+    for (i32 f = 0; f <= API_MODULE_COUNT; f++) {
+        const char* name = f == 0 ? "API.md" : api_modules[f - 1].file;
+        const sbuf* expected = f == 0 ? &md : &module_md[f - 1];
+        i64 md_len = 0;
+        char* current = (char*)read_file(cat3(tc->root, "\\", name), &md_len);
+        b32 same = current != 0;
+        i64 a = 0, b_at = 0;
+        while (same && (a < md_len || b_at < expected->len)) {
+            if (a < md_len && current[a] == '\r') { a++; continue; }
+            if (a >= md_len || b_at >= expected->len || current[a] != expected->buf[b_at]) same = 0;
+            a++;
+            b_at++;
+        }
+        if (!same) {
+            sbuf line = sb_make(512);
+            sb_put(&line, current ? "\"ok\":0,\"error\":\"api_md_stale\",\"detail\":\"" : "\"ok\":0,\"error\":\"api_md_missing\",\"detail\":\"");
+            sb_put(&line, name);
+            sb_put(&line, current ? " differs from what src/bmf.h generates: run build api\"" : " is missing: run build api\"");
+            host_check_line("api", line.buf);
+            failures++;
+        }
     }
 
     char* api_dir = cat2(tc->root, "\\out\\gen\\api");
@@ -1249,6 +1377,8 @@ static i32 host_check_api(const toolchain* tc) {
     i32 game_count = list_subdirs(games_dir, games, 64);
     sbuf compiled = sb_make(1024);
     i32 compiled_count = 0;
+    sbuf asset_games = sb_make(1024);   // games whose asset ids passed the typo probe
+    i32 asset_game_count = 0;
     for (i32 g = 0; g < game_count; g++) {
         char* game_c = cat3(games_dir, "\\", cat2(games[g], "\\game.c"));
         if (!file_exists(game_c)) continue;
@@ -1260,6 +1390,21 @@ static i32 host_check_api(const toolchain* tc) {
         args_add_all(&args, FLAGS_WIN64_DEBUG);
         args_add(&args, "-fsyntax-only");
         args_add(&args, cat2("-I", slashes_forward(api_dir)));
+        // A game with assets/ also sees its generated assets.h (baked first, 1B-31).
+        char* game_dir = cat3(games_dir, "\\", games[g]);
+        b32 has_assets = dir_exists(cat2(game_dir, "\\assets"));
+        char* assets_dir = cat3(tc->root, "\\out\\gen\\", games[g]);
+        if (has_assets) {
+            if (bake_step(tc, game_dir, 0) != 0) {
+                sbuf b = sb_make(512);
+                sb_put(&b, "\"ok\":0,\"error\":\"bake_failed\",\"game\":"); sb_put_json(&b, games[g]);
+                host_check_line("api", b.buf);
+                failures++;
+                continue;
+            }
+            args_add(&args, cat2("-I", slashes_forward(assets_dir)));
+        }
+        i32 file_arg = args.count;
         args_add(&args, slashes_forward(game_c));
         check_banned(&args);
         if (run_process(args.items, args.count, 0, 0) != 0) {
@@ -1268,6 +1413,32 @@ static i32 host_check_api(const toolchain* tc) {
             host_check_line("api", b.buf);
             failures++;
         }
+        if (has_assets) {
+            // A misspelled asset id must not compile, and a real one must (SPEC §14.3, 1B-31 acceptance).
+            static const char* const probes[2] = {
+                "#include \"assets.h\"\nint bmf_probe_count(void);\nint bmf_probe_count(void) { return (int)BMF_ASSET_COUNT + (int)BMF_ASSET_NONE; }\n",
+                "#include \"assets.h\"\nint bmf_probe_typo(void);\nint bmf_probe_typo(void) { return (int)BMF_ASSET_TEX_NO_SUCH_ASSET_NAME; }\n",
+            };
+            b32 probe_ok = 1;
+            for (i32 p = 0; p < 2; p++) {
+                char* probe_path = cat3(api_dir, "\\", cat3("asset_probe_", games[g], p ? "_typo.c" : ".c"));
+                if (!write_file(probe_path, probes[p], cstr_len(probes[p]))) fail_json("write_failed", probe_path);
+                args.items[file_arg] = slashes_forward(probe_path);
+                char capture[4096];   // the typo's diagnostic is expected: keep it off the output
+                i32 code = run_process(args.items, args.count, capture, (i32)sizeof capture);
+                if ((p == 0) != (code == 0)) probe_ok = 0;
+            }
+            if (!probe_ok) {
+                sbuf b = sb_make(512);
+                sb_put(&b, "\"ok\":0,\"error\":\"asset_typo_compiles\",\"detail\":\"a misspelled BMF_ASSET_ id must fail to compile and BMF_ASSET_COUNT must compile\",\"game\":");
+                sb_put_json(&b, games[g]);
+                host_check_line("api", b.buf);
+                failures++;
+            } else {
+                sb_put(&asset_games, asset_game_count ? "," : ""); sb_put_json(&asset_games, games[g]);
+                asset_game_count++;
+            }
+        }
         sb_put(&compiled, compiled_count ? "," : ""); sb_put_json(&compiled, games[g]);
         compiled_count++;
     }
@@ -1275,7 +1446,9 @@ static i32 host_check_api(const toolchain* tc) {
     sb_put(&b, "\"ok\":"); sb_put(&b, failures ? "0" : "1");
     sb_put(&b, ",\"functions\":"); sb_put_i64(&b, functions);
     sb_put(&b, ",\"api_md_tokens\":"); sb_put_i64(&b, tokens);
+    for (i32 m = 0; m < API_MODULE_COUNT; m++) { sb_put(&b, ",\""); sb_put(&b, api_modules[m].file); sb_put(&b, "_tokens\":"); sb_put_i64(&b, module_tokens[m]); }
     sb_put(&b, ",\"games\":["); sb_put(&b, compiled.buf); sb_put(&b, "]");
+    sb_put(&b, ",\"asset_typo_checked\":["); sb_put(&b, asset_games.buf); sb_put(&b, "]");
     host_check_line("api", b.buf);
     return failures ? 1 : 0;
 }
@@ -1726,7 +1899,7 @@ static shaders_status generate_shaders(const toolchain* tc, const shader_set* se
 
 // ================================================================ commands
 static void usage(void) {
-    out_line("usage: build win64 debug|release <game_dir> [--agent] | build test [filter] [--update-golden NAME] | build api | build shaders | build clean");
+    out_line("usage: build win64 debug|release <game_dir> [--agent] | build wasm debug|release <game_dir> [--agent] | build serve <game_dir> [--control [-- <game flags>]] | build test [filter] [--update-golden NAME] | build bake <game_dir> [--force] | build api | build shaders | build clean (a game's own flags: out/<game>/win64-debug/game.exe --help)");
     fail_json("usage", 0);
 }
 
@@ -1745,6 +1918,63 @@ static const char* shaders_step(const toolchain* tc, const char* target) {
     sb_put(&b, ",\"error\":\"shader_compile_failed\",\"ms\":"); sb_put_i64(&b, elapsed_ms()); sb_put(&b, "}");
     out_line(b.buf);
     return 0;
+}
+
+// ================================================================ bake (task 1B-31)
+// Builds out/tools/win64-debug/bake.exe (debug flags: UBSan checks the baker too) when its
+// sources changed. Returns its path, or 0 when it does not compile (the compiler printed why).
+static const char* bake_tool(const toolchain* tc) {
+    binary_desc bake = { BIN_TOOL_BAKE, "bake", 0, 0, cat2(tc->root, "\\out\\gen\\tools\\win64-debug"),
+                         cat2(tc->root, "\\out\\tools\\win64-debug\\bake.exe"), 0, 0 };
+    return build_binary(tc, &bake) == BUILD_FAILED ? 0 : bake.out_file;
+}
+
+// Builds out/tools/win64-debug/serve.exe (task 1B-45) when its sources changed. Returns its path,
+// or 0 when it does not compile (the compiler printed why).
+static const char* serve_tool(const toolchain* tc) {
+    binary_desc serve = { BIN_TOOL_SERVE, "serve", 0, 0, cat2(tc->root, "\\out\\gen\\tools\\win64-debug"),
+                          cat2(tc->root, "\\out\\tools\\win64-debug\\serve.exe"), 0, 0 };
+    return build_binary(tc, &serve) == BUILD_FAILED ? 0 : serve.out_file;
+}
+
+// Bakes <game_dir>/assets into out/gen/<game>/ (game.pak, assets.h); bake.exe prints its own
+// {"bake":...} line. Returns 0 when the game has no assets folder or the bake succeeded.
+static i32 bake_step(const toolchain* tc, const char* game_dir, b32 force) {
+    if (!dir_exists(cat2(game_dir, "\\assets"))) return 0;
+    const char* exe = bake_tool(tc);
+    if (!exe) {
+        out_line("{\"bake\":\"fail\",\"error\":\"bake_tool_compile_failed\",\"detail\":\"tools/bake does not compile (see above)\"}");
+        return 1;
+    }
+    char* out_dir = cat3(tc->root, "\\out\\gen\\", path_name(game_dir));
+    make_dirs(out_dir);
+    const char* args[4] = { exe, game_dir, out_dir, "--force" };
+    return run_process(args, force ? 4 : 3, 0, 0) == 0 ? 0 : 1;
+}
+
+static i32 command_bake(const toolchain* tc, const char* game_arg, b32 force) {
+    char* game_dir = full_path(game_arg);
+    if (!game_dir || !dir_exists(game_dir)) fail_json("game_dir_not_found", game_arg);
+    if (!dir_exists(cat2(game_dir, "\\assets"))) fail_json("assets_not_found", slashes_forward(cat2(game_dir, "\\assets")));
+    return bake_step(tc, game_dir, force);
+}
+
+// Copies out/gen/<game>/game.pak next to the game's exe when it differs (or removes a stale one
+// when the game no longer has a pak). Returns 0 on success.
+static i32 copy_pak(const toolchain* tc, const char* game, const char* out_dir) {
+    char* source = cat3(tc->root, "\\out\\gen\\", cat2(game, "\\game.pak"));
+    char* target = cat2(out_dir, "\\game.pak");
+    i64 source_len = 0, target_len = 0;
+    u8* data = file_exists(source) ? read_file(source, &source_len) : 0;
+    if (!data) {
+        if (file_exists(target)) DeleteFileW(wide(target));
+        return 0;
+    }
+    u8* old = file_exists(target) ? read_file(target, &target_len) : 0;
+    b32 same = old && target_len == source_len;
+    for (i64 i = 0; same && i < source_len; i++) same = old[i] == data[i];
+    if (same) return 0;
+    return write_file(target, data, source_len) ? 0 : 1;
 }
 
 static i32 command_shaders(const toolchain* tc) {
@@ -1776,16 +2006,23 @@ static i32 command_win64(const toolchain* tc, const char* config, const char* ga
     char* gen_dir = cat3(tc->root, "\\out\\gen\\", cat3(game, "\\", target_config));
     const char* shaders = shaders_step(tc, "win64");
     if (!shaders) return 1;
+    if (bake_step(tc, game_dir, 0) != 0) {   // assets.h must exist before the game compiles
+        sbuf f = sb_make(1024);
+        sb_put(&f, "{\"build\":\"fail\",\"target\":\"win64\",\"game\":"); sb_put_json(&f, game);
+        sb_put(&f, ",\"error\":\"bake_failed\",\"ms\":"); sb_put_i64(&f, elapsed_ms()); sb_put(&f, "}");
+        out_line(f.buf);
+        return 1;
+    }
 
     // Debug builds the exe first: the game DLL links against its import library (game.lib). The
     // debug exe does not include the game, so editing only the game leaves it up to date and the
     // DLL still rebuilds while a running game.exe keeps the exe locked (hot reload).
     binary_desc bins[2];
     i32 bin_count = 0;
-    binary_desc exe = { BIN_RUNTIME_EXE, "runtime", release, game_dir, gen_dir, cat2(out_dir, "\\game.exe"), agent };
+    binary_desc exe = { BIN_RUNTIME_EXE, "runtime", release, game_dir, gen_dir, cat2(out_dir, "\\game.exe"), agent, 0 };
     bins[bin_count++] = exe;
     if (!release) {
-        binary_desc dll = { BIN_GAME_DLL, "game_dll", 0, game_dir, gen_dir, cat2(out_dir, "\\game.dll"), 0 };
+        binary_desc dll = { BIN_GAME_DLL, "game_dll", 0, game_dir, gen_dir, cat2(out_dir, "\\game.dll"), 0, 0 };
         bins[bin_count++] = dll;
     }
     const char* status[2] = { "skipped", "skipped" };
@@ -1796,6 +2033,7 @@ static i32 command_win64(const toolchain* tc, const char* config, const char* ga
         failed = s == BUILD_FAILED;
         any_built |= s == BUILD_BUILT;
     }
+    if (!failed && copy_pak(tc, game, out_dir) != 0) fail_json("write_failed", slashes_forward(cat2(out_dir, "\\game.pak")));
     sbuf b = sb_make(8192);
     sb_put(&b, "{\"build\":"); sb_put(&b, failed ? "\"fail\"" : any_built ? "\"ok\"" : "\"up_to_date\"");
     sb_put(&b, ",\"target\":\"win64\",\"config\":"); sb_put_json(&b, config);
@@ -1815,6 +2053,641 @@ static i32 command_win64(const toolchain* tc, const char* config, const char* ga
 }
 
 static i32 command_win64(const toolchain* tc, const char* config, const char* game_arg, b32 agent);
+
+// ================================================================ wasm (task 1B-40)
+// Reads one unsigned LEB128 number at data[*at] (bounded by len). Returns 0 when it runs past.
+static b32 wasm_leb(const u8* data, i64 len, i64* at, u64* out) {
+    u64 value = 0;
+    for (i32 shift = 0; shift < 64; shift += 7) {
+        if (*at >= len) return 0;
+        u8 byte = data[(*at)++];
+        value |= (u64)(byte & 0x7F) << shift;
+        if (!(byte & 0x80)) { *out = value; return 1; }
+    }
+    return 0;
+}
+
+// Checks the import section of the module at `wasm_path`: the memory import "env.memory" plus
+// only functions "env.<name>" listed in `imports_path` (one name per line). Writes the memory's
+// page limits and the import count. Returns 0 when it passes, else 1 with the reason in *detail.
+static i32 wasm_check(const char* wasm_path, const char* imports_path, sbuf* detail, u64* initial_pages, u64* maximum_pages, i32* import_count) {
+    i64 len = 0, list_len = 0;
+    u8* data = read_file(wasm_path, &len);
+    char* list = (char*)read_file(imports_path, &list_len);
+    *initial_pages = 0; *maximum_pages = 0; *import_count = 0;
+    if (!data || len < 8 || data[0] != 0 || data[1] != 'a' || data[2] != 's' || data[3] != 'm') { sb_put(detail, "not a wasm module"); return 1; }
+    if (!list) { sb_put(detail, "src/platform/web/imports.txt is missing"); return 1; }
+    i64 at = 8;
+    b32 memory_seen = 0;
+    while (at < len) {
+        u8 id = data[at++];
+        u64 size = 0;
+        if (!wasm_leb(data, len, &at, &size) || size > (u64)(len - at)) { sb_put(detail, "truncated section"); return 1; }
+        i64 end = at + (i64)size;
+        if (id != 2) { at = end; continue; }
+        u64 count = 0;
+        if (!wasm_leb(data, end, &at, &count)) { sb_put(detail, "truncated import section"); return 1; }
+        for (u64 i = 0; i < count; i++) {
+            u64 module_len = 0, field_len = 0;
+            if (!wasm_leb(data, end, &at, &module_len) || module_len > (u64)(end - at)) { sb_put(detail, "truncated import"); return 1; }
+            const u8* module = data + at; at += (i64)module_len;
+            if (!wasm_leb(data, end, &at, &field_len) || field_len > (u64)(end - at)) { sb_put(detail, "truncated import"); return 1; }
+            const u8* field = data + at; at += (i64)field_len;
+            if (at >= end) { sb_put(detail, "truncated import"); return 1; }
+            u8 kind = data[at++];
+            sbuf name = sb_make((i32)(module_len + field_len + 2));
+            for (u64 k = 0; k < module_len; k++) sb_put_char(&name, (char)module[k]);
+            sb_put_char(&name, '.');
+            for (u64 k = 0; k < field_len; k++) sb_put_char(&name, (char)field[k]);
+            u64 skip = 0;
+            b32 allowed = 0;
+            if (kind == 0) {   // function: type index
+                if (!wasm_leb(data, end, &at, &skip)) { sb_put(detail, "truncated import"); return 1; }
+                if (module_len == 3 && module[0] == 'e' && module[1] == 'n' && module[2] == 'v') {
+                    // Listed in imports.txt?
+                    i64 line_start = 0;
+                    for (i64 c = 0; c <= list_len && !allowed; c++) {
+                        if (c < list_len && list[c] != '\n' && list[c] != '\r') continue;
+                        i64 line_len = c - line_start;
+                        if (line_len == (i64)field_len) {
+                            b32 same = 1;
+                            for (u64 k = 0; k < field_len && same; k++) same = (u8)list[line_start + (i64)k] == field[k];
+                            allowed = same;
+                        }
+                        line_start = c + 1;
+                    }
+                }
+            } else if (kind == 2) {   // memory: limits
+                if (at >= end) { sb_put(detail, "truncated import"); return 1; }
+                u8 flags = data[at++];
+                if (!wasm_leb(data, end, &at, initial_pages)) { sb_put(detail, "truncated memory limits"); return 1; }
+                if ((flags & 1) && !wasm_leb(data, end, &at, maximum_pages)) { sb_put(detail, "truncated memory limits"); return 1; }
+                allowed = cstr_eq(name.buf, "env.memory") && (flags & 1) && !(flags & 2);
+                memory_seen = 1;
+            } else {
+                sb_put(detail, "unexpected import kind (table or global): "); sb_put(detail, name.buf);
+                return 1;
+            }
+            if (!allowed) {
+                sb_put(detail, "import not declared in src/platform/web/imports.txt: "); sb_put(detail, name.buf);
+                return 1;
+            }
+            (*import_count)++;
+        }
+        at = end;
+    }
+    if (!memory_seen) { sb_put(detail, "the module does not import env.memory (link with --import-memory)"); return 1; }
+    return 0;
+}
+
+// Copies `source` to `target` with each "{{KEY}}" replaced (keys[i] -> values[i]). Returns 0 on success.
+static i32 write_template(const char* source, const char* target, const char* const* keys, const char* const* values, i32 count) {
+    i64 len = 0;
+    char* text = (char*)read_file(source, &len);
+    if (!text) return 1;
+    sbuf out = sb_make((i32)len + 4096);
+    for (i64 i = 0; i < len; i++) {
+        b32 replaced = 0;
+        for (i32 k = 0; k < count && !replaced; k++) {
+            const char* key = keys[k];
+            i32 key_len = cstr_len(key);
+            if (i + key_len + 4 > len || text[i] != '{' || text[i + 1] != '{') continue;
+            b32 same = text[i + 2 + key_len] == '}' && text[i + 3 + key_len] == '}';
+            for (i32 c = 0; c < key_len && same; c++) same = text[i + 2 + c] == key[c];
+            if (!same) continue;
+            sb_put(&out, values[k]);
+            i += key_len + 3;
+            replaced = 1;
+        }
+        if (!replaced) sb_put_char(&out, text[i]);
+    }
+    return write_file(target, out.buf, out.len) ? 0 : 1;
+}
+
+// The web's shaders (tasks 1B-40, 1B-42): out/gen/shaders_web.h with the same enum bmf_shader_id
+// as shaders_d3d11.h and the WGSL source of each shader (shaders/webgpu/<name>.wgsl, compiled by
+// the browser). Every shader needs both versions: a name in one folder and not the other is an
+// error (`detail` says which). Writes the header only when its text changes. Returns 0 on success.
+static i32 generate_shaders_web(const toolchain* tc, sbuf* detail) {
+    char* hlsl_items[256];
+    char* wgsl_items[256];
+    path_list hlsl = { hlsl_items, 0, 256 }, wgsl = { wgsl_items, 0, 256 };
+    static const char* const hlsl_ext[] = { ".hlsl", 0 };
+    static const char* const wgsl_ext[] = { ".wgsl", 0 };
+    list_files(&hlsl, cat2(tc->root, "\\shaders\\d3d11"), hlsl_ext);
+    list_files(&wgsl, cat2(tc->root, "\\shaders\\webgpu"), wgsl_ext);
+    sort_paths(&hlsl);
+    sort_paths(&wgsl);
+    b32 same = hlsl.count == wgsl.count;
+    for (i32 i = 0; i < hlsl.count && i < wgsl.count && same; i++) {
+        const char* a = path_name(hlsl.items[i]);
+        const char* b = path_name(wgsl.items[i]);
+        i32 n = cstr_len(a) - 5;
+        same = n == cstr_len(b) - 5;
+        for (i32 k = 0; k < n && same; k++) same = a[k] == b[k];
+    }
+    if (!same) {
+        sb_put(detail, "shaders/d3d11/*.hlsl and shaders/webgpu/*.wgsl must name the same shaders (");
+        for (i32 i = 0; i < hlsl.count; i++) { sb_put(detail, path_name(hlsl.items[i])); sb_put(detail, " "); }
+        sb_put(detail, "vs ");
+        for (i32 i = 0; i < wgsl.count; i++) { sb_put(detail, path_name(wgsl.items[i])); sb_put(detail, " "); }
+        sb_put(detail, ")");
+        return 2;
+    }
+    sbuf out = sb_make(256 * 1024);
+    sb_put(&out, "// Generated by build.c from shaders/webgpu/*.wgsl (tasks 1B-40, 1B-42). Do not edit.\n");
+    sb_put(&out, "// Shader ids in file name order (the same enum as shaders_d3d11.h) and each shader's WGSL source.\n");
+    sb_put(&out, "#ifndef BMF_SHADERS_WEB_H\n#define BMF_SHADERS_WEB_H\n\ntypedef enum bmf_shader_id {\n");
+    for (i32 i = 0; i < wgsl.count; i++) {
+        sb_put(&out, "    "); sb_put_shader_enum(&out, "BMF_SHADER_", path_name(wgsl.items[i]));
+        sb_put(&out, " = "); sb_put_i64(&out, i); sb_put(&out, ",\n");
+    }
+    sb_put(&out, "    BMF_SHADER_COUNT = "); sb_put_i64(&out, wgsl.count); sb_put(&out, ",\n} bmf_shader_id;\n\n");
+    sb_put(&out, "static const char* const gpu_webgpu_shader_names[BMF_SHADER_COUNT] = {\n");
+    for (i32 i = 0; i < wgsl.count; i++) { sb_put(&out, "    "); sb_put_json(&out, path_name(wgsl.items[i])); sb_put(&out, ",\n"); }
+    sb_put(&out, "};\n\nstatic const char* const gpu_webgpu_shader_sources[BMF_SHADER_COUNT] = {\n");
+    for (i32 i = 0; i < wgsl.count; i++) {
+        i64 len = 0;
+        char* text = (char*)read_file(wgsl.items[i], &len);
+        if (!text) fail_json("read_failed", wgsl.items[i]);
+        sb_put(&out, "    \"");
+        for (i64 k = 0; k < len; k++) {
+            char c = text[k];
+            if (c == '\r') continue;
+            if (c == '\n') { sb_put(&out, "\\n\"\n    \""); continue; }
+            if (c == '\"' || c == '\\') sb_put_char(&out, '\\');
+            sb_put_char(&out, c);
+        }
+        sb_put(&out, "\",\n");
+    }
+    sb_put(&out, "};\n\n#endif\n");
+    char* path = cat2(tc->root, "\\out\\gen\\shaders_web.h");
+    i64 old_len = 0;
+    char* old = file_exists(path) ? (char*)read_file(path, &old_len) : 0;
+    if (old && old_len == out.len && cstr_eq(old, out.buf)) return 0;
+    make_dirs(cat2(tc->root, "\\out\\gen"));
+    return write_file(path, out.buf, out.len) ? 0 : 1;
+}
+
+// Release copies of bmf_web.js lose whole-line comments, blank lines and indentation (task 1B-41):
+// a line-based strip that never touches code (no tokenizer, so a "//" inside a line stays).
+static sbuf web_js_strip(const u8* js, i64 len) {
+    sbuf out = sb_make((i32)len + 1);
+    i64 at = 0;
+    while (at < len) {
+        i64 end = at;
+        while (end < len && js[end] != '\n') end++;
+        i64 start = at;
+        while (start < end && (js[start] == ' ' || js[start] == '\t' || js[start] == '\r')) start++;
+        i64 stop = end;
+        while (stop > start && (js[stop - 1] == ' ' || js[stop - 1] == '\t' || js[stop - 1] == '\r')) stop--;
+        b32 comment = stop - start >= 2 && js[start] == '/' && js[start + 1] == '/';
+        if (stop > start && !comment) {
+            for (i64 i = start; i < stop; i++) sb_put_char(&out, (char)js[i]);
+            sb_put_char(&out, '\n');
+        }
+        at = end + 1;
+    }
+    return out;
+}
+
+// build wasm debug|release <game_dir>: out/<game>/wasm-<config>/ with game.wasm, index.html (from
+// src/platform/web/index.html), bmf_web.js and game.pak (when the game has assets). The game is
+// linked into the module. The import check runs on every call, also when the module is up to date.
+static i32 command_wasm(const toolchain* tc, const char* config, const char* game_arg, b32 agent) {
+    b32 release;
+    if (cstr_eq(config, "debug")) release = 0;
+    else if (cstr_eq(config, "release")) release = 1;
+    else { usage(); return 1; }
+    if (agent && !release) usage();   // debug builds always have the agent tools
+    char* game_dir = full_path(game_arg);
+    if (!game_dir || !dir_exists(game_dir)) fail_json("game_dir_not_found", game_arg);
+    if (!file_exists(cat2(game_dir, "\\game.c"))) fail_json("game_c_not_found", cat2(game_dir, "\\game.c"));
+    const char* game = path_name(game_dir);
+    char* target_config = cat3("wasm-", config, agent ? "-agent" : "");
+    char* out_dir = cat3(tc->root, "\\out\\", cat3(game, "\\", target_config));
+    char* gen_dir = cat3(tc->root, "\\out\\gen\\", cat3(game, "\\", target_config));
+    sbuf f = sb_make(4096);
+    sb_put(&f, "{\"build\":\"fail\",\"target\":\"wasm\",\"config\":"); sb_put_json(&f, config);
+    sb_put(&f, ",\"game\":"); sb_put_json(&f, game);
+    if (bake_step(tc, game_dir, 0) != 0) {
+        sb_put(&f, ",\"error\":\"bake_failed\",\"ms\":"); sb_put_i64(&f, elapsed_ms()); sb_put(&f, "}");
+        out_line(f.buf);
+        return 1;
+    }
+    sbuf shader_detail = sb_make(1024);
+    i32 shader_status = generate_shaders_web(tc, &shader_detail);
+    if (shader_status == 2) {
+        sb_put(&f, ",\"error\":\"shader_mismatch\",\"detail\":"); sb_put_json(&f, shader_detail.buf);
+        sb_put(&f, ",\"ms\":"); sb_put_i64(&f, elapsed_ms()); sb_put(&f, "}");
+        out_line(f.buf);
+        return 1;
+    }
+    if (shader_status != 0) fail_json("write_failed", slashes_forward(cat2(tc->root, "\\out\\gen\\shaders_web.h")));
+    binary_desc module = { BIN_RUNTIME_EXE, "runtime", release, game_dir, gen_dir, cat2(out_dir, "\\game.wasm"), agent, 1 };
+    build_status s = build_binary(tc, &module);
+    if (s == BUILD_FAILED) {
+        sb_put(&f, ",\"error\":\"compile_failed\",\"ms\":"); sb_put_i64(&f, elapsed_ms()); sb_put(&f, "}");
+        out_line(f.buf);
+        return 1;
+    }
+    char* web_dir = cat2(tc->root, "\\src\\platform\\web");
+    sbuf detail = sb_make(1024);
+    u64 initial_pages = 0, maximum_pages = 0;
+    i32 import_count = 0;
+    if (wasm_check(module.out_file, cat2(web_dir, "\\imports.txt"), &detail, &initial_pages, &maximum_pages, &import_count) != 0) {
+        sb_put(&f, ",\"error\":\"wasm_imports\",\"detail\":"); sb_put_json(&f, detail.buf);
+        sb_put(&f, ",\"ms\":"); sb_put_i64(&f, elapsed_ms()); sb_put(&f, "}");
+        out_line(f.buf);
+        return 1;
+    }
+    sbuf initial = sb_make(32), maximum = sb_make(32);
+    sb_put_i64(&initial, (i64)initial_pages);
+    sb_put_i64(&maximum, (i64)maximum_pages);
+    const char* keys[3] = { "GAME", "MEMORY_INITIAL_PAGES", "MEMORY_MAXIMUM_PAGES" };
+    const char* values[3] = { game, initial.buf, maximum.buf };
+    i64 js_len = 0;
+    u8* js = read_file(cat2(web_dir, "\\bmf_web.js"), &js_len);
+    sbuf stripped = { 0, 0, 0 };
+    if (js && release) stripped = web_js_strip(js, js_len);
+    if (write_template(cat2(web_dir, "\\index.html"), cat2(out_dir, "\\index.html"), keys, values, 3) != 0 || !js ||
+        !write_file(cat2(out_dir, "\\bmf_web.js"), release ? (const u8*)stripped.buf : js, release ? stripped.len : js_len))
+        fail_json("write_failed", slashes_forward(out_dir));
+    if (copy_pak(tc, game, out_dir) != 0) fail_json("write_failed", slashes_forward(cat2(out_dir, "\\game.pak")));
+    i64 wasm_bytes = 0;
+    read_file(module.out_file, &wasm_bytes);
+    sbuf b = sb_make(4096);
+    sb_put(&b, "{\"build\":"); sb_put(&b, s == BUILD_BUILT ? "\"ok\"" : "\"up_to_date\"");
+    sb_put(&b, ",\"target\":\"wasm\",\"config\":"); sb_put_json(&b, config);
+    if (agent) sb_put(&b, ",\"agent\":true");
+    sb_put(&b, ",\"game\":"); sb_put_json(&b, game);
+    sb_put(&b, ",\"ms\":"); sb_put_i64(&b, elapsed_ms());
+    sb_put(&b, ",\"out\":"); sb_put_json(&b, slashes_forward(out_dir));
+    sb_put(&b, ",\"wasm_bytes\":"); sb_put_i64(&b, wasm_bytes);
+    sb_put(&b, ",\"imports\":"); sb_put_i64(&b, import_count);
+    sb_put(&b, ",\"memory_pages\":{\"initial\":"); sb_put_i64(&b, (i64)initial_pages);
+    sb_put(&b, ",\"maximum\":"); sb_put_i64(&b, (i64)maximum_pages); sb_put(&b, "}");
+    sb_put(&b, ",\"binaries\":{\"runtime\":"); sb_put_json(&b, status_name(s)); sb_put(&b, "}}");
+    out_line(b.buf);
+    return 0;
+}
+
+// build serve <game_dir> [serve flags]: builds the game for wasm (debug: the control protocol is
+// there), builds serve.exe, then runs `serve out/<game>/wasm-debug <serve flags>` with this
+// process's stdin, stdout and stderr; the exit code is serve's (the game's with --control).
+static i32 command_serve(const toolchain* tc, const char* game_arg, char** flags, i32 flag_count) {
+    if (command_wasm(tc, "debug", game_arg, 0) != 0) return 1;
+    const char* exe = serve_tool(tc);
+    if (!exe) {
+        out_line("{\"build\":\"fail\",\"target\":\"serve\",\"error\":\"serve_tool_compile_failed\",\"detail\":\"tools/serve does not compile (see above)\"}");
+        return 1;
+    }
+    char* game_dir = full_path(game_arg);
+    const char* args[64];
+    i32 count = 0;
+    args[count++] = exe;
+    args[count++] = cat3(tc->root, "\\out\\", cat2(path_name(game_dir), "\\wasm-debug"));
+    for (i32 i = 0; i < flag_count && count < 64; i++) args[count++] = flags[i];
+    i32 code = run_process(args, count, 0, 0);
+    return code < 0 ? 1 : code;
+}
+
+// Normalizes captured game output for the web/native comparison: drops the server's own lines,
+// the start line's link kind ("dll" natively in debug, "static" on the web) and the quit line's
+// frame count (it depends on how request lines were batched into frames).
+static void serve_check_normalize(const char* in, sbuf* out) {
+    const char* p = in;
+    while (*p) {
+        const char* end = p;
+        while (*end && *end != '\n') end++;
+        i32 n = (i32)(end - p);
+        if (n > 0 && p[n - 1] == '\r') n--;
+        b32 server_line = starts_with(p, "{\"serve\":");
+        if (!server_line) {
+            sbuf line = sb_make(n + 1);
+            for (i32 i = 0; i < n; i++) sb_put_char(&line, p[i]);
+            const char* text = line.buf;
+            if (starts_with(text, "{\"event\":\"quit\"")) {
+                for (i32 i = 0; i < line.len; i++)
+                    if (starts_with(text + i, ",\"frames\":")) { line.buf[i] = 0; break; }
+            }
+            for (i32 i = 0; i < line.len; i++)
+                if (starts_with(text + i, "\"link\":\"dll\"")) {
+                    sb_put_n(out, text, i);
+                    sb_put(out, "\"link\":\"static\"");
+                    text += i + 12;
+                    break;
+                }
+            sb_put(out, text);
+            sb_put_char(out, '\n');
+        }
+        p = *end ? end + 1 : end;
+    }
+}
+
+// Host check (build test, task 1B-45): the 1A-31-style protocol script against games/hello, natively
+// (win64 debug) and on the web through serve.exe in each installed browser (Edge, Chrome, headless,
+// SwiftShader); the normalized outputs must be identical, state hashes and float text included.
+static i32 host_check_serve(const toolchain* tc) {
+    char* hello = cat2(tc->root, "\\games\\hello");
+    if (command_win64(tc, "debug", hello, 0) != 0 || command_wasm(tc, "debug", hello, 0) != 0) {
+        host_check_line("serve", "\"ok\":0,\"detail\":\"games/hello does not build (build lines above)\"");
+        return 1;
+    }
+    const char* serve_exe = serve_tool(tc);
+    if (!serve_exe) {
+        host_check_line("serve", "\"ok\":0,\"detail\":\"tools/serve does not compile (see above)\"");
+        return 1;
+    }
+    sbuf script = sb_make(16 * 1024);
+    sb_put(&script, "hello\r\nstep 3\npress jump\nwatch position[0]\nstep 2\nget velocity[1]\ndump circle_count\n");
+    for (i32 i = 0; i < 5000; i++) sb_put_char(&script, 'x');
+    sb_put(&script, "\nbogus\n# a comment\n\nset circle_count 5\nstep 30\nhash\nget rng\n");
+    // More lines than the protocol queue holds (64), arriving together: the web feeds the rest later.
+    for (i32 i = 0; i < 80; i++) { sb_put(&script, "get position["); sb_put_i64(&script, i % 8); sb_put(&script, "]\nstep 1\n"); }
+    sb_put(&script, "hash\n");   // no quit: the run ends at the end of the input (the agent closed the pipe)
+    char* dir = cat2(tc->root, "\\out\\test\\serve");
+    make_dirs(dir);
+    char* script_path = cat2(dir, "\\protocol.txt");
+    if (!write_file(script_path, script.buf, script.len)) fail_json("write_failed", slashes_forward(script_path));
+    static char native_out[64 * 1024], web_out[64 * 1024];
+    const char* native_args[4] = { cat3(tc->root, "\\out\\hello\\", "win64-debug\\game.exe"), "--headless", "--control", "--no-gpu" };
+    i32 native_code = run_process_input(native_args, 4, script_path, native_out, (i32)sizeof native_out);
+    sbuf expected = sb_make(64 * 1024);
+    serve_check_normalize(native_out, &expected);
+    i32 failed = native_code != 0;
+    sbuf result = sb_make(64 * 1024);
+    sbuf browsers = sb_make(256);
+    static const char* const names[2] = { "edge", "chrome" };
+    for (i32 b = 0; b < 2; b++) {
+        const char* web_args[8] = { serve_exe, cat3(tc->root, "\\out\\hello\\", "wasm-debug"), "--control", "--browser", names[b], "--timeout", "60", "--" };
+        const char* all_args[10];
+        for (i32 i = 0; i < 8; i++) all_args[i] = web_args[i];
+        all_args[8] = "--headless";
+        all_args[9] = "--no-gpu";   // as the native run: this check is about the protocol
+        i32 code = run_process_input(all_args, 10, script_path, web_out, (i32)sizeof web_out);
+        if (code == 3 && starts_with(web_out, "{\"serve\":\"error\",\"error\":\"no_browser\"")) continue;   // not installed
+        sbuf got = sb_make(64 * 1024);
+        serve_check_normalize(web_out, &got);
+        if (browsers.len) sb_put_char(&browsers, ',');
+        sb_put_json(&browsers, names[b]);
+        if (code != 0 || got.len != expected.len || !cstr_eq(got.buf, expected.buf)) {
+            failed = 1;
+            out_line(cat3("serve check: native output:\n", expected.buf, cat3("web output (", names[b], cat2("):\n", got.buf))));
+        }
+    }
+    i32 lines = 0;
+    for (i32 i = 0; i < expected.len; i++) lines += expected.buf[i] == '\n';
+    if (!browsers.len) failed = 1;
+    sb_put(&result, failed ? "\"ok\":0" : "\"ok\":1");
+    sb_put(&result, ",\"browsers\":["); sb_put(&result, browsers.buf); sb_put(&result, "],\"lines\":"); sb_put_i64(&result, lines);
+    if (!browsers.len) sb_put(&result, ",\"detail\":\"no browser found (Edge or Chrome)\"");
+    host_check_line("serve", result.buf);
+    return failed;
+}
+
+// Host check (build test, task 1B-64): `game.exe --help` prints the usage line and one line per
+// flag and exits 0, also after a malformed flag; a wrong flag exits 1 and points to --help; the
+// web build (`?help`, through serve --test in headless Edge) prints the same text.
+static i32 host_check_help(const toolchain* tc) {
+    char* hello = cat2(tc->root, "\\games\\hello");
+    if (command_win64(tc, "debug", hello, 0) != 0 || command_wasm(tc, "debug", hello, 0) != 0) {
+        host_check_line("help", "\"ok\":0,\"detail\":\"games/hello does not build (build lines above)\"");
+        return 1;
+    }
+    static const char* const flags[] = { "--headless", "--control", "--no-gpu", "--replay FILE", "--verify", "--profile", "--seed N",
+                                         "--tick-rate N", "--scale X", "--size WxH", "--jobs N", "--help" };
+    i32 flag_count = (i32)(sizeof flags / sizeof flags[0]);
+    char* exe = cat3(tc->root, "\\out\\hello\\", "win64-debug\\game.exe");
+    static char help_out[16 * 1024], other_out[16 * 1024];
+    const char* help_args[2] = { exe, "--help" };
+    i32 help_code = run_process(help_args, 2, help_out, (i32)sizeof help_out);
+    sbuf problems = sb_make(4096);
+    if (help_code != 0) { sb_put(&problems, "--help exit code "); sb_put_i64(&problems, help_code); sb_put(&problems, "; "); }
+    if (!starts_with(help_out, "usage: game.exe [flags]")) sb_put(&problems, "no usage line; ");
+    i32 lines = 0;
+    for (const char* c = help_out; *c; c++) lines += *c == '\n';
+    if (lines != flag_count + 1) { sb_put(&problems, "line count "); sb_put_i64(&problems, lines); sb_put(&problems, "; "); }
+    for (i32 f = 0; f < flag_count; f++) {
+        // "\n  <flag> " then a description: each flag on its own line.
+        char* marker = cat3("\n  ", flags[f], " ");
+        b32 found = 0;
+        for (const char* c = help_out; *c && !found; c++) found = starts_with(c, marker);
+        if (!found) { sb_put(&problems, "missing "); sb_put(&problems, flags[f]); sb_put(&problems, "; "); }
+    }
+    const char* bad_help_args[4] = { exe, "--seed", "x", "--help" };   // --help wins over a malformed flag
+    i32 code = run_process(bad_help_args, 4, other_out, (i32)sizeof other_out);
+    if (code != 0 || !cstr_eq(other_out, help_out)) sb_put(&problems, "--seed x --help differs; ");
+    const char* bogus_args[2] = { exe, "--bogus" };
+    code = run_process(bogus_args, 2, other_out, (i32)sizeof other_out);
+    b32 pointer = 0;
+    for (const char* c = other_out; *c && !pointer; c++) pointer = starts_with(c, "--help describes them");
+    if (code != 1 || !starts_with(other_out, "{\"event\":\"error\",\"error\":\"bad_args\"") || !pointer) sb_put(&problems, "--bogus does not fail with the flag list; ");
+    const char* serve_exe = serve_tool(tc);
+    if (!serve_exe) sb_put(&problems, "tools/serve does not compile; ");
+    else {
+        const char* web_args[9] = { serve_exe, cat3(tc->root, "\\out\\hello\\", "wasm-debug"), "--test", "--browser", "edge", "--timeout", "60", "--", "--help" };
+        code = run_process(web_args, 9, other_out, (i32)sizeof other_out);
+        // The page's output follows the dev server's own {"serve":"listening",...} line.
+        i32 web_length = cstr_len(other_out), help_length = cstr_len(help_out);
+        if (code != 0 || web_length < help_length || !cstr_eq(other_out + web_length - help_length, help_out) ||
+            (web_length > help_length && !starts_with(other_out, "{\"serve\":\"listening\""))) { sb_put(&problems, "web ?help differs (exit "); sb_put_i64(&problems, code); sb_put(&problems, "); "); }
+    }
+    sbuf result = sb_make(8192);
+    sb_put(&result, problems.len ? "\"ok\":0" : "\"ok\":1");
+    sb_put(&result, ",\"flags\":"); sb_put_i64(&result, flag_count);
+    if (problems.len) { sb_put(&result, ",\"detail\":"); sb_put_json(&result, problems.buf); sb_put(&result, ",\"help\":"); sb_put_json(&result, help_out); }
+    host_check_line("help", result.buf);
+    return problems.len ? 1 : 0;
+}
+
+// The value text of the response to `get PATH` in captured protocol output ("" when missing):
+// the bytes after "path":"PATH","value": up to the line's closing brace.
+static char* web_check_value(const char* out, const char* path) {
+    char* marker = cat3("\"path\":\"", path, "\",\"value\":");
+    i32 m = cstr_len(marker);
+    for (const char* p = out; *p; p++) {
+        if (!starts_with(p, marker)) continue;
+        sbuf v = sb_make(256);
+        for (const char* q = p + m; *q && *q != '\n' && *q != '\r'; q++) sb_put_char(&v, *q);
+        if (v.len > 0 && v.buf[v.len - 1] == '}') v.buf[--v.len] = 0;
+        return v.buf;
+    }
+    return "";
+}
+
+// Host check (build test, task 1B-41): browser input reaches the game. games/hello runs windowed
+// through serve --control and the page dispatches DOM events (`web` lines): a Space press, a lost
+// focus (which must release the held key, so the second press counts), a mouse click and a touch
+// tap, each spawn's point compared with the protocol's own `pointer ... screen` at the same place
+// (both go through the same input code, so equal points mean the DOM to canvas mapping and the
+// resize are right), at device pixel ratio 1 (Edge and Chrome) and 2 (Edge).
+static i32 host_check_web_input(const toolchain* tc) {
+    const char* serve_exe = serve_tool(tc);
+    if (!serve_exe) {
+        host_check_line("web_input", "\"ok\":0,\"detail\":\"tools/serve does not compile (see above)\"");
+        return 1;
+    }
+    const char* script =
+        "web resize 320 180\nweb focus in\nweb focus in\nweb size\n"
+        "web key Space down\nstep 1\nweb focus out\nstep 1\nweb focus in\nweb key Space down\nstep 1\nweb key Space up\nstep 1\nget jumps\n"
+        "web pointer down 100 50\nstep 1\nget previous_position[8]\nweb pointer up 100 50\nstep 1\n"
+        "pointer 0 100 50 down screen\nstep 1\nget previous_position[9]\npointer 0 100 50 up screen\nstep 1\n"
+        "web pointer down 30 120 touch 5\nstep 1\nget previous_position[10]\nweb pointer up 30 120 touch 5\nstep 1\n"
+        "pointer 1 30 120 down screen\nstep 1\nget previous_position[11]\npointer 1 30 120 up screen\nstep 1\nget spawns\n";
+    char* dir = cat2(tc->root, "\\out\\test\\serve");
+    make_dirs(dir);
+    char* script_path = cat2(dir, "\\web_input.txt");
+    if (!write_file(script_path, script, cstr_len(script))) fail_json("write_failed", slashes_forward(script_path));
+    static char out[64 * 1024];
+    static const char* const browsers[3] = { "edge", "chrome", "edge" };
+    static const char* const scales[3] = { "1", "1", "2" };
+    i32 failed = 0, runs = 0;
+    sbuf detail = sb_make(4096);
+    for (i32 r = 0; r < 3; r++) {
+        const char* args[10] = { serve_exe, cat3(tc->root, "\\out\\hello\\", "wasm-debug"), "--control", "--browser", browsers[r], "--scale", scales[r], "--timeout", "60" };
+        i32 code = run_process_input(args, 9, script_path, out, (i32)sizeof out);
+        if (code == 3 && starts_with(out, "{\"serve\":\"error\",\"error\":\"no_browser\"")) continue;
+        runs++;
+        const char* expected_size = r == 2 ? "\"canvas\":[640,360],\"css\":[320,180],\"scale\":2}" : "\"canvas\":[320,180],\"css\":[320,180],\"scale\":1}";
+        b32 size_ok = 0;
+        for (const char* p = out; *p && !size_ok; p++) size_ok = starts_with(p, expected_size);
+        char* mouse_dom = web_check_value(out, "previous_position[8]");
+        char* mouse_protocol = web_check_value(out, "previous_position[9]");
+        char* touch_dom = web_check_value(out, "previous_position[10]");
+        char* touch_protocol = web_check_value(out, "previous_position[11]");
+        b32 ok = code == 0 && size_ok && cstr_eq(web_check_value(out, "jumps"), "2") && cstr_eq(web_check_value(out, "spawns"), "4") &&
+                 mouse_dom[0] && cstr_eq(mouse_dom, mouse_protocol) && touch_dom[0] && cstr_eq(touch_dom, touch_protocol) && !cstr_eq(mouse_dom, touch_dom);
+        if (!ok) {
+            failed = 1;
+            sb_put(&detail, browsers[r]); sb_put(&detail, " at scale "); sb_put(&detail, scales[r]); sb_put(&detail, ": ");
+            out_line(cat3("web_input check (", browsers[r], cat3(" scale ", scales[r], cat2("), output:\n", out))));
+        }
+    }
+    if (runs == 0) { failed = 1; sb_put(&detail, "no browser found (Edge or Chrome)"); }
+    sbuf result = sb_make(4096);
+    sb_put(&result, failed ? "\"ok\":0" : "\"ok\":1");
+    sb_put(&result, ",\"runs\":"); sb_put_i64(&result, runs);
+    if (detail.len) { sb_put(&result, ",\"detail\":"); sb_put_json(&result, detail.buf); }
+    host_check_line("web_input", result.buf);
+    return failed;
+}
+
+// Scenes of the WebGPU check (task 1B-42): rendered from the same protocol script natively (win64
+// debug, WARP) and on the web (wasm debug in headless Edge, SwiftShader), shots into
+// out/test/webgpu/<name>.native.png and <name>.web.png; the unit test webgpu.goldens (tests/test_webgpu.c,
+// same names) compares them with tests/golden/webgpu/ and with each other.
+typedef struct { const char* name; const char* game; const char* flags[4]; const char* steps; } webgpu_scene;
+static const webgpu_scene WEBGPU_SCENES[] = {
+    { "hello", "games\\hello", { "--seed", "3", "--size", "300x170" }, "step 30" },   // rows of 1 200 bytes: the readback unpads 256-byte rows
+    { "physics_falling", "games\\_physics", { "--seed", "0", "--size", "320x180" }, "step 90" },
+    { "physics_stack", "games\\_physics", { "--seed", "1", "--size", "320x180" }, "step 90" },
+    { "physics_joints", "games\\_physics", { "--seed", "2", "--size", "320x180" }, "step 90" },
+    { "sprites10k", "tests\\bench\\sprites10k", { "--seed", "0", "--size", "320x180" }, "step 2" },
+};
+
+static i32 host_check_webgpu(const toolchain* tc) {
+    const char* serve_exe = serve_tool(tc);
+    char* dir = cat2(tc->root, "\\out\\test\\webgpu");
+    make_dirs(dir);
+    i32 scene_count = (i32)(sizeof WEBGPU_SCENES / sizeof WEBGPU_SCENES[0]);
+    i32 failed = !serve_exe, made = 0;
+    sbuf detail = sb_make(4096);
+    static char out[64 * 1024];
+    for (i32 i = 0; i < scene_count && !failed; i++) {
+        const webgpu_scene* scene = &WEBGPU_SCENES[i];
+        char* game_dir = cat3(tc->root, "\\", scene->game);
+        if (command_win64(tc, "debug", game_dir, 0) != 0 || command_wasm(tc, "debug", game_dir, 0) != 0) { failed = 1; break; }
+        for (i32 web = 0; web < 2; web++) {
+            char* png = cat3(dir, "\\", cat3(scene->name, web ? ".web" : ".native", ".png"));
+            DeleteFileW(wide(png));
+            sbuf script = sb_make(4096);
+            sb_put(&script, scene->steps); sb_put(&script, "\nshot "); sb_put(&script, slashes_forward(png)); sb_put(&script, "\n");
+            char* script_path = cat3(dir, "\\", cat2(scene->name, ".txt"));
+            if (!write_file(script_path, script.buf, script.len)) fail_json("write_failed", slashes_forward(script_path));
+            const char* args[16];
+            i32 n = 0;
+            if (web) {
+                args[n++] = serve_exe;
+                args[n++] = cat3(tc->root, "\\out\\", cat2(path_name(game_dir), "\\wasm-debug"));
+                args[n++] = "--control"; args[n++] = "--browser"; args[n++] = "edge"; args[n++] = "--timeout"; args[n++] = "90"; args[n++] = "--";
+            } else {
+                args[n++] = cat3(tc->root, "\\out\\", cat2(path_name(game_dir), "\\win64-debug\\game.exe"));
+                args[n++] = "--control";
+            }
+            args[n++] = "--headless";
+            for (i32 f = 0; f < 4; f++) args[n++] = scene->flags[f];
+            i32 code = run_process_input(args, n, script_path, out, (i32)sizeof out);
+            if (code != 0 || !file_exists(png)) {
+                failed = 1;
+                sb_put(&detail, scene->name); sb_put(&detail, web ? " (web)" : " (native)"); sb_put(&detail, " made no shot; ");
+                out_line(cat3("webgpu check (", scene->name, cat2("), output:\n", out)));
+            } else {
+                made++;
+            }
+        }
+    }
+    sbuf result = sb_make(4096);
+    sb_put(&result, failed ? "\"ok\":0" : "\"ok\":1");
+    sb_put(&result, ",\"shots\":"); sb_put_i64(&result, made);
+    if (detail.len) { sb_put(&result, ",\"detail\":"); sb_put_json(&result, detail.buf); }
+    host_check_line("webgpu", result.buf);
+    return failed;
+}
+
+// Host check (build test, task 1B-43): web audio plays. games/_assets (a sound every 30 ticks)
+// runs windowed in headless Edge for about 5 s in real time; the protocol's `audio` must show
+// the Web Audio stream (mode web, 48 kHz) with frames rendered and the sounds played. Underruns
+// are reported, not checked: a headless browser does not hold a steady 60 fps.
+static i32 host_check_web_audio(const toolchain* tc) {
+    const char* serve_exe = serve_tool(tc);
+    char* assets = cat2(tc->root, "\\games\\_assets");
+    if (!serve_exe || command_wasm(tc, "debug", assets, 0) != 0) {
+        host_check_line("web_audio", "\"ok\":0,\"detail\":\"games/_assets or tools/serve does not build\"");
+        return 1;
+    }
+    sbuf script = sb_make(16 * 1024);
+    sb_put(&script, "run\n");
+    for (i32 i = 0; i < 300; i++) sb_put(&script, "web size\n");
+    sb_put(&script, "audio\n");
+    char* dir = cat2(tc->root, "\\out\\test\\serve");
+    make_dirs(dir);
+    char* script_path = cat2(dir, "\\web_audio.txt");
+    if (!write_file(script_path, script.buf, script.len)) fail_json("write_failed", slashes_forward(script_path));
+    static char out[256 * 1024];
+    const char* args[7] = { serve_exe, cat2(tc->root, "\\out\\_assets\\wasm-debug"), "--control", "--browser", "edge", "--timeout", "90" };
+    i32 code = run_process_input(args, 7, script_path, out, (i32)sizeof out);
+    const char* line = 0;
+    for (const char* p = out; *p; p++) if (starts_with(p, "{\"ok\":1,\"mode\":")) { line = p; break; }
+    b32 ok = code == 0 && line && starts_with(line, "{\"ok\":1,\"mode\":\"web\",\"device_rate\":48000,");
+    i64 plays = 0, underruns = -1;
+    if (line) {
+        for (const char* p = line; *p && *p != '\n'; p++) {
+            if (starts_with(p, "\"plays\":")) { plays = 0; for (const char* q = p + 8; *q >= '0' && *q <= '9'; q++) plays = plays * 10 + (*q - '0'); }
+            if (starts_with(p, "\"underruns\":")) { underruns = 0; for (const char* q = p + 12; *q >= '0' && *q <= '9'; q++) underruns = underruns * 10 + (*q - '0'); }
+        }
+    }
+    ok = ok && plays >= 5;
+    if (!ok) out_line(cat2("web_audio check, output:\n", out));
+    sbuf result = sb_make(256);
+    sb_put(&result, ok ? "\"ok\":1" : "\"ok\":0");
+    sb_put(&result, ",\"plays\":"); sb_put_i64(&result, plays);
+    sb_put(&result, ",\"underruns\":"); sb_put_i64(&result, underruns);
+    host_check_line("web_audio", result.buf);
+    return ok ? 0 : 1;
+}
+
+// Host check (build test): games/hello builds for wasm in debug and release, importing nothing but
+// env.memory and the declared JS functions (the 1B-40 acceptance, kept checked).
+static i32 host_check_wasm(const toolchain* tc) {
+    char* hello = cat2(tc->root, "\\games\\hello");
+    i32 failed = 0;
+    if (command_wasm(tc, "debug", hello, 0) != 0) failed = 1;
+    if (command_wasm(tc, "release", hello, 0) != 0) failed = 1;
+    host_check_line("wasm", failed ? "\"ok\":0,\"detail\":\"games/hello does not build for wasm or imports undeclared functions (build lines above)\""
+                                   : "\"ok\":1,\"games\":[\"hello\"],\"configs\":[\"debug\",\"release\"]");
+    return failed;
+}
 
 // Builds (debug, or release with BMF_AGENT=1) every folder under <root>\games and <root>\tests\bench
 // that has a game.c and `marker` (the tests folder or perf.budget). Returns 0 when all succeeded.
@@ -1836,12 +2709,91 @@ static i32 build_scene_dirs(const toolchain* tc, const char* marker, b32 release
     return code;
 }
 
+// Cross-platform determinism gate (task 1B-46, D-18, D-36): every golden replay recorded natively
+// (games/*/tests and tests/bench/*/tests, *.bmfr) must verify on wasm too: `--replay F --verify`
+// in headless Edge (release wasm with the agent tools, serve --test), checking every checkpoint
+// hash of the native recording. One line per replay, `golden.<game>.<replay>.wasm`, then a
+// summary. Runs with the golden phase; `filter` selects by substring like the native goldens.
+// golden.<game>.<replay file without .bmfr>.wasm
+static char* golden_wasm_name(const char* game, const char* replay_path) {
+    char* name = cat3("golden.", game, cat2(".", path_name(replay_path)));
+    name[cstr_len(name) - 5] = 0;
+    return cat2(name, ".wasm");
+}
+
+// The native golden phase's filter rule: no filter, or a substring of the test name.
+static b32 golden_wasm_selected(const char* filter, const char* test_name) {
+    if (!filter || !filter[0] || cstr_eq(filter, "golden")) return 1;
+    for (const char* c = test_name; *c; c++) if (starts_with(c, filter)) return 1;
+    return 0;
+}
+
+static i32 golden_wasm_gate(const toolchain* tc, const char* filter) {
+    const char* serve_exe = serve_tool(tc);
+    if (!serve_exe) { out_line("{\"wasm_goldens\":\"failed\",\"reason\":\"tools/serve does not compile\"}"); return 1; }
+    const char* parents[2] = { "\\games", "\\tests\\bench" };
+    i32 total = 0, passed = 0;
+    i64 started = elapsed_ms();
+    static char out[64 * 1024];
+    for (i32 p = 0; p < 2; p++) {
+        char* parent = cat2(tc->root, parents[p]);
+        char* names[64];
+        i32 count = list_subdirs(parent, names, 64);
+        for (i32 g = 0; g < count; g++) {
+            char* dir = cat3(parent, "\\", names[g]);
+            char* tests = cat2(dir, "\\tests");
+            static const char* const bmfr[] = { ".bmfr", 0 };
+            char* items[64];
+            path_list replays = { items, 0, 64 };
+            if (!dir_exists(tests) || !file_exists(cat2(dir, "\\game.c"))) continue;
+            list_files(&replays, tests, bmfr);
+            sort_paths(&replays);
+            b32 wanted = 0;
+            for (i32 r = 0; r < replays.count && !wanted; r++) wanted = golden_wasm_selected(filter, golden_wasm_name(names[g], replays.items[r]));
+            if (!wanted) continue;
+            if (command_wasm(tc, "release", dir, 1) != 0) { total++; continue; }
+            char* web_dir = cat3(tc->root, "\\out\\", cat2(names[g], "\\wasm-release-agent"));
+            make_dirs(cat2(web_dir, "\\tests"));
+            for (i32 r = 0; r < replays.count; r++) {
+                const char* file = path_name(replays.items[r]);
+                char* test_name = golden_wasm_name(names[g], replays.items[r]);
+                if (!golden_wasm_selected(filter, test_name)) continue;
+                i64 len = 0;
+                u8* data = read_file(replays.items[r], &len);
+                if (!data || !write_file(cat3(web_dir, "\\tests\\", file), data, len)) fail_json("write_failed", slashes_forward(web_dir));
+                const char* args[12] = { serve_exe, web_dir, "--test", "--browser", "edge", "--timeout", "600", "--",
+                                         "--replay", cat2("tests/", file), "--verify", "--headless" };
+                i64 t0 = elapsed_ms();
+                i32 code = run_process_input(args, 12, 0, out, (i32)sizeof out);
+                total++;
+                if (code == 0) passed++;
+                sbuf line = sb_make(4096);
+                sb_put(&line, "{\"test\":"); sb_put_json(&line, test_name);
+                sb_put(&line, code == 0 ? ",\"ok\":1" : ",\"ok\":0"); sb_put(&line, ",\"ms\":"); sb_put_i64(&line, elapsed_ms() - t0);
+                if (code != 0) {
+                    sb_put(&line, ",\"exit\":"); sb_put_i64(&line, code);
+                    sb_put(&line, ",\"output\":");
+                    i32 n = cstr_len(out);
+                    sb_put_json(&line, n > 3000 ? out + n - 3000 : out);
+                }
+                sb_put(&line, "}");
+                out_line(line.buf);
+            }
+        }
+    }
+    sbuf sum = sb_make(256);
+    sb_put(&sum, "{\"wasm_goldens\":"); sb_put_i64(&sum, total); sb_put(&sum, ",\"passed\":"); sb_put_i64(&sum, passed);
+    sb_put(&sum, ",\"failed\":"); sb_put_i64(&sum, total - passed); sb_put(&sum, ",\"ms\":"); sb_put_i64(&sum, elapsed_ms() - started); sb_put(&sum, "}");
+    out_line(sum.buf);
+    return total == passed ? 0 : 1;
+}
+
 static i32 command_test(const toolchain* tc, const char* filter, const char* update_golden) {
     if (!file_exists(cat2(tc->root, "\\tools\\test\\test_main.c"))) fail_json("no_test_runner", "tools/test/test_main.c does not exist yet (task 1A-08)");
     char* out_dir = cat2(tc->root, "\\out\\test\\win64-debug");
     const char* shaders = shaders_step(tc, "test");
     if (!shaders) return 1;
-    binary_desc tests = { BIN_TESTS, "tests", 0, 0, cat2(tc->root, "\\out\\gen\\test\\win64-debug"), cat2(out_dir, "\\test.exe"), 0 };
+    binary_desc tests = { BIN_TESTS, "tests", 0, 0, cat2(tc->root, "\\out\\gen\\test\\win64-debug"), cat2(out_dir, "\\test.exe"), 0, 0 };
     build_status s = build_binary(tc, &tests);
     if (s == BUILD_FAILED) {
         sbuf b = sb_make(1024);
@@ -1857,6 +2809,12 @@ static i32 command_test(const toolchain* tc, const char* filter, const char* upd
     // Host checks first (one JSON line each), then the unit tests. A failed host check fails the
     // command but the unit tests still run.
     i32 host_api = host_check_api(tc);
+    i32 host_wasm = host_check_wasm(tc);
+    i32 host_serve = host_check_serve(tc);
+    i32 host_help = host_check_help(tc);
+    i32 host_web_input = host_check_web_input(tc);
+    i32 host_webgpu = host_check_webgpu(tc);
+    i32 host_web_audio = host_check_web_audio(tc);
     i32 host = host_check_vtable_slots(tc);
     if (host == 2) {
         sbuf f = sb_make(1024);
@@ -1886,6 +2844,7 @@ static i32 command_test(const toolchain* tc, const char* filter, const char* upd
         if (update_golden) { golden_args[golden_count++] = "--update-golden"; golden_args[golden_count++] = update_golden; }
         i32 g = run_process(golden_args, golden_count, 0, 0);
         if (g != 0) golden_code = 1;
+        if (!update_golden && golden_wasm_gate(tc, filter) != 0) golden_code = 1;   // the same replays on wasm (1B-46)
     } else {
         sbuf skip = sb_make(512);
         sb_put(&skip, "{\"goldens\":\"skipped\",\"reason\":\"the filter does not start with golden or lint (golden test names: golden.<game>.<scenario>.<rate>hz[.<label>])\"}");
@@ -1896,16 +2855,21 @@ static i32 command_test(const toolchain* tc, const char* filter, const char* upd
     // breakdown, appended to out/bench/history.jsonl, then {"perf":...}). Not with --update-golden.
     i32 perf_code = 0;
     if (!update_golden && (!filter || starts_with(filter, "perf"))) {
-        if (build_scene_dirs(tc, "perf.budget", 1) != 0) perf_code = 1;
-        const char* perf_args[3] = { tests.out_file, "--perf", filter ? filter : "" };
-        if (run_process(perf_args, 3, 0, 0) != 0) perf_code = 1;
+        if (build_scene_dirs(tc, "perf.budget", 1) != 0) {
+            // Never measure stale binaries from an earlier build.
+            perf_code = 1;
+            out_line("{\"perf\":\"failed\",\"reason\":\"a release build failed (build lines above): budgets not run\"}");
+        } else {
+            const char* perf_args[3] = { tests.out_file, "--perf", filter ? filter : "" };
+            if (run_process(perf_args, 3, 0, 0) != 0) perf_code = 1;
+        }
     } else {
         sbuf skip = sb_make(512);
         sb_put(&skip, update_golden ? "{\"perf\":\"skipped\",\"reason\":\"not with --update-golden\"}"
                                     : "{\"perf\":\"skipped\",\"reason\":\"the filter does not start with perf (perf test names: perf.<game>.<replay>)\"}");
         out_line(skip.buf);
     }
-    return code == 0 && golden_code == 0 && perf_code == 0 && host == 0 && host_api == 0 ? 0 : 1;
+    return code == 0 && golden_code == 0 && perf_code == 0 && host == 0 && host_api == 0 && host_wasm == 0 && host_serve == 0 && host_help == 0 && host_web_input == 0 && host_webgpu == 0 && host_web_audio == 0 ? 0 : 1;
 }
 
 static i32 command_clean(const char* root) {
@@ -1922,11 +2886,11 @@ static i32 command_clean(const char* root) {
 void build_entry(void) {
     QueryPerformanceFrequency(&ticks_per_second);
     QueryPerformanceCounter(&build_start_ticks);
-    arena_base = (u8*)VirtualAlloc(0, (size_t)ARENA_SIZE, WIN32_MEM_RESERVE | WIN32_MEM_COMMIT, WIN32_PAGE_READWRITE);
+    arena_base = (u8*)VirtualAlloc(0, (size_t)ARENA_SIZE, WIN32_MEM_RESERVE, WIN32_PAGE_READWRITE);
     if (!arena_base) ExitProcess(1);
 
-    char* argv[16];
-    i32 argc = parse_args(argv, 16);
+    char* argv[64];
+    i32 argc = parse_args(argv, 64);
     if (argc < 2) usage();
     const char* command = argv[1];
 
@@ -1935,16 +2899,27 @@ void build_entry(void) {
         GetModuleFileNameW(0, exe, 2048);
         ExitProcess((u32)command_clean(path_dir(narrow(exe))));
     }
-    if (!cstr_eq(command, "win64") && !cstr_eq(command, "test") && !cstr_eq(command, "shaders") && !cstr_eq(command, "api")) usage();
+    if (!cstr_eq(command, "win64") && !cstr_eq(command, "wasm") && !cstr_eq(command, "serve") && !cstr_eq(command, "test") && !cstr_eq(command, "shaders") && !cstr_eq(command, "api") && !cstr_eq(command, "bake")) usage();
     toolchain tc = find_toolchain();
     i32 code = 1;
     if (cstr_eq(command, "win64")) {
         b32 agent = argc == 5 && cstr_eq(argv[4], "--agent");
         if (argc != 4 && !agent) usage();
         code = command_win64(&tc, argv[2], argv[3], agent);
+    } else if (cstr_eq(command, "serve")) {
+        if (argc < 3) usage();
+        code = command_serve(&tc, argv[2], argv + 3, argc - 3);
+    } else if (cstr_eq(command, "wasm")) {
+        b32 agent = argc == 5 && cstr_eq(argv[4], "--agent");
+        if (argc != 4 && !agent) usage();
+        code = command_wasm(&tc, argv[2], argv[3], agent);
     } else if (cstr_eq(command, "shaders")) {
         if (argc != 2) usage();
         code = command_shaders(&tc);
+    } else if (cstr_eq(command, "bake")) {
+        b32 force = argc == 4 && cstr_eq(argv[3], "--force");
+        if (argc != 3 && !force) usage();
+        code = command_bake(&tc, argv[2], force);
     } else if (cstr_eq(command, "api")) {
         if (argc != 2) usage();
         code = command_api(&tc);

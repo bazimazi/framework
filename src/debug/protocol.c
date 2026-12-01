@@ -16,6 +16,7 @@ static struct {
     i32 axis_hold[BMF_INPUT_MAX_ACTIONS];     // ticks left per AXIS2 action set by `axis`
     protocol_watch watches[BMF_PROTOCOL_MAX_WATCHES];
     i32 watch_count;
+    i32 phys_draw_field;   // `phys draw on`: the physics field's index + 1; 0 = off
 } protocol;
 
 // One response or event line is built here (static: no heap, too big for the stack).
@@ -47,6 +48,7 @@ const char* bmf_protocol_error_code(bmf_protocol_error error) {
     case BMF_PROTOCOL_UNKNOWN_SNAP: return "unknown_snap";
     case BMF_PROTOCOL_TOO_MANY_SNAPS: return "too_many_snaps";
     case BMF_PROTOCOL_NONFINITE_STATE: return "nonfinite_state";
+    case BMF_PROTOCOL_EXPECT_FAILED: return "expect_failed";
     default: return "?";
     }
 }
@@ -109,6 +111,20 @@ static u64 protocol_watch_value(const protocol_watch* watch, bmf_json_writer* w)
         bmf_json_string(w, bmf_reflect_status_code(status));
     }
     return bmf_hash(w->buf + start, w->len - start, 0);
+}
+
+void bmf_protocol_after_draw(void) {
+    if (!protocol.active || protocol.phys_draw_field == 0) return;
+    bmf_reflect r = bmf_core_reflect();
+    if (protocol.phys_draw_field > r.field_count) return;   // the game changed (reload)
+    const bmf_field* field = &r.fields[protocol.phys_draw_field - 1];
+    const bmf_phys_world* world = (const bmf_phys_world*)(r.state + field->offset);
+    if (field->type != BMF_T_PHYS || world->magic != PHYS_MAGIC) return;
+    bmf_camera camera = bmf_draw2d_layer_camera(0);
+    if (camera.space != BMF_CAMERA_WORLD) camera = bmf_camera_world_default();
+    bmf_draw_camera_push(255, &camera);
+    bmf_phys_debug_draw(world, 255, BMF_PHYS_DRAW_ALL, 1.5f / camera.pixels_per_unit);
+    bmf_draw_camera_pop(255);
 }
 
 void bmf_protocol_after_tick(void) {
@@ -277,6 +293,37 @@ static bmf_protocol_error protocol_cmd_set(const bmf_str* args, i32 count, bmf_j
     return protocol_from_reflect(bmf_reflect_get(&r, args[0], w, detail, detail_capacity));
 }
 
+// expect PATH VALUE... (task 1B-63): the value text `get PATH` prints must equal the arguments after
+// PATH joined by one space. A match is recorded (replay.h record 0x04) for --replay --verify.
+static bmf_protocol_error protocol_cmd_expect(const bmf_str* args, i32 count, bmf_json_writer* w, char* detail, i32 detail_capacity) {
+    char expected_text[BMF_PROTOCOL_LINE_MAX];
+    i32 expected_length = 0;
+    for (i32 a = 1; a < count; a++)
+        expected_length += bmf_fmt_buf(expected_text + expected_length, (i32)sizeof expected_text - expected_length, a > 1 ? " %S" : "%S", args[a]);
+    bmf_str expected = bmf_str_make(expected_text, expected_length);   // shorter than the request line
+    static char actual_text[BMF_REPLAY_EXPECT_VALUE_MAX + 1];
+    bmf_json_writer value;
+    bmf_json_init(&value, actual_text, BMF_REPLAY_EXPECT_VALUE_MAX);   // one byte left for the NUL
+    bmf_reflect r = bmf_core_reflect();
+    bmf_reflect_status status = bmf_reflect_get(&r, args[0], &value, detail, detail_capacity);
+    if (status != BMF_REFLECT_OK) return protocol_from_reflect(status);
+    if (value.overflow || args[0].len > BMF_REPLAY_EXPECT_PATH_MAX) {
+        bmf_fmt_buf(detail, detail_capacity, "'%S': expectations take paths up to %i bytes and values up to %i bytes (expect an element: PATH[i])",
+                    args[0], (i32)BMF_REPLAY_EXPECT_PATH_MAX, (i32)BMF_REPLAY_EXPECT_VALUE_MAX);
+        return BMF_PROTOCOL_BAD_ARGS;
+    }
+    actual_text[value.len] = 0;
+    bmf_str actual = bmf_str_make(actual_text, value.len);
+    if (!bmf_str_eq(actual, expected)) {
+        bmf_fmt_buf(detail, detail_capacity, "%S: expected %S, actual %S", args[0], expected, actual);
+        return BMF_PROTOCOL_EXPECT_FAILED;
+    }
+    bmf_replay_note_expect(args[0], actual);
+    bmf_json_key(w, "path"); bmf_json_str(w, args[0]);
+    bmf_json_key(w, "value"); bmf_json_raw(w, actual_text);
+    return BMF_PROTOCOL_OK;
+}
+
 static bmf_protocol_error protocol_cmd_dump(const bmf_str* args, i32 count, bmf_json_writer* w, char* detail, i32 detail_capacity) {
     bmf_reflect r = bmf_core_reflect();
     bmf_json_key(w, "fields");
@@ -337,6 +384,12 @@ static bmf_protocol_error protocol_cmd_reload(const bmf_str* args, i32 count, bm
 #endif
 }
 
+// A `shot` whose readback is still in flight (WebGPU).
+static struct {
+    b32 deferred;
+    i64 tick;
+} protocol_shot;
+
 static bmf_protocol_error protocol_cmd_shot(const bmf_str* args, i32 count, bmf_json_writer* w, char* detail, i32 detail_capacity) {
     if (count == 2) return BMF_PROTOCOL_BAD_ARGS;
     i32 width = 0, height = 0;
@@ -347,7 +400,15 @@ static bmf_protocol_error protocol_cmd_shot(const bmf_str* args, i32 count, bmf_
     path[args[0].len] = 0;
     i32 out_width = 0, out_height = 0;
     i64 bytes = 0;
-    bmf_err err = bmf_shot_save(path, width, height, &out_width, &out_height, &bytes, detail, detail_capacity);
+    bmf_err err = bmf_shot_begin(path, width, height, detail, detail_capacity);
+    if (err == BMF_OK) err = bmf_shot_finish(&out_width, &out_height, &bytes, detail, detail_capacity);
+    if (err == BMF_ERR_PENDING) {
+        // WebGPU: the pixels come back after later frames. The response is written then
+        // (protocol_shot_poll), and no other request runs before it, so responses keep their order.
+        protocol_shot.deferred = 1;
+        protocol_shot.tick = bmf_core_ctx()->tick;
+        return BMF_PROTOCOL_OK;
+    }
     if (err == BMF_ERR_UNSUPPORTED) return BMF_PROTOCOL_NOT_SUPPORTED;
     if (err == BMF_ERR_IO) return BMF_PROTOCOL_IO_FAILED;
     if (err != BMF_OK) return BMF_PROTOCOL_BAD_ARGS;
@@ -447,6 +508,34 @@ static bmf_protocol_error protocol_cmd_profile(const bmf_str* args, i32 count, b
     return BMF_PROTOCOL_OK;
 }
 
+// `audio` (task 1B-62): the stream (platform audio stats) and the mixer, so an agent can check
+// sound without hearing it. Mixer counters are written by the audio side; each is read whole.
+static bmf_protocol_error protocol_cmd_audio(const bmf_str* args, i32 count, bmf_json_writer* w, char* detail, i32 detail_capacity) {
+    static const char* const modes[] = { "closed", "null", "low_latency", "shared", "web" };
+    bmf_audio_stats a = bmf_platform_audio_stats();
+    // The mixer's counters belong to the open stream (reset when one opens): none while closed.
+    static const bmf_mixer_stats closed_mixer;
+    const bmf_mixer_stats* m = a.mode == BMF_AUDIO_MODE_CLOSED ? &closed_mixer : &bmf_core_audio_mixer()->stats;
+    bmf_core_stats c = bmf_core_get_stats();
+    bmf_json_key(w, "mode"); bmf_json_string(w, (u32)a.mode < 5 ? modes[a.mode] : "unknown");
+    bmf_json_key(w, "device_rate"); bmf_json_i64(w, a.device_rate);
+    bmf_json_key(w, "device_channels"); bmf_json_i64(w, a.device_channels);
+    bmf_json_key(w, "period_frames"); bmf_json_i64(w, a.period_frames);
+    bmf_json_key(w, "buffer_frames"); bmf_json_i64(w, a.buffer_frames);
+    bmf_json_key(w, "frames_rendered"); bmf_json_i64(w, a.frames_rendered);
+    bmf_json_key(w, "underruns"); bmf_json_i64(w, a.underruns);
+    bmf_json_key(w, "opens"); bmf_json_i64(w, a.opens);
+    bmf_json_key(w, "voices_playing"); bmf_json_i64(w, bmf_atomic_load_i32(&m->voices_playing));
+    bmf_json_key(w, "plays"); bmf_json_i64(w, bmf_atomic_load_i64(&m->plays));
+    bmf_json_key(w, "voices_stolen"); bmf_json_i64(w, bmf_atomic_load_i64(&m->voices_stolen));
+    bmf_json_key(w, "plays_dropped"); bmf_json_i64(w, bmf_atomic_load_i64(&m->plays_dropped));
+    bmf_json_key(w, "commands_dropped"); bmf_json_i64(w, bmf_atomic_load_i64(&m->commands_dropped));
+    bmf_json_key(w, "sfx_played"); bmf_json_i64(w, c.sfx_played);
+    bmf_json_key(w, "sfx_silent"); bmf_json_i64(w, c.sfx_silent);
+    bmf_json_key(w, "sfx_dropped"); bmf_json_i64(w, c.sfx_dropped);
+    return BMF_PROTOCOL_OK;
+}
+
 static bmf_protocol_error protocol_cmd_mem(const bmf_str* args, i32 count, bmf_json_writer* w, char* detail, i32 detail_capacity) {
     bmf_profile_write_mem(w);
     return BMF_PROTOCOL_OK;
@@ -470,6 +559,98 @@ static bmf_protocol_error protocol_cmd_log(const bmf_str* args, i32 count, bmf_j
 
 static bmf_protocol_error protocol_cmd_quit(const bmf_str* args, i32 count, bmf_json_writer* w, char* detail, i32 detail_capacity) {
     bmf_core_request_quit();
+    return BMF_PROTOCOL_OK;
+}
+
+// `phys query ray X Y DX DY [FIELD]`, `phys query point X Y [FIELD]`, `phys query aabb MINX MINY
+// MAXX MAXY [FIELD]` (task 1B-09): the world queries of bmf.h on a BMF_T_PHYS field (the first one
+// unless FIELD names one), with a filter that sees every shape. Answers {"field", "count" (all
+// matches), "hits": [{shape, body, point, normal, fraction}...]} for rays, {"field", "count",
+// "shapes": [handle...]} for points and boxes; at most 64 listed, in the queries' order.
+enum { PROTOCOL_PHYS_QUERY_MAX = 64 };
+
+static bmf_protocol_error protocol_cmd_phys(const bmf_str* args, i32 count, bmf_json_writer* w, char* detail, i32 detail_capacity) {
+    if (bmf_str_eq_cstr(args[0], "draw")) {
+        // `phys draw on [FIELD]` / `phys draw off` (task 1B-11): the overlay of bmf_protocol_after_draw.
+        if (count == 2 && bmf_str_eq_cstr(args[1], "off")) {
+            protocol.phys_draw_field = 0;
+            bmf_json_key(w, "draw"); bmf_json_bool(w, 0);
+            return BMF_PROTOCOL_OK;
+        }
+        if (!bmf_str_eq_cstr(args[1], "on") || count > 3) return BMF_PROTOCOL_BAD_ARGS;
+        bmf_reflect r = bmf_core_reflect();
+        i32 found = -1;
+        for (i32 f = 0; f < r.field_count && found < 0; f++)
+            if (r.fields[f].type == BMF_T_PHYS && (count == 2 || bmf_str_eq_cstr(args[2], r.fields[f].name))) found = f;
+        if (found < 0) {
+            if (count == 3) bmf_fmt_buf(detail, detail_capacity, "no physics field '%S'", args[2]);
+            else bmf_fmt_buf(detail, detail_capacity, "the game has no physics field (BMF_T_PHYS)");
+            return BMF_PROTOCOL_UNKNOWN_PATH;
+        }
+        protocol.phys_draw_field = found + 1;
+        bmf_json_key(w, "draw"); bmf_json_bool(w, 1);
+        bmf_json_key(w, "field"); bmf_json_string(w, r.fields[found].name);
+        return BMF_PROTOCOL_OK;
+    }
+    if (!bmf_str_eq_cstr(args[0], "query") || count < 2) return BMF_PROTOCOL_BAD_ARGS;
+    i32 numbers = bmf_str_eq_cstr(args[1], "ray") ? 4 : bmf_str_eq_cstr(args[1], "point") ? 2 : bmf_str_eq_cstr(args[1], "aabb") ? 4 : -1;
+    if (numbers < 0 || (count != 2 + numbers && count != 3 + numbers)) return BMF_PROTOCOL_BAD_ARGS;
+    f32 v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (i32 i = 0; i < numbers; i++)
+        if (!protocol_parse_finite(args[2 + i], &v[i])) return BMF_PROTOCOL_BAD_ARGS;
+    bmf_reflect r = bmf_core_reflect();
+    const bmf_field* field = 0;
+    for (i32 f = 0; f < r.field_count && !field; f++) {
+        if (r.fields[f].type != BMF_T_PHYS) continue;
+        if (count == 3 + numbers && !bmf_str_eq_cstr(args[2 + numbers], r.fields[f].name)) continue;
+        field = &r.fields[f];
+    }
+    if (!field) {
+        if (count == 3 + numbers) bmf_fmt_buf(detail, detail_capacity, "no physics field '%S'", args[2 + numbers]);
+        else bmf_fmt_buf(detail, detail_capacity, "the game has no physics field (BMF_T_PHYS)");
+        return BMF_PROTOCOL_UNKNOWN_PATH;
+    }
+    const bmf_phys_world* world = (const bmf_phys_world*)(r.state + field->offset);
+    if (world->magic != PHYS_MAGIC) {
+        bmf_fmt_buf(detail, detail_capacity, "the physics world '%s' is not initialized (bmf_phys_init in init)", field->name);
+        return BMF_PROTOCOL_BAD_PATH;
+    }
+    bmf_json_key(w, "field"); bmf_json_string(w, field->name);
+    if (numbers == 4 && bmf_str_eq_cstr(args[1], "ray")) {
+        static bmf_phys_query_hit hits[PROTOCOL_PHYS_QUERY_MAX];
+        i32 total = bmf_phys_raycast(world, bmf_v2_make(v[0], v[1]), bmf_v2_make(v[2], v[3]), bmf_phys_query_filter_all(), hits, PROTOCOL_PHYS_QUERY_MAX);
+        bmf_json_key(w, "count"); bmf_json_i64(w, total);
+        bmf_json_key(w, "hits");
+        bmf_json_array_begin(w);
+        for (i32 i = 0; i < total && i < PROTOCOL_PHYS_QUERY_MAX; i++) {
+            bmf_json_object_begin(w);
+            bmf_json_key(w, "shape"); bmf_json_u64(w, hits[i].shape);
+            bmf_json_key(w, "body"); bmf_json_u64(w, hits[i].body);
+            bmf_json_key(w, "point"); bmf_json_array_begin(w); bmf_json_f32(w, hits[i].point.x); bmf_json_f32(w, hits[i].point.y); bmf_json_array_end(w);
+            bmf_json_key(w, "normal"); bmf_json_array_begin(w); bmf_json_f32(w, hits[i].normal.x); bmf_json_f32(w, hits[i].normal.y); bmf_json_array_end(w);
+            bmf_json_key(w, "fraction"); bmf_json_f32(w, hits[i].fraction);
+            bmf_json_object_end(w);
+        }
+        bmf_json_array_end(w);
+        return BMF_PROTOCOL_OK;
+    }
+    static bmf_handle shapes[PROTOCOL_PHYS_QUERY_MAX];
+    i32 total = 0;
+    if (numbers == 2) {
+        total = bmf_phys_overlap_point(world, bmf_v2_make(v[0], v[1]), bmf_phys_query_filter_all(), shapes, PROTOCOL_PHYS_QUERY_MAX);
+    } else {
+        if (v[0] > v[2] || v[1] > v[3]) {
+            bmf_fmt_buf(detail, detail_capacity, "aabb needs MINX <= MAXX and MINY <= MAXY");
+            return BMF_PROTOCOL_BAD_ARGS;
+        }
+        bmf_aabb box = { { v[0], v[1] }, { v[2], v[3] } };
+        total = bmf_phys_overlap_aabb(world, box, bmf_phys_query_filter_all(), shapes, PROTOCOL_PHYS_QUERY_MAX);
+    }
+    bmf_json_key(w, "count"); bmf_json_i64(w, total);
+    bmf_json_key(w, "shapes");
+    bmf_json_array_begin(w);
+    for (i32 i = 0; i < total && i < PROTOCOL_PHYS_QUERY_MAX; i++) bmf_json_u64(w, shapes[i]);
+    bmf_json_array_end(w);
     return BMF_PROTOCOL_OK;
 }
 
@@ -498,12 +679,14 @@ static const protocol_command PROTOCOL_COMMANDS[] = {
     { "key",     2, 2, protocol_cmd_key,     "key NAME down|up", 0 },
     { "get",     1, 1, protocol_cmd_get,     "get PATH", 0 },
     { "set",     2, 5, protocol_cmd_set,     "set PATH VALUE...", 0 },
+    { "expect",  2, BMF_PROTOCOL_MAX_TOKENS - 1, protocol_cmd_expect, "expect PATH VALUE (VALUE as get prints it)", 0 },
     { "dump",    0, 1, protocol_cmd_dump,    "dump [PREFIX]", 0 },
     { "watch",   1, 1, protocol_cmd_watch,   "watch PATH", 0 },
     { "unwatch", 1, 1, protocol_cmd_unwatch, "unwatch PATH", 0 },
     { "reload",  0, 0, protocol_cmd_reload,  "reload", 0 },
     { "quit",    0, 0, protocol_cmd_quit,    "quit", 0 },
     { "shot",    1, 3, protocol_cmd_shot, "shot PATH.png [W H]", 0 },
+    { "audio",   0, 0, protocol_cmd_audio, "audio", 0 },
     { "record",  1, 2, protocol_cmd_record, "record start PATH | record stop", 0 },
     { "replay",  1, 1, protocol_cmd_replay, "replay PATH", 0 },
     { "snap",    2, 2, protocol_cmd_snap, "snap save|load NAME", 0 },
@@ -511,7 +694,7 @@ static const protocol_command PROTOCOL_COMMANDS[] = {
     { "profile", 1, 1, protocol_cmd_profile, "profile N (N >= 0)", 0 },
     { "mem",     0, 0, protocol_cmd_mem, "mem", 0 },
     { "log",     0, 1, protocol_cmd_log, "log [debug|info|warn|error]", 0 },
-    { "phys",    1, BMF_PROTOCOL_MAX_TOKENS - 1, 0, "phys query ...", "1B-09" },
+    { "phys",    2, 7, protocol_cmd_phys, "phys query ray X Y DX DY [FIELD] | phys query point X Y [FIELD] | phys query aabb MINX MINY MAXX MAXY [FIELD] | phys draw on [FIELD] | phys draw off", 0 },
 };
 enum { PROTOCOL_COMMAND_COUNT = (i32)(sizeof PROTOCOL_COMMANDS / sizeof PROTOCOL_COMMANDS[0]) };
 
@@ -520,7 +703,7 @@ static bmf_protocol_error protocol_cmd_help(const bmf_str* args, i32 count, bmf_
     bmf_json_key(w, "commands");
     bmf_json_array_begin(w);
     for (i32 c = 0; c < PROTOCOL_COMMAND_COUNT; c++) {
-        char text[128];
+        char text[256];
         if (PROTOCOL_COMMANDS[c].task) bmf_fmt_buf(text, (i32)sizeof text, "%s (task %s)", PROTOCOL_COMMANDS[c].usage, PROTOCOL_COMMANDS[c].task);
         else bmf_fmt_buf(text, (i32)sizeof text, "%s", PROTOCOL_COMMANDS[c].usage);
         bmf_json_string(w, text);
@@ -571,7 +754,7 @@ void bmf_protocol_execute(bmf_str line) {
             if (d >= 0 && d < best_distance) { best = PROTOCOL_COMMANDS[c].name; best_distance = d; }
         }
         if (best) bmf_fmt_buf(detail, (i32)sizeof detail, "no command '%S'; did you mean '%s'?", tokens[0], best);
-        else bmf_fmt_buf(detail, (i32)sizeof detail, "no command '%S' (help, hello, step, run, pause, press, axis, pointer, key, get, set, dump, watch, unwatch, hash, snap, shot, record, replay, profile, mem, log, reload, quit)", tokens[0]);
+        else bmf_fmt_buf(detail, (i32)sizeof detail, "no command '%S' (help, hello, step, run, pause, press, axis, pointer, key, get, set, expect, dump, watch, unwatch, hash, snap, shot, audio, record, replay, profile, mem, log, phys, reload, quit)", tokens[0]);
         protocol_write_error(BMF_PROTOCOL_UNKNOWN_COMMAND, detail);
         return;
     }
@@ -591,6 +774,7 @@ void bmf_protocol_execute(bmf_str line) {
     bmf_json_object_begin(&w);
     bmf_json_key(&w, "ok"); bmf_json_i64(&w, 1);
     bmf_protocol_error error = command->handler(tokens + 1, args, &w, detail, (i32)sizeof detail);
+    if (protocol_shot.deferred) return;   // answered when the shot completes (protocol_shot_poll)
     if (error == BMF_PROTOCOL_OK) bmf_json_object_end(&w);   // on an error the half-written response is dropped
     if (error == BMF_PROTOCOL_BAD_ARGS && !detail[0]) bmf_fmt_buf(detail, (i32)sizeof detail, "usage: %s", command->usage);
     if (error == BMF_PROTOCOL_OK && w.overflow) {
@@ -615,67 +799,145 @@ static struct {
     protocol_line lines[BMF_PROTOCOL_QUEUE_LINES];
     i32 written;
     i32 read;
+    b32 claimed;    // producer side: the slot at `written` is being filled
+    b32 started;    // bmf_protocol_start ran (the page may feed requests)
     bmf_thread thread;
 } protocol_queue;
 
-static protocol_line* protocol_queue_slot_for_writing(void) {
-    i32 written = protocol_queue.written;   // only this thread writes it
-    for (;;) {
-        i32 read = bmf_atomic_load_i32(&protocol_queue.read);
-        if (written - read < BMF_PROTOCOL_QUEUE_LINES) break;
-        bmf_platform_futex_wait(&protocol_queue.read, read);   // full: wait for the main thread
-    }
-    protocol_line* line = &protocol_queue.lines[written % BMF_PROTOCOL_QUEUE_LINES];
-    line->length = 0;
-    line->truncated = 0;
-    line->eof = 0;
-    return line;
+// The line being filled lives in the slot at `written` (not published yet); it is claimed only
+// when the queue has room for it, so the producer never writes a slot the consumer still reads.
+static b32 protocol_queue_has_room(void) {
+    return protocol_queue.written - bmf_atomic_load_i32(&protocol_queue.read) < BMF_PROTOCOL_QUEUE_LINES;
 }
+
+static protocol_line* protocol_queue_current(void) { return &protocol_queue.lines[protocol_queue.written % BMF_PROTOCOL_QUEUE_LINES]; }
 
 static void protocol_queue_publish(void) {
     bmf_atomic_store_i32(&protocol_queue.written, protocol_queue.written + 1);
     bmf_platform_futex_wake_all(&protocol_queue.written);
+    if (protocol_queue_has_room()) {
+        protocol_line* next = protocol_queue_current();
+        next->length = 0;
+        next->truncated = 0;
+        next->eof = 0;
+        protocol_queue.claimed = 1;
+    } else {
+        protocol_queue.claimed = 0;
+    }
+}
+
+// Claims the slot of the line being filled when it is free. Returns 0 when the queue is full.
+static b32 protocol_queue_claim(void) {
+    if (protocol_queue.claimed) return 1;
+    if (!protocol_queue_has_room()) return 0;
+    protocol_line* line = protocol_queue_current();
+    line->length = 0;
+    line->truncated = 0;
+    line->eof = 0;
+    protocol_queue.claimed = 1;
+    return 1;
+}
+
+i32 bmf_protocol_feed(const char* data, i32 length) {
+    i32 taken = 0;
+    while (taken < length) {
+        if (!protocol_queue_claim()) break;   // full: the main thread has to catch up
+        protocol_line* line = protocol_queue_current();
+        char c = data[taken++];
+        if (c == '\n') { protocol_queue_publish(); continue; }
+        if (line->length < BMF_PROTOCOL_LINE_MAX - 1) line->text[line->length++] = c;
+        else line->truncated = 1;
+    }
+    return taken;
+}
+
+b32 bmf_protocol_feed_end(void) {
+    if (!protocol_queue_claim()) return 0;
+    protocol_line* line = protocol_queue_current();
+    if (line->length > 0 || line->truncated) {   // a last line without a newline
+        protocol_queue_publish();
+        if (!protocol_queue_claim()) return 0;   // the end goes in on the next call
+        line = protocol_queue_current();
+    }
+    line->eof = 1;
+    protocol_queue_publish();
+    return 1;
+}
+
+#if !BMF_OS_WEB   // the stdin reader thread (the web has neither threads nor stdin)
+// Waits (reader thread) until the main thread took a line, when the queue is full.
+static void protocol_reader_wait_for_room(void) {
+    for (;;) {
+        i32 read = bmf_atomic_load_i32(&protocol_queue.read);
+        if (protocol_queue.written - read < BMF_PROTOCOL_QUEUE_LINES) return;
+        bmf_platform_futex_wait(&protocol_queue.read, read);
+    }
 }
 
 static void protocol_reader(void* user) {
     (void)user;
     char chunk[4096];
-    protocol_line* line = protocol_queue_slot_for_writing();
     for (;;) {
         i32 got = bmf_platform_stdin_read(chunk, (i32)sizeof chunk);
         if (got <= 0) break;
-        for (i32 i = 0; i < got; i++) {
-            char c = chunk[i];
-            if (c == '\n') {
-                protocol_queue_publish();
-                line = protocol_queue_slot_for_writing();
-                continue;
-            }
-            if (line->length < BMF_PROTOCOL_LINE_MAX - 1) line->text[line->length++] = c;
-            else line->truncated = 1;
+        for (i32 at = 0; at < got;) {
+            at += bmf_protocol_feed(chunk + at, got - at);
+            if (at < got) protocol_reader_wait_for_room();
         }
     }
-    if (line->length > 0 || line->truncated) {   // a last line without a newline
-        protocol_queue_publish();
-        line = protocol_queue_slot_for_writing();
-    }
-    line->eof = 1;
-    protocol_queue_publish();
+    while (!bmf_protocol_feed_end()) protocol_reader_wait_for_room();
 }
+#endif
 
 void bmf_protocol_start(void) {
     bmf_protocol_begin(0, 0);
     protocol_queue.written = 0;
     protocol_queue.read = 0;
+    protocol_queue.claimed = 0;
+    protocol_queue.started = 1;
+#if !BMF_OS_WEB
     protocol_queue.thread = bmf_platform_thread_start(protocol_reader, 0, 64 * 1024, "bmf stdin");
+#endif
+}
+
+b32 bmf_protocol_started(void) { return protocol_queue.started; }
+
+// Finishes a deferred `shot` and writes its response. Returns 1 while it is still pending.
+static b32 protocol_shot_poll(void) {
+    if (!protocol_shot.deferred) return 0;
+    char detail[1024];
+    i32 width = 0, height = 0;
+    i64 bytes = 0;
+    char path[BMF_PLATFORM_PATH_MAX];
+    bmf_memcpy(path, bmf_shot_pending_path(), bmf_cstr_len(bmf_shot_pending_path()) + 1);
+    bmf_err err = bmf_shot_finish(&width, &height, &bytes, detail, (i32)sizeof detail);
+    if (err == BMF_ERR_PENDING) return 1;
+    protocol_shot.deferred = 0;
+    if (err != BMF_OK) {
+        protocol_write_error(err == BMF_ERR_IO ? BMF_PROTOCOL_IO_FAILED : BMF_PROTOCOL_BAD_ARGS, detail);
+        return 0;
+    }
+    bmf_json_writer w;
+    bmf_json_init(&w, protocol_response, (i32)sizeof protocol_response);
+    bmf_json_object_begin(&w);
+    bmf_json_key(&w, "ok"); bmf_json_i64(&w, 1);
+    bmf_json_key(&w, "path"); bmf_json_string(&w, path);
+    bmf_json_key(&w, "width"); bmf_json_i64(&w, width);
+    bmf_json_key(&w, "height"); bmf_json_i64(&w, height);
+    bmf_json_key(&w, "bytes"); bmf_json_i64(&w, bytes);
+    bmf_json_key(&w, "tick"); bmf_json_i64(&w, protocol_shot.tick);
+    bmf_json_object_end(&w);
+    protocol_write_line(protocol_response, w.len);
+    return 0;
 }
 
 void bmf_protocol_poll(b32 wait) {
     for (;;) {
+        if (protocol_shot_poll()) return;   // a shot's pixels are not back yet: later requests wait
         i32 read = protocol_queue.read;   // only this thread writes it
         i32 written = bmf_atomic_load_i32(&protocol_queue.written);
         if (written == read) {
-            if (!wait) return;
+            if (!wait || BMF_OS_WEB) return;   // the web cannot block: the page feeds between frames
             bmf_platform_futex_wait(&protocol_queue.written, written);
             continue;
         }

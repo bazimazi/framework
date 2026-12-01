@@ -1,0 +1,4 @@
+# bullets1k benchmark replay: 600 ticks (10 s at 60 Hz) of 1 000 bullet discs bouncing in the arena, no input.
+# Recorded with `build test --update-golden bullets1k.bench`; perf.budget plays it.
+size 320x180
+step 600

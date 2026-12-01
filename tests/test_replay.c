@@ -250,6 +250,79 @@ static void test_replay_session(bmf_test* t) {
     bmf_platform_file_delete(path);
 }
 
+// ---------------------------------------------------------------- replay.expect
+// `expect PATH VALUE` (task 1B-63): checks the value text now, and a recording carries it (record
+// 0x04) so --verify checks it at the same point; a doctored expectation fails with the field, the
+// expected and the actual value, also through --replay --verify in a process (exit 1).
+static void test_replay_expect(bmf_test* t) {
+    char path[1200], bad_path[1200], request[1300];
+    replay_test_path(path, (i32)sizeof path, "replay_expect.bmfr");
+    replay_test_path(bad_path, (i32)sizeof bad_path, "replay_expect_bad.bmfr");
+    replay_test_start(t, 5);
+    replay_test_run("step 5");
+    bmf_fmt_buf(request, (i32)sizeof request, "record start %s", path);
+    replay_test_run(request);
+    replay_test_run("step 3");
+    protocol_expect(t, "expect ticks 8", "{\"ok\":1,\"path\":\"ticks\",\"value\":8}\n", __LINE__);
+    protocol_expect(t, "expect ticks 9", "{\"ok\":0,\"error\":\"expect_failed\",\"detail\":\"ticks: expected 9, actual 8\"}\n", __LINE__);
+    protocol_expect(t, "expect move [0,0]", "{\"ok\":1,\"path\":\"move\",\"value\":[0,0]}\n", __LINE__);
+    protocol_expect(t, "expect move [0, 0]", "{\"ok\":0,\"error\":\"expect_failed\",\"detail\":\"move: expected [0, 0], actual [0,0]\"}\n", __LINE__);   // the text as get prints it
+    protocol_expect(t, "expect nothere 1", "{\"ok\":0,\"error\":\"unknown_path\",\"detail\":\"no field 'nothere' (dump lists the fields)\"}\n", __LINE__);
+    protocol_expect(t, "expect ticks", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: expect PATH VALUE (VALUE as get prints it)\"}\n", __LINE__);
+    replay_test_run("set count 3");
+    replay_test_run("step 70");
+    protocol_expect(t, "expect count 3", "{\"ok\":1,\"path\":\"count\",\"value\":3}\n", __LINE__);
+    replay_test_run("record stop");
+    bmf_check(t, core_test_contains(protocol_capture.text, "{\"ok\":1,\"ticks\":73,"), __FILE__, __LINE__, protocol_capture.text);
+    bmf_protocol_end();
+    bmf_core_stop();
+
+    // Played with verification: both expectations hold.
+    replay_test_start(t, 5);
+    bmf_fmt_buf(request, (i32)sizeof request, "replay %s", path);
+    replay_test_run(request);
+    protocol_capture.length = 0;
+    replay_test_run("step 73");
+    bmf_check(t, core_test_contains(protocol_capture.text, "{\"event\":\"replay\",\"verify\":\"ok\",\"ticks\":73,"), __FILE__, __LINE__, protocol_capture.text);
+    bmf_protocol_end();
+    bmf_core_stop();
+
+    // The first expectation's value text "8" (bytes "ticks8": path then value) becomes "7".
+    bmf_arena* arena = &bmf_core_memory()->permanent;
+    i64 mark = bmf_arena_mark(arena);
+    bmf_str file;
+    bmf_check_eq_i64(t, bmf_platform_file_read(path, arena, &file), BMF_OK, __FILE__, __LINE__, "read the replay");
+    i32 at = bmf_str_find(file, bmf_str_from_cstr("ticks8"), 0);
+    bmf_check(t, at > 0 && bmf_str_find(file, bmf_str_from_cstr("ticks8"), at + 1) < 0, __FILE__, __LINE__, "one expectation record for ticks");
+    if (at > 0) ((u8*)file.ptr)[at + 5] = '7';
+    bmf_check_eq_i64(t, bmf_platform_file_write_atomic(bad_path, file.ptr, file.len), BMF_OK, __FILE__, __LINE__, "write the doctored replay");
+    bmf_arena_pop_to(arena, mark);
+    replay_test_start(t, 5);
+    bmf_fmt_buf(request, (i32)sizeof request, "replay %s", bad_path);
+    replay_test_run(request);
+    protocol_capture.length = 0;
+    replay_test_run("step 73");
+    bmf_check(t, core_test_contains(protocol_capture.text, "{\"event\":\"replay\",\"verify\":\"expect_failed\",\"tick\":8,\"path\":\"ticks\",\"expected\":\"7\",\"actual\":\"8\"}"),
+              __FILE__, __LINE__, protocol_capture.text);
+    bmf_check(t, !bmf_replay_playing() && !bmf_replay_verified(), __FILE__, __LINE__, "stopped at the failed expectation");
+    bmf_check_eq_i64(t, bmf_core_ctx()->tick, 78, __FILE__, __LINE__, "from tick 5: the replay stopped at tick 8, live ticks after it");
+    bmf_protocol_end();
+    bmf_core_stop();
+
+#if BMF_OS_WINDOWS
+    static char out[1 << 16];
+    char flags[1400];
+    bmf_fmt_buf(flags, (i32)sizeof flags, "--replay \"%s\" --verify", path);
+    u32 code = protocol_test_spawn(flags, "", 0, out, (i32)sizeof out);
+    bmf_check(t, code == 0 && core_test_contains(out, "{\"event\":\"replay\",\"verify\":\"ok\",\"ticks\":73,"), __FILE__, __LINE__, out);
+    bmf_fmt_buf(flags, (i32)sizeof flags, "--replay \"%s\" --verify", bad_path);
+    code = protocol_test_spawn(flags, "", 0, out, (i32)sizeof out);
+    bmf_check(t, code == 1 && core_test_contains(out, "\"verify\":\"expect_failed\",\"tick\":8,\"path\":\"ticks\",\"expected\":\"7\",\"actual\":\"8\"}"), __FILE__, __LINE__, out);
+#endif
+    bmf_platform_file_delete(bad_path);
+    bmf_platform_file_delete(path);
+}
+
 // ---------------------------------------------------------------- replay.errors
 static void test_replay_errors(bmf_test* t) {
     char path[1200], request[1300], error[256];
@@ -285,7 +358,7 @@ static void test_replay_errors(bmf_test* t) {
     // A file that is not a replay.
     bmf_check_eq_i64(t, bmf_platform_file_write_atomic(path, "not a replay at all", 19), BMF_OK, __FILE__, __LINE__, "write junk");
     replay_test_run(request);
-    bmf_check(t, core_test_contains(protocol_capture.text, "is not a version 1 .bmfr replay"), __FILE__, __LINE__, protocol_capture.text);
+    bmf_check(t, core_test_contains(protocol_capture.text, "is not a .bmfr replay of version 1..2"), __FILE__, __LINE__, protocol_capture.text);
     bmf_protocol_end();
     bmf_core_stop();
     bmf_platform_file_delete(path);

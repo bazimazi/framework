@@ -1,0 +1,15 @@
+# Scene 1 (stack): a box stack (asleep after a second), a capsule, a rounded box, a sensor area and
+# a kinematic platform carrying a box, drawn with bmf_phys_debug_draw, whole and zoomed on the
+# capsule and the rounded box. Task 1B-11.
+seed 1
+size 480x270
+step 60
+golden settled
+set zoom 6
+set view -0.75 0.4
+step 1
+golden shapes
+set zoom 1
+set view 0 3.5
+step 120
+golden platform

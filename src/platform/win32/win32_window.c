@@ -561,3 +561,7 @@ b32 bmf_platform_gamepad_get(i32 index, bmf_gamepad* out) {
     *out = win32_window.gamepads[index];
     return out->connected;
 }
+
+// bmf.h (task 1B-44): fullscreen is a web request; native windows are resized by the player.
+void bmf_request_fullscreen(void) {}
+

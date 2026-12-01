@@ -186,6 +186,12 @@ void bmf_draw_camera_push(i32 layer, const bmf_camera* camera) {
     draw2d.layer_transforms[layer] = draw2d_camera_transform(camera);
 }
 
+bmf_camera bmf_draw2d_layer_camera(i32 layer) {
+    BMF_ASSERT(layer >= 0 && layer < BMF_DRAW2D_MAX_LAYERS && "bmf_draw2d_layer_camera: layer must be 0..255");
+    i32 depth = draw2d.camera_depths[layer];
+    return depth > 0 ? draw2d.camera_stacks[layer][depth - 1] : bmf_camera_world_default();
+}
+
 void bmf_draw_camera_pop(i32 layer) {
     BMF_ASSERT(draw2d.frame && "bmf_draw_camera_pop: outside a frame (bmf_draw2d_begin_frame)");
     BMF_ASSERT(layer >= 0 && layer < BMF_DRAW2D_MAX_LAYERS && "bmf_draw_camera_pop: layer must be 0..255");
@@ -436,8 +442,8 @@ void bmf_draw_triangle(i32 layer, bmf_v2 a, bmf_v2 b, bmf_v2 c, bmf_color color)
     d->stroke_softness = 0;
 }
 
-void bmf_draw_sprite(i32 layer, bmf_gpu_texture texture, bmf_rect uv, bmf_v2 center, bmf_v2 size, f32 rotation, bmf_color tint) {
-    BMF_ASSERT(texture.id != 0 && "bmf_draw_sprite: texture is {0}");
+void bmf_draw_texture(i32 layer, bmf_gpu_texture texture, bmf_rect uv, bmf_v2 center, bmf_v2 size, f32 rotation, bmf_color tint) {
+    BMF_ASSERT(texture.id != 0 && "bmf_draw_texture: texture is {0}");
     bmf_draw_instance* d = draw2d_push(layer, texture.id);
     if (!d) return;
     const draw2d_transform* t = &draw2d.layer_transforms[layer];
@@ -449,3 +455,17 @@ void bmf_draw_sprite(i32 layer, bmf_gpu_texture texture, bmf_rect uv, bmf_v2 cen
     d->kind_corner = BMF_DRAW_KIND_SPRITE;
     d->stroke_softness = 0;
 }
+
+// ---------------------------------------------------------------- virtual touch controls (bmf.h, task 1B-44)
+void bmf_draw_touch_stick(i32 layer, bmf_v2 center, f32 radius, bmf_v2 value, bmf_color color) {
+    bmf_draw_ring(layer, center, radius, radius * 0.08f, color);
+    bmf_draw_circle(layer, bmf_v2_add(center, bmf_v2_scale(value, radius)), radius * 0.45f, color);
+}
+
+void bmf_draw_touch_button(i32 layer, bmf_v2 center, f32 radius, b32 down, bmf_color color) {
+    // Down: the color's alpha doubled (up to opaque), so the press shows under the finger.
+    u32 alpha = color & 0xFFu;
+    u32 shown = down ? (alpha * 2u > 255u ? 255u : alpha * 2u) : alpha;
+    bmf_draw_circle(layer, center, radius, (color & 0xFFFFFF00u) | shown);
+}
+

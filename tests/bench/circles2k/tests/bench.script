@@ -1,0 +1,4 @@
+# circles2k benchmark replay: 600 ticks (10 s at 60 Hz) of 2 000 discs falling into a pile, no input.
+# Recorded with `build test --update-golden circles2k.bench`; perf.budget plays it.
+size 320x180
+step 600

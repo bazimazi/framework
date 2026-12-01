@@ -28,6 +28,17 @@ enum { BMF_SHOT_MAX_DIMENSION = 8192 };
 bmf_err bmf_shot_save(const char* path, i32 width, i32 height, i32* out_width, i32* out_height, i64* out_bytes,
                       char* error, i32 error_capacity);
 
+// bmf_shot_save in two parts (task 1B-42: WebGPU reads back asynchronously). _begin checks the
+// request, takes the memory and starts the capture (errors as bmf_shot_save, nothing pending
+// then); _finish returns BMF_ERR_PENDING until the pixels are back (call it again after later
+// frames), then writes the file and returns like bmf_shot_save. One shot at a time.
+// bmf_shot_save is begin plus finish until done, native only.
+bmf_err bmf_shot_begin(const char* path, i32 width, i32 height, char* error, i32 error_capacity);
+bmf_err bmf_shot_finish(i32* out_width, i32* out_height, i64* out_bytes, char* error, i32 error_capacity);
+
+// The path of the shot in flight, or 0. O(1).
+const char* bmf_shot_pending_path(void);
+
 typedef struct bmf_image_diff_result {
     i64 pixels;              // width * height
     i64 differing;           // pixels with some channel difference > tolerance

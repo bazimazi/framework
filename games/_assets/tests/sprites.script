@@ -1,0 +1,6 @@
+# games/_assets golden scenario (task 1B-61): the texture assets and two generated textures,
+# drawn 4x (and 1.5x, 2x) with bilinear filtering: the atlas edges must not show (no colored
+# fringe from a neighbouring image, no dark halo at transparent edges: pages are premultiplied).
+size 320x180
+step 2
+golden sprites

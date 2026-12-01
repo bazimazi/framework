@@ -30,6 +30,10 @@ static struct {
     // Simulation-to-presentation events of the current tick.
     core_sfx_event sfx[BMF_CORE_MAX_SFX_PER_TICK];
     i32 sfx_count;
+    // Audio (bmf_core_audio_open): sounds bound to ids, played through the mixer while open.
+    bmf_mixer_sound sounds[BMF_CORE_MAX_SOUNDS];
+    u8 sound_bound[BMF_CORE_MAX_SOUNDS];   // 1: set by bmf_sfx_bind (not an asset sound)
+    b32 audio_open;
     // Display (bmf_core_display_open).
     b32 display_open;
     b32 window_open;
@@ -40,7 +44,12 @@ static struct {
     b32 suspended;
     b32 quit;
     i64 last_frame_ns;           // 0 = the next frame starts the clock
+    // Generated textures (bmf_tex_gen_*, task 1B-61): a batch around each init, its pages here.
+    bmf_arena texgen_arena;
+    b32 texgen_batch;            // an ended batch exists (released before the next init)
 } core;
+
+static bmf_mixer core_mixer;   // 78 KB, its own 64-byte separated counters; audio thread renders it
 
 // ---------------------------------------------------------------- validation
 bmf_err bmf_core_check_game(const bmf_game_desc* game, char* error, i32 error_capacity) {
@@ -120,11 +129,55 @@ bmf_err bmf_core_check_game(const bmf_game_desc* game, char* error, i32 error_ca
 }
 
 // ---------------------------------------------------------------- arguments
+// Every flag (SPEC §11.1) with its value placeholder and a one-line description, in the order
+// --help prints them (task 1B-64). An unknown argument's error lists the same names.
+typedef struct core_flag {
+    const char* name;
+    const char* value;         // "" for a switch
+    const char* description;
+} core_flag;
+
+static const core_flag CORE_FLAGS[] = {
+    { "--headless", "", "no window: offscreen target (D3D11 WARP), ticks as fast as possible" },
+    { "--control", "", "control protocol on stdin/stdout, starts paused (one request per line; `help` lists the commands)" },
+    { "--no-gpu", "", "null GPU backend (D-38): simulation only, the fastest tests" },
+    { "--replay", "FILE", "play a .bmfr replay (made by `record` or the golden tests)" },
+    { "--verify", "", "with --replay: check every recorded state hash (exit code 1 on a mismatch)" },
+    { "--profile", "", "with --replay (not --control or --verify): print the profile of the whole run when it ends" },
+    { "--seed", "N", "game seed, 0..9223372036854775807 (default 0)" },
+    { "--tick-rate", "N", "simulation ticks per second, 30..240 (default: the game's)" },
+    { "--scale", "X", "real-time speed of the windowed loop, 0.01..100 (default 1)" },
+    { "--size", "WxH", "window client size or headless target in logical pixels, 16..8192 each (default 1280x720)" },
+    { "--jobs", "N", "worker threads, 0..7 (default: cores - 1, at most 7); results never depend on it" },
+    { "--help", "", "print this list and exit with code 0 (other arguments are ignored)" },
+};
+
+void bmf_core_print_help(void) {
+    char text[4096];
+    i32 length = bmf_fmt_buf(text, (i32)sizeof text, "usage: game.exe [flags] (on the web: the page URL's query, e.g. ?headless&seed=7)\n");
+    for (i32 f = 0; f < (i32)(sizeof CORE_FLAGS / sizeof CORE_FLAGS[0]); f++) {
+        const core_flag* flag = &CORE_FLAGS[f];
+        char name[32];
+        i32 name_length = bmf_fmt_buf(name, (i32)sizeof name, flag->value[0] ? "%s %s" : "%s", flag->name, flag->value);
+        // Two spaces, the name padded to 18 columns, the description.
+        length += bmf_fmt_buf(text + length, (i32)sizeof text - length, "  %s", name);
+        for (i32 pad = name_length; pad < 18 && length < (i32)sizeof text - 1; pad++) text[length++] = ' ';
+        length += bmf_fmt_buf(text + length, (i32)sizeof text - length, "%s\n", flag->description);
+    }
+    BMF_ASSERT(length < (i32)sizeof text - 1 && "bmf_core_print_help: text buffer too small");
+    bmf_platform_write(BMF_STREAM_STDOUT, text, length);
+}
+
 bmf_err bmf_core_parse_args(i32 count, const char* const* values, bmf_core_options* out, char* error, i32 error_capacity) {
     BMF_ASSERT(out && error && error_capacity > 0);
     bmf_memset(out, 0, sizeof *out);
     out->time_scale = 1.0f;
+    out->jobs = -1;
     error[0] = 0;
+    // --help anywhere wins over everything else, malformed flags included.
+    for (i32 i = 1; i < count; i++) {
+        if (bmf_cstr_eq(values[i], "--help")) { out->help = 1; return BMF_OK; }
+    }
     for (i32 i = 1; i < count; i++) {
         const char* flag = values[i];
         if (bmf_cstr_eq(flag, "--headless")) { out->headless = 1; continue; }
@@ -133,9 +186,16 @@ bmf_err bmf_core_parse_args(i32 count, const char* const* values, bmf_core_optio
         if (bmf_cstr_eq(flag, "--verify")) { out->verify = 1; continue; }
         if (bmf_cstr_eq(flag, "--profile")) { out->profile = 1; continue; }
         b32 takes_value = bmf_cstr_eq(flag, "--replay") || bmf_cstr_eq(flag, "--seed") ||
-                          bmf_cstr_eq(flag, "--tick-rate") || bmf_cstr_eq(flag, "--scale") || bmf_cstr_eq(flag, "--size");
+                          bmf_cstr_eq(flag, "--tick-rate") || bmf_cstr_eq(flag, "--scale") || bmf_cstr_eq(flag, "--size") ||
+                          bmf_cstr_eq(flag, "--jobs");
         if (!takes_value) {
-            bmf_fmt_buf(error, error_capacity, "unknown argument \"%s\" (flags: --headless --control --no-gpu --replay FILE --verify --profile --seed N --tick-rate N --scale X --size WxH)", flag);
+            char names[512];
+            i32 names_length = 0;
+            for (i32 f = 0; f < (i32)(sizeof CORE_FLAGS / sizeof CORE_FLAGS[0]); f++) {
+                names_length += bmf_fmt_buf(names + names_length, (i32)sizeof names - names_length, CORE_FLAGS[f].value[0] ? "%s%s %s" : "%s%s",
+                                            f ? " " : "", CORE_FLAGS[f].name, CORE_FLAGS[f].value);
+            }
+            bmf_fmt_buf(error, error_capacity, "unknown argument \"%s\" (flags: %s; --help describes them)", flag, names);
             return BMF_ERR_INVALID;
         }
         if (i + 1 >= count) {
@@ -161,6 +221,13 @@ bmf_err bmf_core_parse_args(i32 count, const char* const* values, bmf_core_optio
                 return BMF_ERR_INVALID;
             }
             out->tick_rate = rate;
+        } else if (bmf_cstr_eq(flag, "--jobs")) {
+            i32 jobs = 0;
+            if (bmf_parse_i32(text, &jobs) != BMF_OK || jobs < 0 || jobs > BMF_JOB_MAX_WORKERS) {
+                bmf_fmt_buf(error, error_capacity, "--jobs \"%s\": expected an integer 0..%i (worker threads; 0 = none)", value, BMF_JOB_MAX_WORKERS);
+                return BMF_ERR_INVALID;
+            }
+            out->jobs = jobs;
         } else if (bmf_cstr_eq(flag, "--size")) {
             i32 x = bmf_str_find_byte(text, 'x', 0);
             i32 w = 0, h = 0;
@@ -231,21 +298,48 @@ static void core_set_tick_rate(i32 tick_rate) {
 }
 
 static void core_deliver_events(void) {
-    // Audio stub until M7: events are counted, then dropped.
+    for (i32 i = 0; i < core.sfx_count; i++) {
+        const core_sfx_event* e = &core.sfx[i];
+        if (!core.audio_open || e->sound >= BMF_CORE_MAX_SOUNDS || core.sounds[e->sound].frame_count == 0) {
+            core.stats.sfx_silent++;
+            continue;
+        }
+        bmf_mixer_play_desc play;
+        bmf_memset(&play, 0, sizeof play);
+        play.sound = core.sounds[e->sound];
+        play.gain = e->volume;
+        play.pan = e->pan;
+        play.pitch = 1.0f;
+        play.bus = BMF_MIXER_BUS_SFX;
+        bmf_mixer_play(&core_mixer, &play);   // a full ring is counted by the mixer (commands_dropped)
+    }
     core.stats.sfx_played += core.sfx_count;
     core.sfx_count = 0;
 }
 
-// Zeroes a fresh state block of the game's size and runs init.
+// Zeroes a fresh state block of the game's size and runs init, inside a batch of generated
+// textures (bmf_tex_gen_atlas_add works only there): the previous batch is released first, the
+// new one ends after init with its textures when the display is open (else they are created when
+// it opens). Its pages live on core.texgen_arena (address space reserved once, committed on use).
 static void core_init_state(void) {
     bmf_arena_reset(&core.memory.game_state);
     core.state = bmf_arena_push_zero(&core.memory.game_state, core.game.state_size, 64);
     core.tick = 0;
     core.ctx.tick = 0;
     core.accumulator = 0;
+    if (core.texgen_batch) bmf_tex_gen_atlas_release();
+    core.texgen_batch = 0;
+    if (!core.texgen_arena.base) {
+        i64 reserve = (i64)BMF_CORE_TEXGEN_RESERVE;
+        bmf_arena_init(&core.texgen_arena, "texgen", (u8*)bmf_platform_reserve(reserve + BMF_PAGE_GRANULE), reserve);
+    }
+    bmf_arena_reset(&core.texgen_arena);
+    bmf_tex_gen_atlas_begin(&core.texgen_arena, BMF_CORE_TEXGEN_PAGE_SIZE);
     core.phase = CORE_PHASE_INIT;
     core.game.init(&core.ctx, core.state, core.ctx.seed);
     core.phase = CORE_PHASE_NONE;
+    bmf_tex_gen_atlas_end(core.display_open);
+    core.texgen_batch = 1;
     core_deliver_events();
 }
 
@@ -429,6 +523,50 @@ void bmf_sfx_play(bmf_ctx* cx, u32 sound, f32 volume, f32 pan) {
     e->pan = pan;
 }
 
+// ---------------------------------------------------------------- audio
+void bmf_core_sound_set(u32 id, bmf_mixer_sound sound) {
+    BMF_ASSERT(id < BMF_CORE_MAX_SOUNDS && "bmf_core_sound_set: id out of range");
+    BMF_ASSERT((sound.frame_count == 0 || (sound.samples && (sound.channel_count == 1 || sound.channel_count == 2) && sound.sample_rate > 0)) &&
+               "bmf_core_sound_set: not a valid mixer sound");
+    core.sounds[id] = sound;
+    core.sound_bound[id] = 0;
+}
+
+b32 bmf_core_sound_is_bound(u32 id) { return id < BMF_CORE_MAX_SOUNDS && core.sound_bound[id]; }
+
+i32 bmf_sfx_bind(bmf_ctx* cx, u32 sound, const bmf_sfx_desc* desc) {
+    BMF_ASSERT(cx == &core.ctx && "bmf_sfx_bind: cx is not the engine's context");
+    BMF_ASSERT(core.phase == CORE_PHASE_INIT && "bmf_sfx_bind: only in init (load time)");
+    BMF_ASSERT(desc && "bmf_sfx_bind: desc is null");
+    BMF_ASSERT(sound >= 1 && sound < BMF_SFX_MAX_SOUNDS && "bmf_sfx_bind: sound id must be 1..BMF_SFX_MAX_SOUNDS-1");
+    BMF_ASSERT((core.sounds[sound].frame_count == 0 || core.sound_bound[sound]) &&
+               "bmf_sfx_bind: the id holds an asset sound (bind ids from BMF_ASSET_COUNT up)");
+    bmf_mixer_sound baked = bmf_sfx_bake(desc, cx->level);
+    bmf_core_sound_set(sound, baked);
+    core.sound_bound[sound] = 1;
+    return baked.frame_count;
+}
+
+static void core_audio_render(void* user, f32* out, i32 frame_count) {
+    bmf_mixer_render((bmf_mixer*)user, out, frame_count);
+}
+
+void bmf_core_audio_open(b32 null_device) {
+    BMF_ASSERT(!core.audio_open && "bmf_core_audio_open: already open");
+    bmf_mixer_init(&core_mixer);
+    bmf_audio_desc desc = { core_audio_render, &core_mixer, null_device };
+    bmf_platform_audio_open(&desc);
+    core.audio_open = 1;
+}
+
+void bmf_core_audio_close(void) {
+    if (!core.audio_open) return;
+    bmf_platform_audio_close();
+    core.audio_open = 0;
+}
+
+bmf_mixer* bmf_core_audio_mixer(void) { return &core_mixer; }
+
 // ---------------------------------------------------------------- drawing
 // The view in logical pixels; zero before a display is open.
 static bmf_v2 core_view_size(void) {
@@ -452,6 +590,9 @@ void bmf_core_draw(f32 alpha) {
     bmf_zone_begin(BMF_ZONE_DRAW);
     core.game.draw(&core.ctx, core.state, alpha);
     bmf_zone_end(BMF_ZONE_DRAW);
+#if BMF_PROTOCOL_ENABLED
+    bmf_protocol_after_draw();   // the `phys draw on` overlay
+#endif
     core.phase = CORE_PHASE_NONE;
 }
 
@@ -644,7 +785,7 @@ bmf_err bmf_core_display_open(char* error, i32 error_capacity) {
     }
     bmf_gpu_desc gpu;
     bmf_memset(&gpu, 0, sizeof gpu);
-    gpu.backend = core.options.no_gpu ? BMF_GPU_BACKEND_NULL : BMF_GPU_BACKEND_D3D11;
+    gpu.backend = core.options.no_gpu ? BMF_GPU_BACKEND_NULL : BMF_OS_WEB ? BMF_GPU_BACKEND_WEBGPU : BMF_GPU_BACKEND_D3D11;
     gpu.window = core.window_open ? bmf_platform_window_native() : 0;
     gpu.surface_width = size.width > 0 ? size.width : 1;
     gpu.surface_height = size.height > 0 ? size.height : 1;
@@ -658,6 +799,7 @@ bmf_err bmf_core_display_open(char* error, i32 error_capacity) {
     bmf_draw2d_desc draw;
     bmf_memset(&draw, 0, sizeof draw);
     bmf_draw2d_init(&draw);
+    bmf_tex_gen_atlas_upload();   // the textures generated in init (it ran before the display opened)
     if (core.options.headless) {
         bmf_gpu_texture_desc target;
         bmf_memset(&target, 0, sizeof target);
@@ -682,6 +824,7 @@ void bmf_core_display_close(void) {
     if (!core.display_open) return;
     if (core.offscreen.id) bmf_gpu_texture_destroy(core.offscreen);
     core.offscreen.id = 0;
+    bmf_tex_gen_atlas_unload();   // the batch stays: a display opened again uploads it again
     bmf_draw2d_shutdown();
     bmf_gpu_shutdown();
     if (core.window_open) bmf_platform_window_close();
@@ -792,8 +935,14 @@ b32 bmf_core_frame(void) {
     return !core.quit;
 }
 
-bmf_err bmf_core_capture(i32 width, i32 height, u8* pixels, i64 capacity) {
-    BMF_ASSERT(core.running && core.display_open && width > 0 && height > 0 && capacity >= (i64)width * height * 4);
+static struct {
+    b32 active;
+    bmf_gpu_texture target;
+    b32 temporary;
+} core_capture;
+
+bmf_err bmf_core_capture_begin(i32 width, i32 height) {
+    BMF_ASSERT(core.running && core.display_open && width > 0 && height > 0 && !core_capture.active);
     if (bmf_gpu_backend_active() == BMF_GPU_BACKEND_NULL) return BMF_ERR_UNSUPPORTED;
     bmf_draw2d_view saved = core.view;
     b32 same_size = width == core.view.width && height == core.view.height;
@@ -827,13 +976,34 @@ bmf_err bmf_core_capture(i32 width, i32 height, u8* pixels, i64 capacity) {
     bmf_gpu_end_pass();
     bmf_err err = bmf_gpu_texture_read_begin(target);
     bmf_gpu_end_frame();
-    if (err == BMF_OK) {
-        do { err = bmf_gpu_texture_read_end(pixels, capacity); } while (err == BMF_ERR_PENDING);   // D3D11: at once
-    }
     bmf_arena_reset(&core.memory.frame);
-    if (temporary) bmf_gpu_texture_destroy(target);
     core.view = saved;
     core.ctx.view_size = core_view_size();
+    if (err != BMF_OK) {
+        if (temporary) bmf_gpu_texture_destroy(target);
+        return err;
+    }
+    core_capture.active = 1;
+    core_capture.target = target;
+    core_capture.temporary = temporary;
+    return BMF_OK;
+}
+
+bmf_err bmf_core_capture_end(u8* pixels, i64 capacity) {
+    BMF_ASSERT(core_capture.active && "bmf_core_capture_end: no capture in flight (bmf_core_capture_begin)");
+    bmf_err err = bmf_gpu_texture_read_end(pixels, capacity);
+    if (err == BMF_ERR_PENDING) return err;
+    if (core_capture.temporary) bmf_gpu_texture_destroy(core_capture.target);
+    core_capture.active = 0;
+    return err;
+}
+
+bmf_err bmf_core_capture(i32 width, i32 height, u8* pixels, i64 capacity) {
+    BMF_ASSERT(!BMF_OS_WEB && "bmf_core_capture: the web reads back asynchronously (use bmf_core_capture_begin/_end across frames)");
+    BMF_ASSERT(capacity >= (i64)width * height * 4);
+    bmf_err err = bmf_core_capture_begin(width, height);
+    if (err != BMF_OK) return err;
+    do { err = bmf_core_capture_end(pixels, capacity); } while (err == BMF_ERR_PENDING);   // D3D11: at once
     return err;
 }
 
@@ -842,7 +1012,20 @@ void bmf_core_request_quit(void) { core.quit = 1; }
 b32 bmf_core_quit_requested(void) { return core.quit; }
 
 // ---------------------------------------------------------------- the run
+// The job workers (--jobs) live for the whole run; results never depend on their number.
+// Native runs loop here; the web calls the three parts itself, one frame per animation frame.
 i32 bmf_core_run(const bmf_game_desc* game, const bmf_core_options* options) {
+    bmf_job_init(options->jobs);
+    i32 code = bmf_core_run_begin(game, options);
+    if (code < 0) {
+        while (bmf_core_frame()) {}
+        code = bmf_core_run_end();
+    }
+    bmf_job_shutdown();
+    return code;
+}
+
+i32 bmf_core_run_begin(const bmf_game_desc* game, const bmf_core_options* options) {
     char error[BMF_CORE_ERROR_MAX];
     if ((options->control || options->replay_path) && !BMF_PROTOCOL_ENABLED) {
         bmf_core_print_error("not_supported", options->control ? "--control needs a debug build or a release build with BMF_AGENT=1"
@@ -891,6 +1074,20 @@ i32 bmf_core_run(const bmf_game_desc* game, const bmf_core_options* options) {
         return 1;
     }
 #endif
+    bmf_core_audio_open(core.options.headless);   // headless: the null device (agents hear nothing)
+    // The game's baked assets, when there are any: <exe folder>/game.pak (1B-32). A damaged pak
+    // stops the run (a silent fallback would hide it).
+    char pak_path[BMF_PLATFORM_PATH_MAX];
+    i32 exe_dir_length = bmf_platform_exe_dir(pak_path, (i32)sizeof pak_path - 16);
+    bmf_file_info pak_info;
+    if (exe_dir_length > 0) bmf_memcpy(pak_path + exe_dir_length, "game.pak", 9);
+    if (exe_dir_length > 0 && bmf_platform_file_info(pak_path, &pak_info) == BMF_OK &&
+        bmf_asset_open_file(pak_path, 1, error, (i32)sizeof error) != BMF_OK) {
+        bmf_core_audio_close();
+        bmf_core_print_error("pak_invalid", error);
+        bmf_core_display_close();
+        return 1;
+    }
     char line[512];
     bmf_json_writer w;
     bmf_json_init(&w, line, (i32)sizeof line - 1);
@@ -900,7 +1097,8 @@ i32 bmf_core_run(const bmf_game_desc* game, const bmf_core_options* options) {
     bmf_json_key(&w, "tick_rate"); bmf_json_i64(&w, core.ctx.tick_rate);
     bmf_json_key(&w, "seed"); bmf_json_u64(&w, core.ctx.seed);
     bmf_json_key(&w, "mode"); bmf_json_string(&w, core.options.headless ? "headless" : "windowed");
-    bmf_json_key(&w, "gpu"); bmf_json_string(&w, bmf_gpu_backend_active() == BMF_GPU_BACKEND_D3D11 ? "d3d11" : "null");
+    bmf_json_key(&w, "gpu"); bmf_json_string(&w, bmf_gpu_backend_active() == BMF_GPU_BACKEND_D3D11 ? "d3d11" : bmf_gpu_backend_active() == BMF_GPU_BACKEND_WEBGPU ? "webgpu" : "null");
+    bmf_json_key(&w, "assets"); bmf_json_i64(&w, bmf_asset_count());
 #if defined(BMF_GAME_LINK_DLL)
     bmf_json_key(&w, "link"); bmf_json_string(&w, "dll");
 #else
@@ -915,8 +1113,12 @@ i32 bmf_core_run(const bmf_game_desc* game, const bmf_core_options* options) {
         bmf_protocol_start();
     }
 #endif
+    return -1;
+}
 
-    while (bmf_core_frame()) {}
+i32 bmf_core_run_end(void) {
+    char line[512];
+    bmf_json_writer w;
 #if BMF_PROTOCOL_ENABLED
     bmf_protocol_end();
     if (core.options.profile) {
@@ -939,6 +1141,8 @@ i32 bmf_core_run(const bmf_game_desc* game, const bmf_core_options* options) {
     bmf_json_key(&w, "frames"); bmf_json_i64(&w, core.stats.frames);
     bmf_json_object_end(&w);
     core_write_line(&w, line);
+    bmf_core_audio_close();   // voices may play pak sounds: stop them before the pak goes
+    bmf_asset_close();
     bmf_core_display_close();
     return 0;
 }

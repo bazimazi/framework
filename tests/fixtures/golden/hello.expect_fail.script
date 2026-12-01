@@ -1,0 +1,11 @@
+# A failing golden script (task 1B-63): `build test`'s golden phase records it against games/hello
+# (into out/test/golden/fixtures) and passes only if the recording fails with the text below:
+# the field, the expected value and the actual value.
+# fails: jumps: expected 3, actual 1
+seed 7
+step 30
+press jump 1
+step 45
+expect jumps 1
+expect jumps 3
+step 10

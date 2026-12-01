@@ -1,0 +1,20 @@
+<!doctype html>
+<!-- index.html: the page of a web build (template; build.c fills the {{...}} fields, task 1B-40). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>{{GAME}}</title>
+<style>
+html, body { margin: 0; height: 100%; background: #101217; overflow: hidden; overscroll-behavior: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+#bmf-canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="bmf-canvas"></canvas>
+<script src="bmf_web.js"></script>
+<script>
+bmf.start({ wasm: "game.wasm", pak: "game.pak", initialPages: {{MEMORY_INITIAL_PAGES}}, maximumPages: {{MEMORY_MAXIMUM_PAGES}} });
+</script>
+</body>
+</html>

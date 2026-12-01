@@ -286,6 +286,7 @@ enum {
     WIN32_E_FAIL = (i32)0x80004005u,
     WIN32_E_OUTOFMEMORY = (i32)0x8007000Eu,
     WIN32_E_INVALIDARG = (i32)0x80070057u,
+    WIN32_E_NOTFOUND = (i32)0x80070490u,           // HRESULT_FROM_WIN32(ERROR_NOT_FOUND): no default endpoint
     WIN32_RPC_E_CHANGED_MODE = (i32)0x80010106u,
 
     WIN32_COINIT_MULTITHREADED = 0x0,              // CoInitializeEx
@@ -299,6 +300,9 @@ enum {
     WIN32_AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM = (i32)0x80000000u,
     WIN32_AUDCLNT_BUFFERFLAGS_SILENT = 0x2,        // IAudioRenderClient::ReleaseBuffer
     WIN32_AUDCLNT_E_DEVICE_INVALIDATED = (i32)0x88890004u,
+    WIN32_AUDCLNT_E_SERVICE_NOT_RUNNING = (i32)0x88890010u,
+    WIN32_AUDCLNT_E_RESOURCES_INVALIDATED = (i32)0x88890026u,
+    WIN32_WAVE_FORMAT_PCM = 0x0001,                // WAVEFORMATEX.wFormatTag
     WIN32_WAVE_FORMAT_IEEE_FLOAT = 0x0003,         // WAVEFORMATEX.wFormatTag
     WIN32_WAVE_FORMAT_EXTENSIBLE = 0xFFFE,
     WIN32_SPEAKER_FRONT_LEFT = 0x1,                // WAVEFORMATEXTENSIBLE.dwChannelMask
@@ -672,6 +676,7 @@ typedef struct WAVEFORMATEXTENSIBLE {              // WAVEFORMATEXTENSIBLE
     GUID SubFormat;
 } WAVEFORMATEXTENSIBLE;
 #pragma pack(pop)
+typedef struct PROPERTYKEY { GUID fmtid; u32 pid; } PROPERTYKEY;   // PROPERTYKEY (IMMNotificationClient)
 
 // ---------------------------------------------------------------- DXGI
 typedef struct DXGI_SAMPLE_DESC { u32 Count; u32 Quality; } DXGI_SAMPLE_DESC;   // DXGI_SAMPLE_DESC
@@ -877,7 +882,7 @@ BMF_STATIC_ASSERT(sizeof(WNDCLASSEXW) == 80 && sizeof(MSG) == 48 && sizeof(MONIT
 BMF_STATIC_ASSERT(sizeof(RAWINPUTDEVICE) == 16 && sizeof(RAWINPUTHEADER) == 24 && sizeof(RAWMOUSE) == 24 && sizeof(RAWKEYBOARD) == 16, "user32 struct layout");
 BMF_STATIC_ASSERT(sizeof(RAWINPUT) == 48 && sizeof(POINTER_INFO) == 96 && sizeof(POINTER_PEN_INFO) == 120, "user32 struct layout");
 BMF_STATIC_ASSERT(sizeof(XINPUT_GAMEPAD) == 12 && sizeof(XINPUT_STATE) == 16 && sizeof(XINPUT_VIBRATION) == 4, "xinput struct layout");
-BMF_STATIC_ASSERT(sizeof(WAVEFORMATEX) == 18 && sizeof(WAVEFORMATEXTENSIBLE) == 40, "WASAPI struct layout");
+BMF_STATIC_ASSERT(sizeof(WAVEFORMATEX) == 18 && sizeof(WAVEFORMATEXTENSIBLE) == 40 && sizeof(PROPERTYKEY) == 20, "WASAPI struct layout");
 BMF_STATIC_ASSERT(sizeof(DXGI_SWAP_CHAIN_DESC1) == 48 && sizeof(DXGI_ADAPTER_DESC) == 304, "DXGI struct layout");
 BMF_STATIC_ASSERT(sizeof(D3D11_BUFFER_DESC) == 24 && sizeof(D3D11_TEXTURE2D_DESC) == 44 && sizeof(D3D11_SUBRESOURCE_DATA) == 16, "D3D11 struct layout");
 BMF_STATIC_ASSERT(sizeof(D3D11_SHADER_RESOURCE_VIEW_DESC) == 24 && sizeof(D3D11_RENDER_TARGET_VIEW_DESC) == 20 && sizeof(D3D11_DEPTH_STENCIL_VIEW_DESC) == 24, "D3D11 struct layout");
@@ -1081,6 +1086,8 @@ typedef struct IMMDeviceEnumerator IMMDeviceEnumerator;
 typedef struct IMMDevice IMMDevice;
 typedef struct IAudioClient IAudioClient;
 typedef struct IAudioRenderClient IAudioRenderClient;
+typedef struct IAudioClient3 IAudioClient3;
+typedef struct IMMNotificationClient IMMNotificationClient;
 
 // ---------------------------------------------------------------- D3D11 (d3d11.h, d3d11sdklayers.h)
 typedef struct ID3D11DeviceVtbl {                  // ID3D11Device
@@ -1465,6 +1472,9 @@ typedef struct IMMDeviceEnumeratorVtbl {           // IMMDeviceEnumerator
     u32     (*Release)(IMMDeviceEnumerator* self);                                                           // 2
     void* _3_EnumAudioEndpoints;
     HRESULT (*GetDefaultAudioEndpoint)(IMMDeviceEnumerator* self, u32 data_flow, u32 role, IMMDevice** endpoint); // 4
+    void* _5_GetDevice;
+    HRESULT (*RegisterEndpointNotificationCallback)(IMMDeviceEnumerator* self, IMMNotificationClient* client);   // 6
+    HRESULT (*UnregisterEndpointNotificationCallback)(IMMDeviceEnumerator* self, IMMNotificationClient* client); // 7
 } IMMDeviceEnumeratorVtbl;
 struct IMMDeviceEnumerator { const IMMDeviceEnumeratorVtbl* lpVtbl; };
 
@@ -1506,6 +1516,51 @@ typedef struct IAudioRenderClientVtbl {            // IAudioRenderClient
 } IAudioRenderClientVtbl;
 struct IAudioRenderClient { const IAudioRenderClientVtbl* lpVtbl; };
 
+// The IAudioClient3 object is also an IAudioClient (slots 0..14 are the same): bmf calls those
+// through an IAudioClient* to the same object and only slots 18..20 through this vtable.
+typedef struct IAudioClient3Vtbl {                 // IAudioClient3 (IAudioClient2, IAudioClient slots first)
+    HRESULT (*QueryInterface)(IAudioClient3* self, const GUID* iid, void** out);                             // 0
+    u32     (*AddRef)(IAudioClient3* self);                                                                  // 1
+    u32     (*Release)(IAudioClient3* self);                                                                 // 2
+    void* _3_Initialize;
+    void* _4_GetBufferSize;
+    void* _5_GetStreamLatency;
+    void* _6_GetCurrentPadding;
+    void* _7_IsFormatSupported;
+    void* _8_GetMixFormat;
+    void* _9_GetDevicePeriod;
+    void* _10_Start;
+    void* _11_Stop;
+    void* _12_Reset;
+    void* _13_SetEventHandle;
+    void* _14_GetService;
+    void* _15_IsOffloadCapable;
+    void* _16_SetClientProperties;
+    void* _17_GetBufferSizeLimits;
+    HRESULT (*GetSharedModeEnginePeriod)(IAudioClient3* self, const WAVEFORMATEX* format, u32* default_period_frames,
+                                         u32* fundamental_period_frames, u32* min_period_frames,
+                                         u32* max_period_frames);                                            // 18
+    HRESULT (*GetCurrentSharedModeEnginePeriod)(IAudioClient3* self, WAVEFORMATEX** format, u32* period_frames); // 19
+    HRESULT (*InitializeSharedAudioStream)(IAudioClient3* self, u32 stream_flags, u32 period_frames,
+                                           const WAVEFORMATEX* format, const GUID* audio_session);           // 20
+} IAudioClient3Vtbl;
+struct IAudioClient3 { const IAudioClient3Vtbl* lpVtbl; };
+
+// Implemented by bmf (win32_audio.c), called by the audio service on its own threads. Device ids
+// are NUL-terminated UTF-16. PROPERTYKEY is passed by value as in the SDK (x64: by hidden pointer).
+typedef struct IMMNotificationClientVtbl {         // IMMNotificationClient
+    HRESULT (*QueryInterface)(IMMNotificationClient* self, const GUID* iid, void** out);                     // 0
+    u32     (*AddRef)(IMMNotificationClient* self);                                                          // 1
+    u32     (*Release)(IMMNotificationClient* self);                                                         // 2
+    HRESULT (*OnDeviceStateChanged)(IMMNotificationClient* self, const WCHAR* device_id, u32 new_state);     // 3
+    HRESULT (*OnDeviceAdded)(IMMNotificationClient* self, const WCHAR* device_id);                           // 4
+    HRESULT (*OnDeviceRemoved)(IMMNotificationClient* self, const WCHAR* device_id);                         // 5
+    HRESULT (*OnDefaultDeviceChanged)(IMMNotificationClient* self, u32 data_flow, u32 role,
+                                      const WCHAR* default_device_id);                                       // 6
+    HRESULT (*OnPropertyValueChanged)(IMMNotificationClient* self, const WCHAR* device_id, PROPERTYKEY key); // 7
+} IMMNotificationClientVtbl;
+struct IMMNotificationClient { const IMMNotificationClientVtbl* lpVtbl; };
+
 // ---------------------------------------------------------------- interface and class IDs
 static const GUID WIN32_IID_ID3D11Texture2D     = { 0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c } };
 static const GUID WIN32_IID_ID3D11DeviceContext1 = { 0xbb2c6faa, 0xb5fb, 0x4082, { 0x8e, 0x6b, 0x38, 0x8b, 0x8c, 0xfa, 0x90, 0xe1 } };
@@ -1519,7 +1574,11 @@ static const GUID WIN32_CLSID_MMDeviceEnumerator = { 0xbcde0395, 0xe52f, 0x467c,
 static const GUID WIN32_IID_IMMDeviceEnumerator = { 0xa95664d2, 0x9614, 0x4f35, { 0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6 } };
 static const GUID WIN32_IID_IAudioClient        = { 0x1cb9ad4c, 0xdbfa, 0x4c32, { 0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2 } };
 static const GUID WIN32_IID_IAudioRenderClient  = { 0xf294acfc, 0x3146, 0x4483, { 0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2 } };
+static const GUID WIN32_IID_IAudioClient3       = { 0x7ed4ee07, 0x8e67, 0x4cd4, { 0x8c, 0x1a, 0x2b, 0x7a, 0x59, 0x87, 0xad, 0x42 } };
+static const GUID WIN32_IID_IMMNotificationClient = { 0x7991eec9, 0x7e89, 0x4d85, { 0x83, 0x90, 0x6c, 0x70, 0x3c, 0xec, 0x60, 0xc0 } };
+static const GUID WIN32_IID_IUnknown            = { 0x00000000, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
 static const GUID WIN32_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+static const GUID WIN32_KSDATAFORMAT_SUBTYPE_PCM = { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 
 // ================================================================ runtime-loaded DLL entry points (GetProcAddress)
 // d3d11.dll "D3D11CreateDevice"

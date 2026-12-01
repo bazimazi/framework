@@ -28,5 +28,5 @@ Friction found (severity as rated by the agent) and what was done:
 2026-11-22 | 1A-45 agent | NOTE: wanted to diff against games/hello but that was outside the allowed files | None needed.
 
 Open for the owner (spec level, R8):
-- SPEC §17's 30k-token target for API.md: at the calibrated ratio API.md is at 29 500 with 1.7 % headroom, and an agent's file reader still needs two reads (25 000 per read). Options: raise the target, split API.md by module, or move more rationale out of bmf.h comments.
+- SPEC §17's 30k-token target for API.md: at the calibrated ratio API.md is at 29 500 with 1.7 % headroom, and an agent's file reader still needs two reads (25 000 per read). Options: raise the target, split API.md by module, or move more rationale out of bmf.h comments. Decided 2026-11-23 (docs/decisions.md): target raised to 40k for Phase 1b; a per-module split is reconsidered at the Phase 2 API review.
 - A script-level assertion (`expect PATH VALUE`) for goldens, and a `--help` flag.

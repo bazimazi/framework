@@ -1,0 +1,24 @@
+# Scene 2 (joints): a falling revolute chain, a welded beam, a disc on a distance spring and a box
+# on a mouse joint, drawn with bmf_phys_debug_draw, whole and zoomed on the mouse joint (while the
+# box is on its way to the target ring) and on the spring. A `set` takes effect with the next tick
+# (replays apply state writes there), so each is followed by `step 1`. Task 1B-11.
+seed 2
+size 480x270
+step 8
+set zoom 8
+set view 7.2 2.5
+step 1
+golden mouse
+set zoom 1
+set view 0 3.5
+step 21
+golden swing
+step 60
+set zoom 3
+set view 4 5.8
+step 1
+golden spring
+set zoom 1
+set view 0 3.5
+step 90
+golden rest

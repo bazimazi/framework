@@ -350,6 +350,76 @@ bmf_err bmf_platform_dir_create(const char* path) {
     return win32_last_file_error();
 }
 
+// 1 when a sorts after b (unsigned byte order).
+static b32 win32_name_after(const char* a, const char* b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (u8)*a > (u8)*b;
+}
+
+bmf_err bmf_platform_dir_list(const char* path, bmf_arena* arena, bmf_dir_entry** entries, i32* count) {
+    *entries = 0;
+    *count = 0;
+    WCHAR pattern[BMF_PLATFORM_PATH_MAX];
+    i32 length = bmf_cstr_len(path);
+    if (length + 3 > BMF_PLATFORM_PATH_MAX || !win32_path(path, pattern, BMF_PLATFORM_PATH_MAX - 2)) return BMF_ERR_RANGE;
+    i32 end = 0;
+    while (pattern[end]) end++;
+    pattern[end] = 0x5C;   // backslash
+    pattern[end + 1] = '*';
+    pattern[end + 2] = 0;
+    // Pass 1 counts entries and name bytes; pass 2 fills them. A folder that changes in between
+    // is read as pass 2 sees it, up to the counted sizes.
+    i64 mark = bmf_arena_mark(arena);
+    i32 total = 0;
+    i64 name_bytes = 0;
+    for (i32 pass = 0; pass < 2; pass++) {
+        WIN32_FIND_DATAW data;
+        HANDLE find = FindFirstFileW(pattern, &data);
+        if (find == WIN32_INVALID_HANDLE_VALUE) {
+            bmf_arena_pop_to(arena, mark);
+            u32 error = GetLastError();
+            return error == WIN32_ERROR_FILE_NOT_FOUND || error == WIN32_ERROR_PATH_NOT_FOUND ? BMF_ERR_NOT_FOUND : BMF_ERR_IO;
+        }
+        bmf_dir_entry* list = pass == 1 ? (bmf_dir_entry*)bmf_arena_push(arena, (i64)(total > 0 ? total : 1) * (i64)sizeof(bmf_dir_entry)) : 0;
+        char* names = pass == 1 ? (char*)bmf_arena_push(arena, name_bytes > 0 ? name_bytes : 1) : 0;
+        i32 n = 0;
+        i64 used = 0;
+        do {
+            const WCHAR* w = data.cFileName;
+            if (w[0] == '.' && (w[1] == 0 || (w[1] == '.' && w[2] == 0))) continue;
+            i32 units = 0;
+            while (w[units]) units++;
+            u8 utf8[1024];
+            i32 bytes = bmf_utf16_to_utf8(w, units, utf8, (i32)sizeof utf8 - 1);
+            if (bytes < 0) bytes = 0;
+            if (bytes > (i32)sizeof utf8 - 1) bytes = (i32)sizeof utf8 - 1;   // names over 1023 bytes are cut
+            if (pass == 0) {
+                total++;
+                name_bytes += bytes + 1;
+            } else if (n < total && used + bytes + 1 <= name_bytes) {
+                bmf_memcpy(names + used, utf8, bytes);
+                names[used + bytes] = 0;
+                list[n].name = names + used;
+                list[n].is_dir = (data.dwFileAttributes & WIN32_FILE_ATTRIBUTE_DIRECTORY) != 0;
+                used += bytes + 1;
+                n++;
+            }
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+        if (pass == 1) {
+            for (i32 i = 1; i < n; i++) {   // insertion sort by name, byte order
+                bmf_dir_entry key = list[i];
+                i32 j = i - 1;
+                while (j >= 0 && win32_name_after(list[j].name, key.name)) { list[j + 1] = list[j]; j--; }
+                list[j + 1] = key;
+            }
+            *entries = list;
+            *count = n;
+        }
+    }
+    return BMF_OK;
+}
+
 i64 bmf_platform_utc_ns(void) {
     u64 file_time = 0;   // 100 ns units since 1601-01-01 UTC
     GetSystemTimeAsFileTime(&file_time);

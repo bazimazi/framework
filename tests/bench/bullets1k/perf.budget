@@ -1,0 +1,8 @@
+# bullets1k perf budget (SPEC §15 point 6; task 1B-08). `tick` is one bmf_phys_step of 1 000 bullet
+# discs at 40..100 m/s in a walled arena: broadphase, contacts, solver and continuous collision
+# for every disc each step. The SPEC sets no number; the limit is about 3x the measurement (as
+# sprites10k's). Measured 2026-11-24 (win64, -O2 LTO, whole 600-tick replay): tick p50 0.18 ms,
+# p99 0.31..0.35 ms; no disc leaves the arena (`get escaped` 0).
+replay=tests/bench.60hz.bmfr
+size=320x180
+zone=tick p99_us<=1000

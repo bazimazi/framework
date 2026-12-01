@@ -7,8 +7,8 @@
 //
 // The game interface (bmf_game_desc, bmf_ctx, bmf_field, bmf_sfx_play, BMF_API_VERSION and the
 // game limits) is public in bmf.h. This header is the engine interface, bmf_core_*: argument
-// parsing, desc validation, start, the fixed-step clock, ticking, drawing, the frame loop and
-// the game swap for hot reload.
+// parsing, desc validation, start, the fixed-step clock, ticking, drawing, the frame loop, the
+// game swap for hot reload and the audio stream that plays bmf_sfx_play events (task 1B-22).
 //
 // Thread rule for every function: main thread only.
 #ifndef BMF_CORE_H
@@ -19,12 +19,16 @@
 #include "../draw2d/draw2d.h"
 #include "../input/input.h"
 #include "../debug/reflect.h"
+#include "../audio/mixer.h"
 
 enum {
     BMF_CORE_MAX_STEPS_PER_FRAME = 4,        // SPEC §8.3 max_steps_per_frame
     BMF_CORE_ERROR_MAX = 512,                // error buffers: one line, NUL-terminated
     BMF_CORE_DEFAULT_WIDTH = 1280,           // window client size / headless target, logical pixels
     BMF_CORE_DEFAULT_HEIGHT = 720,
+    BMF_CORE_MAX_SOUNDS = BMF_SFX_MAX_SOUNDS, // sound ids 0..1023 (bmf_core_sound_set; bmf.h)
+    BMF_CORE_TEXGEN_PAGE_SIZE = 1024,        // generated texture atlas pages (1B-61): 1024 x 1024 RGBA8
+    BMF_CORE_TEXGEN_RESERVE = 72 << 20,      // address space for them: 16 pages of 4 MiB plus skylines
 };
 
 // Command-line options (SPEC §11.1). Zero is the default for every field except time_scale.
@@ -41,15 +45,23 @@ typedef struct bmf_core_options {
     f32 time_scale;            // --scale X (0.01..100): real-time speed of the windowed loop; default 1
     i32 width, height;         // --size WxH (16..8192 each): the headless target and the initial window
                                // client size; 0 = BMF_CORE_DEFAULT_WIDTH x BMF_CORE_DEFAULT_HEIGHT
+    i32 jobs;                  // --jobs N (0..7): worker threads for parallel work (bmf_core_run); the parse
+                               // default -1 = min(cores - 1, 7); 0 = inline. Results do not depend on it
     i64 state_reserve;         // address space for the state block (hot reload may grow the state
                                // up to this); 0 = state_size. Not a flag: set by the runtime entry
+    b32 help;                  // --help (task 1B-64): the entry prints bmf_core_print_help and exits 0
 } bmf_core_options;
 
 // Parses the process arguments values[1..count) into *out (defaults first). Unknown flags,
 // missing or malformed values and out-of-range numbers return BMF_ERR_INVALID with a one-line
-// message in error[0..error_capacity). Flags may come in any order; a repeated flag takes the
-// last value. O(arguments).
+// message in error[0..error_capacity) that lists the flag names. `--help` anywhere returns
+// BMF_OK at once with only `help` set (the other arguments are not checked). Flags may come in
+// any order; a repeated flag takes the last value. O(arguments).
 bmf_err bmf_core_parse_args(i32 count, const char* const* values, bmf_core_options* out, char* error, i32 error_capacity);
+
+// Prints the --help text on stdout: a usage line, then one line per flag (name, value
+// placeholder, one-line description), plain text (not JSON). O(flags).
+void bmf_core_print_help(void);
 
 // Checks a game description against every rule of bmf_game_desc and bmf_field (api version,
 // name, state size, tick rate, memory sizes, callbacks, the field table: names, uniqueness,
@@ -150,13 +162,38 @@ typedef struct bmf_core_stats {
     i64 ticks;            // ticks run since start (not reset by a reload reset)
     i64 frames;           // frames drawn (bmf_core_frame)
     i64 ticks_dropped;    // ticks skipped by the spiral-of-death protection
-    i64 sfx_played;       // bmf_sfx_play events delivered to the (stub) audio
+    i64 sfx_played;       // bmf_sfx_play events delivered to the audio side (after each tick)
+    i64 sfx_silent;       // delivered events not played: no audio stream open, or no sound bound to the id
     i64 sfx_dropped;      // events dropped: more than BMF_CORE_MAX_SFX_PER_TICK in one tick
     i32 reloads;          // successful game swaps (kept + reset)
     i32 resets;           // swaps that reset the state
 } bmf_core_stats;
 
 bmf_core_stats bmf_core_get_stats(void);
+
+// ---------------------------------------------------------------- audio (task 1B-22)
+// bmf_sfx_play events are delivered after each tick: while the stream is open, an event whose id
+// has a sound bound becomes a mixer play on the sfx bus (gain = volume, pan, pitch 1, priority 0,
+// no loop); every other event is counted in stats.sfx_silent. The simulation never sees audio.
+
+// Binds `sound` (16-bit samples, any rate, mono or stereo; see bmf_mixer_sound) to sound id `id`
+// (< BMF_CORE_MAX_SOUNDS); a sound with frame_count 0 unbinds it. Ids are chosen by whoever
+// registers (the pak loader's asset ids, 1B-32; baked synth sounds). The samples must stay valid
+// while bound and while a voice may still play them (until bmf_core_audio_close). Bindings last
+// for the process (not reset by bmf_core_start). O(1).
+void bmf_core_sound_set(u32 id, bmf_mixer_sound sound);
+// 1 when id holds a sound baked by bmf_sfx_bind (bmf.h, task 1B-60); bmf_core_sound_set clears it.
+// The pak loader refuses sound ids that are bound this way. O(1).
+b32 bmf_core_sound_is_bound(u32 id);
+
+// Opens the audio stream (bmf_platform_audio_open) with a fresh mixer as its callback: the default
+// device, or the null device when `null_device` (headless runs). bmf_core_run opens it for the run
+// (null device with --headless) and closes it at the end. O(sizeof(bmf_mixer)) plus thread start.
+void bmf_core_audio_open(b32 null_device);
+// Closes the stream; later events are silent. Safe when closed. O(1) plus joining the audio thread.
+void bmf_core_audio_close(void);
+// The mixer the stream plays (stats, tests). Its producer side belongs to the core. O(1).
+bmf_mixer* bmf_core_audio_mixer(void);
 
 // ---------------------------------------------------------------- the run loop (runtime exe, web)
 // Opens the display for the run: the window (unless headless) titled with the game name at
@@ -192,6 +229,14 @@ b32 bmf_core_frame(void);
 // frame. O(draw + pixels).
 bmf_err bmf_core_capture(i32 width, i32 height, u8* pixels, i64 capacity);
 
+// bmf_core_capture in two parts, for backends that read back asynchronously (WebGPU, task 1B-42).
+// _begin renders and starts the read (BMF_OK, or BMF_ERR_UNSUPPORTED on the null backend); _end
+// returns BMF_ERR_PENDING until the pixels are back (call it again after later frames; outside a
+// GPU frame), then BMF_OK with the pixels in `pixels` (width * height * 4 bytes). One capture at a
+// time. bmf_core_capture is begin plus end until done, native only.
+bmf_err bmf_core_capture_begin(i32 width, i32 height);
+bmf_err bmf_core_capture_end(u8* pixels, i64 capacity);
+
 // 1 between bmf_core_display_open and bmf_core_display_close. O(1).
 b32 bmf_core_display_is_open(void);
 
@@ -203,17 +248,29 @@ b32 bmf_core_quit_requested(void);
 
 // The whole run of the runtime exe after the game is resolved: an error line for options this
 // build cannot serve (--replay until task 1A-33; --control in a release build without
-// BMF_AGENT: not_supported), bmf_core_start, bmf_core_display_open, the start line
-//   {"event":"start","game":NAME,"tick_rate":N,"seed":N,"mode":"windowed"|"headless","gpu":"d3d11"|"null","link":"dll"|"static"}
+// BMF_AGENT: not_supported), bmf_core_start, bmf_core_display_open, the audio stream
+// (bmf_core_audio_open), the game's pak (<exe folder>/game.pak when present: bmf_asset_open_file;
+// a damaged one is the pak_invalid error), the start line
+//   {"event":"start","game":NAME,"tick_rate":N,"seed":N,"mode":"windowed"|"headless","gpu":"d3d11"|"null","assets":N,"link":"dll"|"static"}
+// (assets: the pak's asset count, 0 without a pak)
 // then (with --control) bmf_protocol_start, then bmf_core_frame until it returns 0, then
 // {"event":"quit","tick":T,"frames":F}. Failures
 // print {"event":"error",...} (bmf_core_print_error). Returns the process exit code: 0 after a
 // normal quit, 1 after an error.
 i32 bmf_core_run(const bmf_game_desc* game, const bmf_core_options* options);
 
+// bmf_core_run in parts, for hosts that own the frame loop (the web: one bmf_core_frame per
+// animation frame). bmf_core_run_begin does everything before the loop and returns -1 when
+// frames should run, or the exit code when the run is over already (an error, or --replay
+// --verify). Then call bmf_core_frame until it returns 0, then bmf_core_run_end (the quit line,
+// closing everything), which returns the exit code. The job workers are the caller's (bmf_job_init
+// before, bmf_job_shutdown after). Main thread only.
+i32 bmf_core_run_begin(const bmf_game_desc* game, const bmf_core_options* options);
+i32 bmf_core_run_end(void);
+
 // Writes {"event":"error","error":CODE,"detail":DETAIL} as one line to stdout (DETAIL JSON-escaped).
 // Codes: bad_args, game_missing, invalid_game, out_of_memory, window_failed, not_implemented,
-// not_supported. O(length).
+// not_supported, pak_invalid. O(length).
 void bmf_core_print_error(const char* code, const char* detail);
 
 #if defined(BMF_GAME_LINK_DLL)

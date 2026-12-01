@@ -116,7 +116,7 @@ static void test_draw2d_submit_fields(bmf_test* t) {
     bmf_draw_ring(6, bmf_v2_make(7.0f, 8.0f), 10.0f, 2.0f, 0x000000FFu);
     bmf_draw_line(7, bmf_v2_make(1.0f, 2.0f), bmf_v2_make(3.0f, 4.0f), 1.5f, 0x000000FFu);
     bmf_draw_triangle(8, bmf_v2_make(1.0f, 2.0f), bmf_v2_make(3.0f, 4.0f), bmf_v2_make(5.0f, 6.0f), 0x000000FFu);
-    bmf_draw_sprite(255, texture, bmf_rect_make(0.25f, 0.5f, 0.5f, 0.25f), bmf_v2_make(9.0f, 9.0f), bmf_v2_make(16.0f, 8.0f), 1.0f, 0x808080FFu);
+    bmf_draw_texture(255, texture, bmf_rect_make(0.25f, 0.5f, 0.5f, 0.25f), bmf_v2_make(9.0f, 9.0f), bmf_v2_make(16.0f, 8.0f), 1.0f, 0x808080FFu);
     const bmf_draw_instance* d = draw2d.instances;
     const u64* k = draw2d.keys;
     u64 white_slot = draw2d.white.id >> BMF_HANDLE_GENERATION_BITS;
@@ -157,11 +157,11 @@ static void test_draw2d_batches_null(bmf_test* t) {
     bmf_v2 p = bmf_v2_make(10.0f, 10.0f), s = bmf_v2_make(4.0f, 4.0f);
 
     draw2d_test_begin_frame_pixels();
-    bmf_draw_sprite(1, a, full, p, s, 0.0f, 0xFFFFFFFFu);
+    bmf_draw_texture(1, a, full, p, s, 0.0f, 0xFFFFFFFFu);
     bmf_draw_rect(2, p, s, 0.0f, 0xFFFFFFFFu);
-    bmf_draw_sprite(1, b, full, p, s, 0.0f, 0xFFFFFFFFu);
+    bmf_draw_texture(1, b, full, p, s, 0.0f, 0xFFFFFFFFu);
     bmf_draw_circle(1, p, 3.0f, 0xFFFFFFFFu);
-    bmf_draw_sprite(1, a, full, p, s, 0.0f, 0xFFFFFFFFu);
+    bmf_draw_texture(1, a, full, p, s, 0.0f, 0xFFFFFFFFu);
     bmf_draw_line(0, p, s, 1.0f, 0xFFFFFFFFu);
     bmf_draw_rect(2, p, s, 0.0f, 0xFFFFFFFFu);
     bmf_gpu_texture target = draw2d_test_target(64, 64);
@@ -235,7 +235,7 @@ static void test_draw2d_bindset_retire(bmf_test* t) {
                       __FILE__, __LINE__, "the new texture reuses the slot with a new generation");
         }
         if (frame == 2) bmf_check_eq_i64(t, bmf_gpu_get_stats().bindsets, 1, __FILE__, __LINE__, "frame 2 start: the retired bind set is gone");
-        if (frame < 2) bmf_draw_sprite(0, frame == 0 ? first : second, full, bmf_v2_make(8.0f, 8.0f), bmf_v2_make(4.0f, 4.0f), 0.0f, 0xFFFFFFFFu);
+        if (frame < 2) bmf_draw_texture(0, frame == 0 ? first : second, full, bmf_v2_make(8.0f, 8.0f), bmf_v2_make(4.0f, 4.0f), 0.0f, 0xFFFFFFFFu);
         bmf_gpu_begin_frame();
         draw2d_test_begin_pass(target, (bmf_v4){ 0.0f, 0.0f, 0.0f, 1.0f });
         bmf_draw2d_flush(16, 16, BMF_GPU_FORMAT_RGBA8_UNORM);
@@ -293,7 +293,7 @@ static void test_draw2d_d3d11_pixels(bmf_test* t) {
     bmf_draw_rect(3, bmf_v2_make(40.0f, 8.0f), bmf_v2_make(16.0f, 16.0f), 0.0f, 0x0000FFFFu);               // B blue  [32,48)x[0,16)
     bmf_draw_rect(3, bmf_v2_make(44.0f, 8.0f), bmf_v2_make(8.0f, 16.0f), 0.0f, 0xFFFF00FFu);                // B yellow [40,48)x[0,16)
     bmf_draw_rect(2, bmf_v2_make(16.0f, 32.0f), bmf_v2_make(8.0f, 24.0f), BMF_HALF_PI, 0xFFFFFFFFu);       // C [4,28)x[28,36)
-    bmf_draw_sprite(2, texture, bmf_rect_make(0.75f, 0.25f, 0.0f, 0.0f), bmf_v2_make(48.0f, 32.0f), bmf_v2_make(8.0f, 8.0f), 0.0f,
+    bmf_draw_texture(2, texture, bmf_rect_make(0.75f, 0.25f, 0.0f, 0.0f), bmf_v2_make(48.0f, 32.0f), bmf_v2_make(8.0f, 8.0f), 0.0f,
                     0xFFFFFFFFu);                                                                                // D [44,52)x[28,36)
     bmf_draw_rect(2, bmf_v2_make(32.0f, 56.0f), bmf_v2_make(16.0f, 8.0f), 0.0f, 0xFFFFFF80u);               // E [24,40)x[52,60)
     bmf_gpu_begin_frame();
@@ -347,7 +347,7 @@ static void test_draw2d_bench_sprites_10k(bmf_test* t) {
         i64 start = bmf_platform_time_ns();
         for (i32 i = 0; i < 10000; i++) {
             u32 r = bmf_rng_next_u32(&rng);
-            bmf_draw_sprite((i32)(r & 7u), textures[(r >> 3) & 3u], full, bmf_v2_make((f32)(r >> 16 & 1023u), (f32)(r >> 5 & 511u)),
+            bmf_draw_texture((i32)(r & 7u), textures[(r >> 3) & 3u], full, bmf_v2_make((f32)(r >> 16 & 1023u), (f32)(r >> 5 & 511u)),
                             bmf_v2_make(16.0f, 16.0f), 0.0f, 0xFFFFFFFFu);
         }
         bmf_draw2d_flush(64, 64, BMF_GPU_FORMAT_RGBA8_UNORM);
@@ -440,7 +440,7 @@ static void test_draw2d_d3d11_sdf_sheet(bmf_test* t) {
             break;
         case BMF_DRAW_KIND_CAPSULE: bmf_draw_line(0, s->a, s->b, s->size.x, 0xFFFFFFFFu); break;
         case BMF_DRAW_KIND_TRIANGLE: bmf_draw_triangle(0, s->a, s->b, s->c, 0xFFFFFFFFu); break;
-        case BMF_DRAW_KIND_SPRITE: bmf_draw_sprite(0, texture, bmf_rect_make(0.75f, 0.25f, 0.0f, 0.0f), s->a, s->size, s->rotation, 0xFFFFFFFFu); break;
+        case BMF_DRAW_KIND_SPRITE: bmf_draw_texture(0, texture, bmf_rect_make(0.75f, 0.25f, 0.0f, 0.0f), s->a, s->size, s->rotation, 0xFFFFFFFFu); break;
         default: break;
         }
     }
@@ -642,7 +642,7 @@ static void test_draw2d_d3d11_camera_pixels(bmf_test* t) {
     turned.rotation = BMF_HALF_PI;
     bmf_draw_camera_push(1, &turned);
     bmf_draw_rect(1, bmf_v2_make(0.25f, 0.0f), bmf_v2_make(0.25f, 0.125f), 0.0f, 0xFFFFFFFFu);
-    bmf_draw_sprite(0, texture, bmf_rect_make(0.0f, 0.0f, 1.0f, 1.0f), bmf_v2_make(0.25f, 0.25f), bmf_v2_make(0.25f, 0.25f), 0.0f, 0xFFFFFFFFu);
+    bmf_draw_texture(0, texture, bmf_rect_make(0.0f, 0.0f, 1.0f, 1.0f), bmf_v2_make(0.25f, 0.25f), bmf_v2_make(0.25f, 0.25f), 0.0f, 0xFFFFFFFFu);
     bmf_gpu_begin_frame();
     draw2d_test_begin_pass(target, (bmf_v4){ 0.0f, 0.0f, 0.0f, 1.0f });
     bmf_draw2d_flush(64, 64, BMF_GPU_FORMAT_RGBA8_UNORM);

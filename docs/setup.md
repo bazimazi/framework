@@ -67,7 +67,7 @@ build win64 release games/hello          # out/hello/win64-release: one static e
 build win64 release games/hello --agent  # out/hello/win64-release-agent: release with BMF_AGENT=1 (protocol, profiler)
 build test [filter]                      # host checks, unit tests, goldens, perf budgets (tools/test/README.md)
 build test --update-golden NAME          # rewrite the named goldens (always name them in the change summary)
-build api                                # regenerate API.md from src/bmf.h (build test fails while it is stale)
+build api                                # regenerate API.md and API-physics.md from src/bmf.h (build test fails while they are stale)
 build shaders                            # HLSL to bytecode headers (also run by the other commands)
 build clean                              # delete out/
 ```

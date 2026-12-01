@@ -5,9 +5,11 @@
 //                           BMF_GAME_LINK_STATIC (release: game.c is included after this file)
 //   BMF_BUILD_GAME_DLL      a game DLL for hot reload (game.c is included after this file)
 //   BMF_BUILD_TESTS         the unit-test runner (tools/test/test_main.c provides the entry)
+//   BMF_BUILD_TOOL          a tool built on the engine (the baker: tools/bake/bake_main.c provides
+//                           the entry); compiled like the test runner
 
-#if defined(BMF_BUILD_RUNTIME_EXE) + defined(BMF_BUILD_GAME_DLL) + defined(BMF_BUILD_TESTS) != 1
-#error "bmf.c: define exactly one of BMF_BUILD_RUNTIME_EXE, BMF_BUILD_GAME_DLL, BMF_BUILD_TESTS (build.c does this)"
+#if defined(BMF_BUILD_RUNTIME_EXE) + defined(BMF_BUILD_GAME_DLL) + defined(BMF_BUILD_TESTS) + defined(BMF_BUILD_TOOL) != 1
+#error "bmf.c: define exactly one of BMF_BUILD_RUNTIME_EXE, BMF_BUILD_GAME_DLL, BMF_BUILD_TESTS, BMF_BUILD_TOOL (build.c does this)"
 #endif
 #if defined(BMF_BUILD_RUNTIME_EXE) && (defined(BMF_GAME_LINK_DLL) + defined(BMF_GAME_LINK_STATIC) != 1)
 #error "bmf.c: the runtime exe needs exactly one of BMF_GAME_LINK_DLL, BMF_GAME_LINK_STATIC"
@@ -26,6 +28,7 @@
 #include "base/base_string.h"
 #include "base/base_png.h"
 #include "platform/platform.h"
+#include "job/job.h"
 #include "gpu/gpu.h"
 #include "draw2d/draw2d.h"
 #include "input/input.h"
@@ -36,7 +39,14 @@
 #include "debug/snap.h"
 #include "debug/crash.h"
 #include "debug/profile.h"
+#include "audio/mixer.h"
+#include "audio/synth.h"
+#include "asset/pak.h"
+#include "asset/skyline.h"
+#include "asset/asset.h"
+#include "asset/texgen.h"
 #include "core/core.h"
+#include "physics2d/physics2d.h"
 
 #include "base/base_memory.c"
 #include "base/base_math.c"
@@ -44,7 +54,9 @@
 #include "base/base_sort.c"
 #include "base/base_string.c"
 #include "base/base_png_write.c"
-#include "base/base_png_read_stored.c"
+#if defined(BMF_BUILD_TESTS) || defined(BMF_BUILD_TOOL)
+#include "base/base_png_read_stored.c"   // golden comparisons only: the runtime never decodes (SPEC §14.3)
+#endif
 
 #include "platform/platform_common.c"
 #if BMF_OS_WINDOWS
@@ -52,10 +64,19 @@
 #include "platform/win32/win32_core.c"
 #include "platform/win32/win32_crash.c"
 #include "platform/win32/win32_window.c"
+#include "platform/win32/win32_audio.c"
+#endif
+#if BMF_OS_WEB
+#include "platform/web/web_platform.c"
+#include "platform/web/web_audio.c"
 #endif
 
 #if BMF_OS_WINDOWS
 #include "gpu/d3d11/gpu_d3d11.c"
+#endif
+#if BMF_OS_WEB
+#include "out/gen/shaders_web.h"   // shader ids and WGSL sources (build.c)
+#include "gpu/webgpu/gpu_webgpu.c"
 #endif
 #include "gpu/gpu.c"
 
@@ -63,6 +84,28 @@
 #include "draw2d/font_stroke.c"
 
 #include "input/input.c"
+
+#include "job/job.c"
+
+#include "physics2d/phys_geom.c"
+#include "physics2d/phys_distance.c"
+#include "physics2d/phys_manifold.c"
+#include "physics2d/phys_world.c"
+#include "physics2d/phys_broad.c"
+#include "physics2d/phys_contact.c"
+#include "physics2d/phys_solver.c"
+#include "physics2d/phys_joint.c"
+#include "physics2d/phys_toi.c"
+#include "physics2d/phys_query.c"
+#include "physics2d/phys_island.c"
+#include "physics2d/phys_debug.c"
+
+#include "audio/mixer.c"
+#include "audio/synth.c"
+
+#include "asset/skyline.c"
+#include "asset/asset.c"
+#include "asset/texgen.c"
 
 #include "debug/reflect.c"
 
@@ -79,6 +122,12 @@
 
 #if defined(BMF_BUILD_RUNTIME_EXE) && BMF_OS_WINDOWS
 #include "platform/win32/win32_main.c"
+#endif
+#if defined(BMF_BUILD_RUNTIME_EXE) && BMF_OS_WEB
+#if defined(BMF_GAME_LINK_DLL)
+#error "bmf.c: the web has no DLLs: web runtimes link the game statically (build.c does this)"
+#endif
+#include "platform/web/web_main.c"
 #endif
 
 #if defined(BMF_BUILD_GAME_DLL) && BMF_OS_WINDOWS

@@ -1,11 +1,16 @@
 # games/hello golden scenario: the start, a jump, two spawns, a second jump, 200 ticks later.
-# Tick counts are 60 Hz ticks (scaled for the 120 Hz recording). `golden LABEL` takes a WARP shot.
+# Tick counts are 60 Hz ticks (scaled for the 120 Hz recording). `golden LABEL` takes a WARP shot;
+# `expect PATH VALUE` fails the test unless the field has that value (as `get` prints it), and
+# --replay --verify checks it again (only rate-independent values: counts, not positions or score).
 seed 7
 size 320x180
 step 30
+expect jumps 0
 golden start
 press jump 1
 step 45
+expect jumps 1
+expect circle_count 8
 golden jump
 pointer 0 -4 2 down
 step 1
@@ -15,6 +20,9 @@ pointer 0 6 -1 down
 step 1
 pointer 0 6 -1 up
 step 120
+expect spawns 2
+expect circle_count 10
 press jump 1
 step 200
+expect jumps 2
 golden end

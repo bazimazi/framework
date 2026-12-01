@@ -9,6 +9,7 @@ i32 bmf_field_type_size(bmf_field_type type) {
     case BMF_T_V3: return 12;
     case BMF_T_V4: case BMF_T_RNG: return 16;
     case BMF_T_U8: return 1;
+    case BMF_T_PHYS: return (i32)sizeof(bmf_phys_world);
     default: return 0;
     }
 }
@@ -19,6 +20,7 @@ i32 bmf_field_type_align(bmf_field_type type) {
     case BMF_T_U8: return 1;
     case BMF_T_I32: case BMF_T_U32: case BMF_T_F32: case BMF_T_B32: case BMF_T_HANDLE:
     case BMF_T_V2: case BMF_T_V3: case BMF_T_V4: return 4;
+    case BMF_T_PHYS: return 64;
     default: return 0;
     }
 }
@@ -37,6 +39,7 @@ const char* bmf_field_type_name(bmf_field_type type) {
     case BMF_T_U8: return "u8";
     case BMF_T_HANDLE: return "handle";
     case BMF_T_RNG: return "rng";
+    case BMF_T_PHYS: return "phys";
     default: return "?";
     }
 }
@@ -93,6 +96,10 @@ bmf_err bmf_reflect_check_fields(const bmf_field* fields, i32 count, i32 state_s
         }
         if (field->count < 1) {
             bmf_fmt_buf(error, error_capacity, "field %i \"%s\": count %i must be >= 1", f, field_name, field->count);
+            return BMF_ERR_INVALID;
+        }
+        if (field->type == BMF_T_PHYS && (field->count != 1 || field->count_field)) {
+            bmf_fmt_buf(error, error_capacity, "field %i \"%s\": a physics world field has count 1 and no count field", f, field_name);
             return BMF_ERR_INVALID;
         }
         i64 end = (i64)field->offset + (i64)size * (i64)field->count;
@@ -211,11 +218,29 @@ const char* bmf_reflect_suggest(const bmf_reflect* r, bmf_str name) {
     return best;
 }
 
+// The BMF_T_PHYS field that `path` is or is below ("phys", "phys.body[0]"), or -1; *rest gets
+// the part after the field name.
+static i32 reflect_find_phys(const bmf_reflect* r, bmf_str path, bmf_str* rest) {
+    for (i32 f = 0; f < r->field_count; f++) {
+        if (r->fields[f].type != BMF_T_PHYS) continue;
+        bmf_str name = bmf_str_from_cstr(r->fields[f].name);
+        if (!bmf_str_starts_with(path, name) || (path.len > name.len && path.ptr[name.len] != '.')) continue;
+        *rest = bmf_str_slice(path, name.len, path.len);
+        return f;
+    }
+    return -1;
+}
+
 bmf_reflect_status bmf_reflect_resolve(const bmf_reflect* r, bmf_str path, bmf_reflect_target* out, char* detail, i32 detail_capacity) {
     BMF_ASSERT(r && out && detail && detail_capacity > 0);
     detail[0] = 0;
     out->field = -1;
     out->index = -1;
+    bmf_str phys_rest;
+    if (reflect_find_phys(r, path, &phys_rest) >= 0) {
+        bmf_fmt_buf(detail, detail_capacity, "'%S' is a physics path: read it with get or dump (it cannot be set or watched)", path);
+        return BMF_REFLECT_READ_ONLY;
+    }
     i32 bracket = bmf_str_find_byte(path, '[', 0);
     bmf_str name = bracket < 0 ? path : bmf_str_slice(path, 0, bracket);
     if (name.len == 0) {
@@ -317,6 +342,12 @@ static void reflect_write_target(const bmf_reflect* r, bmf_reflect_target target
 }
 
 bmf_reflect_status bmf_reflect_get(const bmf_reflect* r, bmf_str path, bmf_json_writer* w, char* detail, i32 detail_capacity) {
+    bmf_str phys_rest;
+    i32 phys_field = reflect_find_phys(r, path, &phys_rest);
+    if (phys_field >= 0) {
+        detail[0] = 0;
+        return phys_reflect_get((const bmf_phys_world*)(r->state + r->fields[phys_field].offset), phys_rest, w, detail, detail_capacity);
+    }
     bmf_reflect_target target;
     bmf_reflect_status status = bmf_reflect_resolve(r, path, &target, detail, detail_capacity);
     if (status != BMF_REFLECT_OK) return status;
@@ -333,6 +364,11 @@ void bmf_reflect_dump(const bmf_reflect* r, bmf_str prefix, bmf_json_writer* w) 
     for (i32 f = 0; f < r->field_count; f++) {
         if (!bmf_str_starts_with(bmf_str_from_cstr(r->fields[f].name), prefix)) continue;
         bmf_json_key(w, r->fields[f].name);
+        if (r->fields[f].type == BMF_T_PHYS) {
+            char detail[128];
+            phys_reflect_get((const bmf_phys_world*)(r->state + r->fields[f].offset), bmf_str_from_cstr(""), w, detail, (i32)sizeof detail);
+            continue;
+        }
         bmf_reflect_target target = { f, -1 };
         reflect_write_target(r, target, w);
     }
@@ -483,6 +519,7 @@ b32 bmf_reflect_find_nonfinite(const bmf_reflect* r, char* path, i32 path_capaci
     path[0] = 0;
     for (i32 f = 0; f < r->field_count; f++) {
         const bmf_field* fd = &r->fields[f];
+        if (fd->type == BMF_T_PHYS && phys_reflect_find_nonfinite((const bmf_phys_world*)(r->state + fd->offset), fd->name, path, path_capacity)) return 1;
         if (fd->type != BMF_T_F32 && fd->type != BMF_T_V2 && fd->type != BMF_T_V3 && fd->type != BMF_T_V4) continue;
         i32 components = reflect_components(fd->type);
         const u8* base = r->state + fd->offset;
