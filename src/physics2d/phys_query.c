@@ -303,3 +303,39 @@ i32 bmf_phys_overlap_aabb(const bmf_phys_world* world, bmf_aabb query, bmf_phys_
     }
     return total;
 }
+
+// Joint picking (2-06): joints are not shapes, so this scans the live joints in dense order and
+// keeps the matches sorted by (squared distance from the point to the link, joint slot).
+i32 bmf_phys_overlap_joints(const bmf_phys_world* world, bmf_v2 point, f32 radius, bmf_handle* joints, i32 capacity) {
+    phys_check(world);
+    BMF_ASSERT(phys_finite_v2(point) && radius >= 0.0f && phys_finite(radius) && capacity >= 0 && (joints || capacity == 0) &&
+               "bmf_phys_overlap_joints: finite point, radius >= 0, capacity >= 0");
+    if (world->max_joints == 0) return 0;
+    const bmf_pool_slot* slots = phys_joint_slots(world);
+    f32 limit = radius * radius;
+    i32 total = 0, kept = 0;
+    for (i32 i = 0; i < world->joints.live_count; i++) {
+        i32 j = bmf_pool_dense_slot(slots, i);
+        bmf_v2 a, b;
+        phys_joint_anchors(world, j, &a, &b);
+        f32 d2 = bmf_phys_segment_distance(a, b, point, point).distance_squared;
+        if (d2 > limit) continue;
+        total++;
+        // Insert by (d2, slot); the kept ones' distances are recomputed (O(capacity) per match).
+        i32 at = kept;
+        while (at > 0) {
+            i32 before = bmf_pool_index(&world->joints, slots, joints[at - 1]);
+            bmf_v2 ba, bb;
+            phys_joint_anchors(world, before, &ba, &bb);
+            f32 before_d2 = bmf_phys_segment_distance(ba, bb, point, point).distance_squared;
+            if (before_d2 < d2 || (before_d2 == d2 && before < j)) break;
+            at--;
+        }
+        if (at >= capacity) continue;
+        i32 last = kept < capacity ? kept : capacity - 1;
+        for (i32 k = last; k > at; k--) joints[k] = joints[k - 1];
+        joints[at] = bmf_pool_handle_of(slots, j);
+        if (kept < capacity) kept++;
+    }
+    return total;
+}

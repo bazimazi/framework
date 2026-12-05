@@ -1,0 +1,24 @@
+# voltswarm: the title, wave 1 fought with the fire key held (no mouse: auto-aim at the nearest
+# enemy), the wave cleared (banner "WAVE 2 / SECTOR CLEARED"), wave 2 under way.
+# Tick counts are 60 Hz ticks (scaled for the 120 Hz recording). Wave 1 is cleared at tick 545
+# (60 Hz) / 535 (120 Hz, in 60 Hz ticks); the banner lasts 132 ticks.
+seed 3
+size 320x180
+step 20
+expect phase 0
+golden title
+press start 1
+step 2
+expect phase 1
+press fire 900
+step 300
+expect wave 1
+golden combat
+step 298
+expect waves_cleared 1
+expect wave_state 0
+golden cleared
+step 300
+expect wave 2
+expect phase 1
+expect hp 5

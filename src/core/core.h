@@ -50,6 +50,12 @@ typedef struct bmf_core_options {
     i64 state_reserve;         // address space for the state block (hot reload may grow the state
                                // up to this); 0 = state_size. Not a flag: set by the runtime entry
     b32 help;                  // --help (task 1B-64): the entry prints bmf_core_print_help and exits 0
+    const char* save_path;     // --save FILE (1B-51): the save file in every run kind, or 0 (bmf_save_read)
+    i32 utc_day;               // --utc-day YYYYMMDD (1B-51): bmf_utc_day's value; 0 = the clock (headless: 0)
+    b32 simd_baseline;         // --simd baseline (task 2-50): every dispatched kernel on its baseline path
+                               // (no AVX2 even when the CPU has it; results never depend on it); --simd auto = 0
+    b32 hardware_gpu;          // --hardware-gpu (task 2-06, with --headless): the hardware D3D11 device
+                               // instead of WARP (WARP when there is none)
 } bmf_core_options;
 
 // Parses the process arguments values[1..count) into *out (defaults first). Unknown flags,
@@ -68,6 +74,13 @@ void bmf_core_print_help(void);
 // types, counts, bounds, alignment, count fields) and the action table (bmf_input_init's rules,
 // without changing the input module). Returns BMF_OK or BMF_ERR_INVALID with a one-line message
 // naming the broken rule (and the field or action) in error[0..error_capacity). O(fields^2 + actions^2).
+// The presentation block (bmf_game_desc.present_size, task 2-01): its reflection, the
+// reflection a protocol path belongs to (the state's unless only the presentation block has
+// that field; *out_present says which), and the block itself (0 without one). O(fields).
+bmf_reflect bmf_core_reflect_present(void);
+bmf_reflect bmf_core_reflect_for(bmf_str path, b32* out_present);
+void* bmf_core_present(void);
+
 bmf_err bmf_core_check_game(const bmf_game_desc* game, char* error, i32 error_capacity);
 
 // Starts a game: validates it (bmf_core_check_game), reserves memory (bmf_memory_init with the
@@ -110,6 +123,19 @@ u64 bmf_core_state_hash(void);
 // reports the write (bmf_replay_note_state_write). O(state).
 void bmf_core_load_state(const void* state, i64 tick);
 
+// Starts the run again in place (the protocol's `restart`, task 2-06): the state block is zeroed
+// and init runs as at start, with the same seed and flags (--utc-day; --save: init reads the save
+// file again, so a save the run wrote comes back), the level arena reset first (init binds its
+// sounds again), a new batch of generated textures, the presentation block rebuilt. The tick
+// count goes on (init still sees cx->tick 0), so a recording stays one timeline: the caller
+// records the new state (bmf_replay_note_restart). Input, snapshots and the audio stream are kept.
+// Between ticks only. O(state + init).
+void bmf_core_restart(void);
+
+// Rebuilds the presentation block from the current state (zeroed, then `present` once with no
+// input), as after a load: a replay's restart record. No-op without a block. O(present).
+void bmf_core_present_rebuild(void);
+
 // Id of the running build: the BMF_BUILD_ID build.c compiles in (a hash of the runtime's sources);
 // in debug DLL builds combined with the loaded game DLL's own id (bmf_game_build_id). 0 when the
 // binary was not built by build.c. O(1).
@@ -124,6 +150,10 @@ bmf_reflect bmf_core_reflect(void);
 // and BMF_AGENT builds). Used by headless runs and the control protocol (`step`).
 // Returns `count`. O(count x tick cost).
 i32 bmf_core_step(i32 count);
+
+// `count` ticks, each followed by a rendered frame (draw, draw2d flush, GPU frame) like a frame of
+// a --replay run; for `profile N` (task 2-05). The display must be open. Returns count. O(count frames).
+i32 bmf_core_step_frames(i32 count);
 
 // The fixed-step loop for real time (SPEC §8.3): adds `elapsed_ns` (clamped to 0..1 s, then
 // multiplied by the time scale) to the accumulator and runs ticks while a whole tick is
@@ -165,8 +195,12 @@ typedef struct bmf_core_stats {
     i64 sfx_played;       // bmf_sfx_play events delivered to the audio side (after each tick)
     i64 sfx_silent;       // delivered events not played: no audio stream open, or no sound bound to the id
     i64 sfx_dropped;      // events dropped: more than BMF_CORE_MAX_SFX_PER_TICK in one tick
+    i64 saves_written;    // bmf_save_write calls that wrote the save
+    i64 saves_skipped;    // calls while saves are off (headless or replay run without --save) or a replay plays
+    i64 saves_failed;     // writes that failed (logged)
     i32 reloads;          // successful game swaps (kept + reset)
     i32 resets;           // swaps that reset the state
+    i32 restarts;         // bmf_core_restart calls (the protocol's `restart`)
 } bmf_core_stats;
 
 bmf_core_stats bmf_core_get_stats(void);
@@ -176,7 +210,7 @@ bmf_core_stats bmf_core_get_stats(void);
 // has a sound bound becomes a mixer play on the sfx bus (gain = volume, pan, pitch 1, priority 0,
 // no loop); every other event is counted in stats.sfx_silent. The simulation never sees audio.
 
-// Binds `sound` (16-bit samples, any rate, mono or stereo; see bmf_mixer_sound) to sound id `id`
+// Binds `sound` (16-bit samples or ADPCM blocks, any rate, mono or stereo; see bmf_mixer_sound) to sound id `id`
 // (< BMF_CORE_MAX_SOUNDS); a sound with frame_count 0 unbinds it. Ids are chosen by whoever
 // registers (the pak loader's asset ids, 1B-32; baked synth sounds). The samples must stay valid
 // while bound and while a voice may still play them (until bmf_core_audio_close). Bindings last
@@ -185,6 +219,14 @@ void bmf_core_sound_set(u32 id, bmf_mixer_sound sound);
 // 1 when id holds a sound baked by bmf_sfx_bind (bmf.h, task 1B-60); bmf_core_sound_set clears it.
 // The pak loader refuses sound ids that are bound this way. O(1).
 b32 bmf_core_sound_is_bound(u32 id);
+
+// The sound under `id` (an asset sound or one baked by bmf_sfx_bind); frame_count 0 when there is
+// none or id is out of range. For the protocol's `audio export` (task 2-05). O(1).
+bmf_mixer_sound bmf_core_sound_get(u32 id);
+
+// YYYYMMDD of the day `days` after 1970-01-01 (negative before), as bmf_utc_day computes it. For
+// tests. O(1).
+i32 bmf_core_civil_day(i64 days);
 
 // Opens the audio stream (bmf_platform_audio_open) with a fresh mixer as its callback: the default
 // device, or the null device when `null_device` (headless runs). bmf_core_run opens it for the run

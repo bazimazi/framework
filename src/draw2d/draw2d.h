@@ -7,9 +7,11 @@
 // `kind` (task 1A-20b).
 //
 // Order: each submit names a layer (0..255). Instances draw in layer order. Within a layer they
-// are grouped by pipeline and texture slot (shapes use the built-in white texture's slot),
-// and within a group they keep submission order. Overlap order between a sprite and a shape, or
-// between two textures, in one layer is therefore NOT submission order: use layers for that.
+// are grouped by pipeline (blend), then clip index (0 = unclipped first, then each clip rectangle
+// in the order it was first set in the frame), then texture slot (shapes use the built-in white
+// texture's slot), and within a group they keep submission order. Overlap order between a sprite
+// and a shape, between two textures, or between two clip groups in one layer is therefore NOT
+// submission order: use layers for that.
 //
 // Coordinates (D-19, task 1A-20c): submit calls take camera-space values of the layer's current
 // camera: a WORLD camera (y up, meters; the default for every layer: 64 logical pixels per
@@ -19,6 +21,11 @@
 // target pixels), with the view (target size and DPI scale) given to begin_frame.
 // Angles are radians, counter-clockwise on screen positive, in every camera space.
 // Colors are bmf_color (0xRRGGBBAA sRGB, straight alpha); the shader premultiplies.
+//
+// Clips (bmf_draw_set_clip, task 2-02): stateful per layer like the blend: a submit gets its
+// layer's current clip, a pixel rectangle mapped through the layer's camera at the set_clip call.
+// Each distinct rectangle of the frame has an index (1..255, 0 = none) in the sort key; a run of
+// one index draws with that rectangle as the GPU scissor. Reset every begin_frame.
 //
 // Thread rule for every function: main thread only. Not allowed in tick (rendering is
 // presentation, SPEC §8.3).
@@ -38,6 +45,10 @@
 //   TRIANGLE position = vertex a, extra.xy = vertex b, extra.zw = vertex c
 //   SPRITE   as RECT, plus extra = uv rect (u0, v0, u1, v1) into the instance's texture
 //   GLYPH    as CAPSULE (stroke-font segments, task 1A-21)
+//   MSDF     a font glyph (task 2-21): as SPRITE (extra = uv rect of the glyph's texel centers in
+//            its atlas page, the instance's texture), no padding (the quad holds the glyph and its
+//            distance margin), corner field = the distance range in target pixels (coverage =
+//            saturate((median(r, g, b) - 0.5) * range + 0.5))
 typedef enum bmf_draw_kind {
     BMF_DRAW_KIND_RECT = 0,
     BMF_DRAW_KIND_CIRCLE = 1,
@@ -45,7 +56,8 @@ typedef enum bmf_draw_kind {
     BMF_DRAW_KIND_TRIANGLE = 3,
     BMF_DRAW_KIND_SPRITE = 4,
     BMF_DRAW_KIND_GLYPH = 5,
-    BMF_DRAW_KIND_COUNT = 6,
+    BMF_DRAW_KIND_MSDF = 6,
+    BMF_DRAW_KIND_COUNT = 7,
 } bmf_draw_kind;
 
 // One instance, 48 bytes, the per-instance vertex stream of draw2d.hlsl (locations in brackets).
@@ -62,14 +74,16 @@ typedef struct bmf_draw_instance {
 } bmf_draw_instance;
 BMF_STATIC_ASSERT(sizeof(bmf_draw_instance) == 48, "draw2d instance is 48 bytes (SPEC §12.2)");
 
-// Sort key (SPEC §12.2): layer(8) | pipeline(4) | texture(12) | depth(24) | seq(16), most
-// significant first. pipeline = blend preset (0 = premultiplied, the only one so far), texture =
-// GPU texture slot index. depth and seq are 0: the radix sort is stable, so equal keys keep
-// submission order without spending sort passes on a sequence number.
+// Sort key (SPEC §12.2, clip field task 2-02): layer(8) | pipeline(4) | clip(8) | texture(12) |
+// depth(16) | seq(16), most significant first. pipeline = blend preset (bmf_draw_blend: 0
+// premultiplied, 1 additive), clip = the frame's clip index (0 = none), texture = GPU texture slot
+// index. depth and seq are 0: the radix sort is stable, so equal keys keep submission order
+// without spending sort passes on a sequence number.
 enum {
     BMF_DRAW_KEY_LAYER_SHIFT = 56,
     BMF_DRAW_KEY_PIPELINE_SHIFT = 52,
-    BMF_DRAW_KEY_TEXTURE_SHIFT = 40,
+    BMF_DRAW_KEY_CLIP_SHIFT = 44,
+    BMF_DRAW_KEY_TEXTURE_SHIFT = 32,
     BMF_DRAW_KEY_DEPTH_SHIFT = 16,
 };
 
@@ -82,6 +96,7 @@ enum {
     BMF_DRAW2D_DEFAULT_MAX_INSTANCES = 65536,   // per frame, all flushes together
     BMF_DRAW2D_MAX_FLUSHES_PER_FRAME = 4,       // one uniform block (256 bytes) each
     BMF_DRAW2D_MAX_LAYERS = 256,
+    BMF_DRAW2D_MAX_CLIPS = 256,                 // clip indices per frame, 0 = none (the key's 8-bit field)
 };
 
 typedef struct bmf_draw2d_desc {
@@ -115,7 +130,8 @@ void bmf_draw2d_begin_frame(bmf_arena* frame, bmf_draw2d_view view);
 bmf_camera bmf_draw2d_layer_camera(i32 layer);
 
 // Sorts the instances submitted since begin_frame or the previous flush, uploads them with one
-// bmf_gpu_buffer_write, and records one draw per run of equal pipeline and texture into the
+// bmf_gpu_buffer_write, and records one draw per run of equal pipeline, clip and texture
+// (scissored to the clip intersected with the target; nothing for a clip empty there) into the
 // current GPU pass, whose color target is `target_width` x `target_height` pixels of
 // `color_format` (no depth target). Submits were placed for begin_frame's view, so the target
 // normally has the view's size. Then the instance list is empty again. Inside a GPU pass;
@@ -129,10 +145,15 @@ typedef struct bmf_draw2d_stats {
     i32 batches;        // bmf_gpu_draw calls
     // This frame so far:
     i32 frame_instances;
-    i32 dropped;        // submits past max_instances (not drawn)
+    i32 dropped;        // submits past max_instances, or on a layer whose set_clip overflowed (not drawn)
+    i32 clip_overflows; // set_clip calls that found the frame's BMF_DRAW2D_MAX_CLIPS - 1 clips used
 } bmf_draw2d_stats;
 
 bmf_draw2d_stats bmf_draw2d_get_stats(void);
+
+// The clear value of the frame's pass: bmf_draw_set_clear_color's (premultiplied), else the
+// engine's background (0.06, 0.07, 0.09, 1); reset at begin_frame. O(1).
+bmf_v4 bmf_draw2d_clear_color(void);
 
 // ---------------------------------------------------------------- textured quads (engine side)
 // Textured quad: `uv` is the source rectangle in texture coordinates (0..1, y down; the

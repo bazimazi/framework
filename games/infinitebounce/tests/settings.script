@@ -1,0 +1,73 @@
+# Settings (save.ts Settings; shell.ts showSettings): sliders move by 0.1 with left/right, toggles
+# and cycles flip with confirm. Reduced motion holds the camera zoom at 1.35 without punch or shake
+# (Game.ts follow), colorblind turns hazards blue; touch and pointer modes are the same settings
+# as F6 / F5. Task 1B-51 stage D.
+seed 5
+size 960x540
+step 1
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press confirm 1
+step 2
+expect screen 6
+press ui_left 1
+step 2
+expect settings.music 0.6
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_right 1
+step 2
+expect settings.shake 0.65
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_right 1
+step 2
+expect settings.ui_scale 1.05
+press ui_down 1
+step 2
+press confirm 1
+step 2
+expect settings.reduced_motion true
+press ui_down 1
+step 2
+press confirm 1
+step 2
+expect settings.colorblind true
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press confirm 1
+step 2
+expect touch_mode 1
+press ui_down 1
+step 2
+press confirm 1
+step 2
+expect pointer_mode 1
+golden settings
+press back 1
+step 2
+expect screen 0
+press dash 1
+step 1
+step 240
+expect view.zoom 1.3506029
+expect view.trauma 0
+golden reduced

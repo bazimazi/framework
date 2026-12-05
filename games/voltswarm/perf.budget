@@ -1,0 +1,11 @@
+# games/voltswarm perf budget: checked by `build test perf.voltswarm` on a release BMF_AGENT=1
+# build playing the peak-entity combat replays headless (wave 10, about 960 live entities at
+# 60 Hz). Limits are microseconds per call. Measured 2026-12-01 (win64, three runs): 60 Hz replay
+# tick p99 16.9..17.3, draw p99 16.6..18.0, draw2d_flush p99 25.5..29.8 (instances_max 3342);
+# 120 Hz replay tick 8.5..11.5, draw 14.2..16.7, draw2d_flush 21.9..23.9. Limits leave ~3x headroom.
+replay=tests/peak.60hz.bmfr
+replay=tests/peak.120hz.bmfr
+size=1280x720
+zone=tick p99_us<=50
+zone=draw p99_us<=50
+zone=draw2d_flush p99_us<=80

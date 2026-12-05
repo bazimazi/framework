@@ -1,5 +1,7 @@
 # Port candidates (task 1B-50, owner decision O-4)
 
+**Decision (2026-12-01):** the owner chose InfiniteBounce (7 840 LOC, not one of the two proposed below). Its checklist and baseline are in `infinitebounce.md`.
+
 Measured 2026-12-01. LOC means non-blank lines of `.ts`, `.tsx`, `.js` and `.mjs` under each game. The count leaves out `node_modules`, `dist`, `build`, `out`, `coverage`, config files, `.d.ts` files and tests.
 
 ## Bounce family by size

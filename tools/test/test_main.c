@@ -8,6 +8,10 @@
 //   test.exe --run-one NAME   run exactly one test in this process (used for expected-crash tests)
 //   test.exe --audio-soak SECONDS   play silence on the default audio device and count underruns
 //                             (task 1B-22; test_audio_soak_main in tests/test_platform_audio.c)
+//   test.exe --music-track SECONDS PATH   write the codec's fixture track as a stereo 48 kHz WAV
+//                             (task 2-30; test_music_track_main in tests/audio/test_adpcm.c)
+//   test.exe --music-soak SECONDS   play that track (ADPCM, decoded by the mixer) once on the default
+//                             audio device; count underruns (task 2-30; tests/audio/test_adpcm.c)
 //   test.exe --game-child GAME FLAGS...   run a test game with bmf_core_run (protocol process tests;
 //                             tests/test_protocol.c: test_game_child_main)
 //
@@ -99,6 +103,9 @@ typedef struct {
 #include "src/base/base_inflate.c"   // tools-only decoders (task 1B-30), tested by the runner
 #include "tools/bake/png.c"
 #include "tools/bake/wav.c"
+#include "tools/bake/ttf.c"      // the TTF reader and MSDF generator (task 2-20)
+#include "tools/bake/msdf.c"
+#include "tools/bake/adpcm.c"     // the music encoder (task 2-30)
 #include "tools/bake/bake.c"
 #include "tools/serve/serve_core.c"   // the dev server's protocol pieces (task 1B-45)
 #include "golden.c"        // golden images for unit tests, the game golden runner and the lint
@@ -179,6 +186,7 @@ static u32 run_child(const char* name) {
 void bmf_win32_entry(void);
 void bmf_win32_entry(void) {
     bmf_platform_init();
+    bmf_cpu_init(0);   // dispatched kernels (task 2-50) on their AVX2 path where the CPU has it; tests also call both paths directly
     i64 start = bmf_platform_time_ns();
 
     // Arguments: [filter] or [--run-one name].
@@ -188,6 +196,22 @@ void bmf_win32_entry(void) {
     i32 test_count = (i32)(sizeof TESTS / sizeof TESTS[0]);
 
     if (bmf_cstr_eq(first, "--game-child")) bmf_platform_exit(test_game_child_main(args.count, args.values));
+    if (bmf_cstr_eq(first, "--music-track")) {
+        i32 seconds = 0;
+        if (args.count != 4 || bmf_parse_i32(bmf_str_from_cstr(args.values[2]), &seconds) != BMF_OK || seconds < 1 || seconds > 600) {
+            bmf_platform_write(BMF_STREAM_STDOUT, "usage: test.exe --music-track SECONDS PATH\n", 43);
+            bmf_platform_exit(2);
+        }
+        bmf_platform_exit(test_music_track_main(seconds, args.values[3]));
+    }
+    if (bmf_cstr_eq(first, "--music-soak")) {
+        i32 seconds = 0;
+        if (bmf_parse_i32(bmf_str_from_cstr(second), &seconds) != BMF_OK || seconds < 1 || seconds > 600) {
+            bmf_platform_write(BMF_STREAM_STDOUT, "usage: test.exe --music-soak SECONDS\n", 37);
+            bmf_platform_exit(2);
+        }
+        bmf_platform_exit(test_music_soak_main(seconds));
+    }
     if (bmf_cstr_eq(first, "--audio-soak")) {
         i32 seconds = 0;
         if (bmf_parse_i32(bmf_str_from_cstr(second), &seconds) != BMF_OK || seconds < 1) {
@@ -199,11 +223,13 @@ void bmf_win32_entry(void) {
     // --update-golden NAME (anywhere after the mode) selects goldens to rewrite.
     const char* positional[2] = { "", "" };
     i32 positional_count = 0;
-    b32 golden_mode = 0, perf_mode = 0;
+    b32 golden_mode = 0, perf_mode = 0, no_host_checks = 0;
     for (i32 i = 1; i < args.count; i++) {
         if (bmf_cstr_eq(args.values[i], "--update-golden") && i + 1 < args.count) { golden_update_name = args.values[++i]; continue; }
+        if (bmf_cstr_eq(args.values[i], "--no-host-checks")) { no_host_checks = 1; continue; }
         if (bmf_cstr_eq(args.values[i], "--golden")) { golden_mode = 1; continue; }
         if (bmf_cstr_eq(args.values[i], "--perf")) { perf_mode = 1; continue; }
+        if (bmf_cstr_eq(args.values[i], "--reencode-goldens")) bmf_platform_exit(golden_reencode_main());   // 2-12: lossless, see golden.c
         if (positional_count < 2) positional[positional_count++] = args.values[i];
     }
     if (golden_mode) bmf_platform_exit(golden_main(positional[0]));
@@ -222,11 +248,25 @@ void bmf_win32_entry(void) {
         bmf_platform_exit(2);
     }
 
+    // --no-host-checks (`build test unit`, task 2-06): tests that check what a host check of
+    // build.c produced are not run (they would read an earlier run's files); each is listed as
+    // skipped and not counted.
+    static const char* const tests_needing_host_checks[] = { "webgpu.goldens" };
     const char* filter = positional[0];
-    i32 run = 0, passed = 0;
+    i32 run = 0, passed = 0, skipped = 0;
     for (i32 i = 0; i < test_count; i++) {
         const bmf_test_entry* e = &TESTS[i];
         if (bmf_str_find(bmf_str_from_cstr(e->name), bmf_str_from_cstr(filter), 0) < 0) continue;
+        b32 needs_host = 0;
+        for (i32 k = 0; k < (i32)(sizeof tests_needing_host_checks / sizeof tests_needing_host_checks[0]); k++)
+            needs_host |= bmf_cstr_eq(e->name, tests_needing_host_checks[k]);
+        if (no_host_checks && needs_host) {
+            char skip_line[256];
+            bmf_fmt_buf(skip_line, (i32)sizeof skip_line, "{\"test\":\"%s\",\"skipped\":\"it checks a host check's output; build test unit runs no host checks\"}\n", e->name);
+            test_out(skip_line);
+            skipped++;
+            continue;
+        }
         run++;
         bmf_test t;
         bmf_memset(&t, 0, sizeof t);
@@ -269,9 +309,12 @@ void bmf_win32_entry(void) {
         test_out(line);
     }
     char summary[512];
-    if (run == 0 && filter[0])   // say so: a filter that matches no unit test is easy to mistake for a pass
+    if (run == 0 && skipped == 0 && filter[0])   // say so: a filter that matches no unit test is easy to mistake for a pass
         bmf_fmt_buf(summary, (i32)sizeof summary, "{\"tests\":0,\"passed\":0,\"failed\":0,\"ms\":%li,\"warning\":\"no unit test name contains '%s'\"}\n",
                     (bmf_platform_time_ns() - start) / 1000000, filter);
+    else if (skipped)
+        bmf_fmt_buf(summary, (i32)sizeof summary, "{\"tests\":%i,\"passed\":%i,\"failed\":%i,\"skipped\":%i,\"ms\":%li}\n",
+                    run, passed, run - passed, skipped, (bmf_platform_time_ns() - start) / 1000000);
     else
         bmf_fmt_buf(summary, (i32)sizeof summary, "{\"tests\":%i,\"passed\":%i,\"failed\":%i,\"ms\":%li}\n",
                     run, passed, run - passed, (bmf_platform_time_ns() - start) / 1000000);

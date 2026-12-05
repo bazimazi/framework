@@ -36,7 +36,7 @@ static inline void phys_island_union(i32* parent, i32 a, i32 b) {
     else parent[a] = b;
 }
 
-static inline b32 phys_island_dynamic(const bmf_phys_world* w, i32 b) { return (phys_body_flags(w)[b] & BODY_TYPE_MASK) == BMF_PHYS_DYNAMIC; }
+static inline b32 phys_island_dynamic(const bmf_phys_world* w, i32 b) { return (phys_body_flags(w)[b] & BODY_TYPE_MASK) == BMF_PHYS_BODY_DYNAMIC; }
 
 i32* phys_islands_build(const bmf_phys_world* w, bmf_arena* arena) {
     i32* parent = (i32*)bmf_arena_push(arena, (i64)w->max_bodies * (i64)sizeof(i32));
@@ -81,8 +81,8 @@ void phys_islands_wake(bmf_phys_world* w, i32* parent, bmf_arena* arena) {
         const phys_contact* c = &phys_contacts(w)[k];
         if ((c->flags & (PHYS_CONTACT_TOUCHING | PHYS_CONTACT_SENSOR)) != PHYS_CONTACT_TOUCHING) continue;
         i32 a = phys_shape_bodies(w)[c->shape_a], b = phys_shape_bodies(w)[c->shape_b];
-        b32 a_pushes = (phys_body_flags(w)[a] & BODY_TYPE_MASK) == BMF_PHYS_KINEMATIC && phys_body_active(w, a);
-        b32 b_pushes = (phys_body_flags(w)[b] & BODY_TYPE_MASK) == BMF_PHYS_KINEMATIC && phys_body_active(w, b);
+        b32 a_pushes = (phys_body_flags(w)[a] & BODY_TYPE_MASK) == BMF_PHYS_BODY_KINEMATIC && phys_body_active(w, a);
+        b32 b_pushes = (phys_body_flags(w)[b] & BODY_TYPE_MASK) == BMF_PHYS_BODY_KINEMATIC && phys_body_active(w, b);
         if (a_pushes && parent[b] != PHYS_ISLAND_NONE) island_awake[phys_island_find(parent, b)] = 1;
         if (b_pushes && parent[a] != PHYS_ISLAND_NONE) island_awake[phys_island_find(parent, a)] = 1;
     }
@@ -92,15 +92,19 @@ void phys_islands_wake(bmf_phys_world* w, i32* parent, bmf_arena* arena) {
     }
 }
 
-void phys_islands_sleep(bmf_phys_world* w, i32* parent, f32 dt, bmf_arena* arena) {
+void phys_islands_sleep(bmf_phys_world* w, i32* parent, const i32* moving, i32 moving_count, f32 dt, bmf_arena* arena) {
     if (w->time_to_sleep <= 0.0f) return;
+    // After the wake an island is all awake or all asleep, so the awake bodies (the dynamic ones of
+    // `moving`) and their roots are all this needs.
     f32* island_time = (f32*)bmf_arena_push(arena, (i64)w->max_bodies * (i64)sizeof(f32));
-    const bmf_pool_slot* slots = phys_body_slots(w);
-    for (i32 i = 0; i < w->bodies.live_count; i++) island_time[bmf_pool_dense_slot(slots, i)] = BMF_F32_MAX;
+    for (i32 i = 0; i < moving_count; i++) {
+        i32 b = moving[i];
+        if (phys_island_dynamic(w, b)) island_time[phys_island_find(parent, b)] = BMF_F32_MAX;
+    }
     b32 any = 0;
-    for (i32 i = 0; i < w->bodies.live_count; i++) {
-        i32 b = bmf_pool_dense_slot(slots, i);
-        if (!phys_island_dynamic(w, b) || (phys_body_flags(w)[b] & BODY_ASLEEP)) continue;
+    for (i32 i = 0; i < moving_count; i++) {
+        i32 b = moving[i];
+        if (!phys_island_dynamic(w, b)) continue;
         bmf_v2 v = phys_velocities(w)[b];
         f32 omega = phys_angular_velocities(w)[b];
         f32* timer = &phys_params(w)[b].sleep_time;
@@ -111,9 +115,9 @@ void phys_islands_sleep(bmf_phys_world* w, i32* parent, f32 dt, bmf_arena* arena
         any |= *timer >= w->time_to_sleep;
     }
     if (!any) return;
-    for (i32 i = 0; i < w->bodies.live_count; i++) {
-        i32 b = bmf_pool_dense_slot(slots, i);
-        if (!phys_island_dynamic(w, b) || (phys_body_flags(w)[b] & BODY_ASLEEP)) continue;
+    for (i32 i = 0; i < moving_count; i++) {
+        i32 b = moving[i];
+        if (!phys_island_dynamic(w, b)) continue;
         if (island_time[phys_island_find(parent, b)] < w->time_to_sleep) continue;
         phys_body_flags(w)[b] |= BODY_ASLEEP;
         phys_velocities(w)[b] = bmf_v2_make(0.0f, 0.0f);

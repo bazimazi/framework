@@ -454,6 +454,9 @@ enum {
     WIN32_D3D11_MESSAGE_SEVERITY_MESSAGE = 4,
     WIN32_D3D11_FEATURE_D3D11_OPTIONS = 5,         // D3D11_FEATURE (ID3D11Device::CheckFeatureSupport)
     WIN32_D3D11_COPY_NO_OVERWRITE = 0x1,           // D3D11_COPY_FLAGS (ID3D11DeviceContext1::UpdateSubresource1)
+    WIN32_D3D11_QUERY_TIMESTAMP = 2,               // D3D11_QUERY (task 2-40)
+    WIN32_D3D11_QUERY_TIMESTAMP_DISJOINT = 3,
+    WIN32_D3D11_ASYNC_GETDATA_DONOTFLUSH = 0x1,    // D3D11_ASYNC_GETDATA_FLAG
     WIN32_D3D11_COPY_DISCARD = 0x2,
 
     WIN32_D3DCOMPILE_DEBUG = 0x1,                  // D3DCompile Flags1
@@ -857,6 +860,16 @@ typedef struct D3D11_MESSAGE {                     // D3D11_MESSAGE (ID3D11InfoQ
     size_t DescriptionByteLength;
 } D3D11_MESSAGE;
 
+typedef struct D3D11_QUERY_DESC {                  // D3D11_QUERY_DESC
+    u32 Query;                                     // WIN32_D3D11_QUERY_*
+    u32 MiscFlags;
+} D3D11_QUERY_DESC;
+
+typedef struct D3D11_QUERY_DATA_TIMESTAMP_DISJOINT {   // D3D11_QUERY_DATA_TIMESTAMP_DISJOINT
+    u64 Frequency;                                 // timestamp ticks per second
+    i32 Disjoint;                                  // BOOL: the timestamps of this range are unreliable
+} D3D11_QUERY_DATA_TIMESTAMP_DISJOINT;
+
 typedef struct D3D11_FEATURE_DATA_D3D11_OPTIONS {  // D3D11_FEATURE_DATA_D3D11_OPTIONS (BOOL fields)
     i32 OutputMergerLogicOp;
     i32 UAVOnlyRenderingForcedSampleCount;
@@ -890,6 +903,7 @@ BMF_STATIC_ASSERT(sizeof(D3D11_INPUT_ELEMENT_DESC) == 32 && sizeof(D3D11_BLEND_D
 BMF_STATIC_ASSERT(sizeof(D3D11_DEPTH_STENCIL_DESC) == 52 && sizeof(D3D11_SAMPLER_DESC) == 52 && sizeof(D3D11_VIEWPORT) == 24, "D3D11 struct layout");
 BMF_STATIC_ASSERT(sizeof(D3D11_BOX) == 24 && sizeof(D3D11_MAPPED_SUBRESOURCE) == 16 && sizeof(D3D11_MESSAGE) == 32, "D3D11 struct layout");
 BMF_STATIC_ASSERT(sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS) == 56, "D3D11 struct layout");
+BMF_STATIC_ASSERT(sizeof(D3D11_QUERY_DESC) == 8 && sizeof(D3D11_QUERY_DATA_TIMESTAMP_DISJOINT) == 16, "D3D11 struct layout");
 
 // ================================================================ kernel32.dll
 WIN32_IMPORT __attribute__((noreturn)) void ExitProcess(u32 uExitCode);                         // ExitProcess
@@ -946,6 +960,7 @@ WIN32_IMPORT i32    IsDebuggerPresent(void);                                    
 // Memory and system info
 WIN32_IMPORT void*  VirtualAlloc(void* addr, size_t size, u32 type, u32 protect);              // VirtualAlloc
 WIN32_IMPORT i32    VirtualFree(void* addr, size_t size, u32 type);                             // VirtualFree
+WIN32_IMPORT i32    VirtualProtect(void* addr, size_t size, u32 protect, u32* old_protect); // VirtualProtect (task 2-01)
 WIN32_IMPORT void   GetSystemInfo(SYSTEM_INFO* info);                                           // GetSystemInfo
 WIN32_IMPORT u32    GetActiveProcessorCount(u16 group);                                         // GetActiveProcessorCount
 // Time and waiting
@@ -1069,6 +1084,7 @@ typedef struct ID3D11BlendState         { const IUnknownVtbl* lpVtbl; } ID3D11Bl
 typedef struct ID3D11RasterizerState    { const IUnknownVtbl* lpVtbl; } ID3D11RasterizerState;
 typedef struct ID3D11DepthStencilState  { const IUnknownVtbl* lpVtbl; } ID3D11DepthStencilState;
 typedef struct ID3D11SamplerState       { const IUnknownVtbl* lpVtbl; } ID3D11SamplerState;
+typedef struct ID3D11Query              { const IUnknownVtbl* lpVtbl; } ID3D11Query;         // ID3D11Asynchronous (task 2-40)
 typedef struct IDXGISwapChain1          { const IUnknownVtbl* lpVtbl; } IDXGISwapChain1;     // QueryInterface to IDXGISwapChain2
 
 typedef struct ID3D11Device ID3D11Device;
@@ -1125,7 +1141,7 @@ typedef struct ID3D11DeviceVtbl {                  // ID3D11Device
     HRESULT (*CreateRasterizerState)(ID3D11Device* self, const D3D11_RASTERIZER_DESC* desc,
                                      ID3D11RasterizerState** out);                                           // 22
     HRESULT (*CreateSamplerState)(ID3D11Device* self, const D3D11_SAMPLER_DESC* desc, ID3D11SamplerState** out); // 23
-    void* _24_CreateQuery;
+    HRESULT (*CreateQuery)(ID3D11Device* self, const D3D11_QUERY_DESC* desc, ID3D11Query** out);           // 24
     void* _25_CreatePredicate;
     void* _26_CreateCounter;
     void* _27_CreateDeferredContext;
@@ -1182,9 +1198,9 @@ typedef struct ID3D11DeviceContextVtbl {           // ID3D11DeviceContext, ID3D1
     void    (*VSSetShaderResources)(ID3D11DeviceContext* self, u32 start_slot, u32 count,
                                     ID3D11ShaderResourceView* const* views);                                 // 25
     void    (*VSSetSamplers)(ID3D11DeviceContext* self, u32 start_slot, u32 count, ID3D11SamplerState* const* samplers); // 26
-    void* _27_Begin;
-    void* _28_End;
-    void* _29_GetData;
+    void    (*Begin)(ID3D11DeviceContext* self, ID3D11Query* query);                                  // 27
+    void    (*End)(ID3D11DeviceContext* self, ID3D11Query* query);                                    // 28
+    HRESULT (*GetData)(ID3D11DeviceContext* self, ID3D11Query* query, void* data, u32 data_size, u32 flags);   // 29
     void* _30_SetPredication;
     void* _31_GSSetShaderResources;
     void* _32_GSSetSamplers;

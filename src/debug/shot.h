@@ -9,8 +9,8 @@
 // bmf_image_diff compares two RGBA images (golden tests, task 1A-41): a pixel differs when any
 // channel differs by more than `tolerance`; the result counts them and can paint a diff image.
 //
-// Main thread only. Memory for pixels and the PNG is taken from the permanent arena and given
-// back (mark/pop) before returning.
+// Main thread only. Memory for pixels and the PNG comes from the shot's own arena (reserved on
+// first use, never the game's budget) and is given back (mark/pop) before returning.
 #ifndef BMF_SHOT_H
 #define BMF_SHOT_H
 
@@ -22,7 +22,7 @@ enum { BMF_SHOT_MAX_DIMENSION = 8192 };
 // Renders and writes `path` (it must end in ".png"). width/height 0 = the current view, else
 // both 1..BMF_SHOT_MAX_DIMENSION. Errors (message in error[0..error_capacity)):
 // BMF_ERR_UNSUPPORTED (null GPU backend: --no-gpu), BMF_ERR_RANGE (too big for the free part of
-// the permanent arena), BMF_ERR_IO (the file could not be written), BMF_ERR_INVALID (bad path or
+// the address space), BMF_ERR_IO (the file could not be written), BMF_ERR_INVALID (bad path or
 // size). On success writes the image size and file size. Needs a running display
 // (bmf_core_display_open). O(pixels).
 bmf_err bmf_shot_save(const char* path, i32 width, i32 height, i32* out_width, i32* out_height, i64* out_bytes,

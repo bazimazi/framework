@@ -160,20 +160,29 @@ static void test_platform_audio_device(bmf_test* t) {
         return;
     }
     bmf_audio_stats opened = bmf_platform_audio_stats();
+    // Warm up first: the device starts some tens of ms after the open (31 ms measured on a 44.1 kHz
+    // device in shared mode), which is latency, not rate; the rate is checked between two snapshots.
+    bmf_platform_sleep_ns(200000000);
+    bmf_audio_stats warm = bmf_platform_audio_stats();
+    i64 warm_ns = bmf_platform_time_ns();
+    i64 start_latency_us = (warm_ns - opened.last_open_ns) / 1000 - warm.frames_rendered * 1000000 / BMF_AUDIO_SAMPLE_RATE;
     bmf_platform_sleep_ns(1000000000);
     bmf_audio_stats stats = bmf_platform_audio_stats();
-    i64 elapsed = bmf_platform_time_ns() - opened.last_open_ns;
-    i64 measured_period_us = stats.wakes > 0 ? elapsed / 1000 / stats.wakes : 0;
+    i64 elapsed = bmf_platform_time_ns() - warm_ns;
+    i64 measured_period_us = stats.wakes > warm.wakes ? elapsed / 1000 / (stats.wakes - warm.wakes) : 0;
     bmf_check(t, stats.mode == BMF_AUDIO_MODE_LOW_LATENCY || stats.mode == BMF_AUDIO_MODE_SHARED, __FILE__, __LINE__, "a WASAPI stream");
     bmf_check(t, stats.opens == 1 && stats.buffer_frames >= stats.period_frames && stats.period_frames > 0, __FILE__, __LINE__, "one open, buffer >= period");
     bmf_check(t, stats.underruns == 0, __FILE__, __LINE__, "no underrun in 1 s");
-    // The stream consumes 48 kHz in real time; the callback is ahead by at most the buffer.
+    // After the warm-up the stream consumes 48 kHz in real time: within two periods plus the buffer.
     i64 expected = elapsed * BMF_AUDIO_SAMPLE_RATE / 1000000000;
-    char follow[160];
-    bmf_fmt_buf(follow, (i32)sizeof follow, "frames rendered follow real time: %li rendered, %li expected in %li us", stats.frames_rendered, expected, elapsed / 1000);
-    bmf_check(t, stats.frames_rendered >= expected - stats.period_frames * 2 &&
-                 stats.frames_rendered <= expected + stats.buffer_frames + stats.period_frames,
+    i64 rendered = stats.frames_rendered - warm.frames_rendered;
+    char follow[200];
+    bmf_fmt_buf(follow, (i32)sizeof follow, "frames rendered follow real time: %li rendered, %li expected in %li us (start latency %li us)",
+                rendered, expected, elapsed / 1000, start_latency_us);
+    bmf_check(t, rendered >= expected - stats.period_frames * 2 - stats.buffer_frames &&
+                 rendered <= expected + stats.buffer_frames + stats.period_frames * 2,
               __FILE__, __LINE__, follow);
+    bmf_check(t, start_latency_us < 200000, __FILE__, __LINE__, follow);   // the device starts within the warm-up
     if (stats.mode == BMF_AUDIO_MODE_LOW_LATENCY)
         bmf_check(t, stats.period_frames <= BMF_AUDIO_TARGET_PERIOD_FRAMES && measured_period_us <= 10500,
                   __FILE__, __LINE__, "low latency: period <= 10 ms, measured too");

@@ -15,6 +15,16 @@
 // bmf_zone_end of another zone than the innermost open one is a nesting error (debug builds
 // assert with both names; release builds with BMF_AGENT count it in "nesting_errors").
 //
+// GPU pass times (task 2-40): every frame takes the GPU timing results that are back
+// (bmf_gpu_timing_pop: usually 1 to 3 frames late, never waited for in the frame loop) and adds
+// the frames of the GPU window, per pass label: calls, mean_us, p50_us, p99_us, max_us (p50/p99
+// over the last BMF_PROFILE_SAMPLES of each). The GPU window holds the GPU frames numbered after
+// the last frame that had ended when the window started, up to the last frame that had ended
+// when it was closed (bmf_profile_gpu_end_window). The report's "gpu" object is
+// {"status":"ok","backend":B,"adapter":A,"software":0|1,"frames":F,"dropped":D,"invalid":I,
+// "pending":P,"passes":{"<label>":{...},...}} or {"status":"unavailable","backend":B,"reason":R}
+// (without a display: no backend key).
+//
 // `mem` reports every arena of the engine and of the debug tools: reserved, committed, used and
 // high-water bytes.
 //
@@ -32,6 +42,7 @@
 enum {
     BMF_PROFILE_SAMPLES = 1024,      // calls kept per zone, frames kept
     BMF_PROFILE_MAX_DEPTH = 32,      // open zones at once
+    BMF_PROFILE_GPU_PASSES = 8,      // distinct GPU pass labels per window (more go to "other")
     BMF_LOG_RING = 256,              // messages kept
     BMF_LOG_TEXT_MAX = 256,          // bytes per message, including the NUL
 };
@@ -40,7 +51,8 @@ enum {
 // bmf_core_start. O(zones x samples) the first time, O(zones) after.
 void bmf_profile_begin(void);
 
-// A new window for `profile`: call counts, samples and frames cleared. O(zones).
+// A new window for `profile`: call counts, samples and frames cleared; the GPU window starts after
+// the last frame that has ended. O(zones).
 void bmf_profile_window_reset(void);
 
 // One frame took `ns` nanoseconds (the engine, at the end of every frame). O(1).
@@ -50,6 +62,20 @@ void bmf_profile_frame(i64 ns);
 // names: engine names, then the game's zone_names, else "game.<i>". Zones without calls are left
 // out. O(zones x samples x log samples).
 void bmf_profile_write_report(bmf_json_writer* w);
+
+// Closes the GPU window at the last frame that has ended and, natively, waits (outside the frame
+// loop, up to 1 s) until its frames' GPU results are back. Returns the window's frames still in
+// flight (on the web always all recent ones: the results come back between animation frames, so
+// the protocol answers `profile` once they are in). O(BMF_GPU_TIMING_FRAMES) plus the wait.
+i32 bmf_profile_gpu_end_window(void);
+
+// The GPU window's frames still in flight, after taking the results that are back.
+// O(BMF_GPU_TIMING_FRAMES).
+i32 bmf_profile_gpu_pending(void);
+
+// Writes "gpu":{...} (above) into an open JSON object, after taking the results that are back.
+// O(passes x samples x log samples).
+void bmf_profile_write_gpu(bmf_json_writer* w);
 
 // Open zones right now (0 between ticks and frames when every zone nests). O(1).
 i32 bmf_profile_depth(void);

@@ -1,0 +1,41 @@
+# The same seed builds the same world (sim.test.ts "reproduces a world from the same seed"): the
+# replay checks it on every run and target, and the expectations pin seed 42's world. The modules
+# are the original's: with the autopilot, seed 42 builds tutorial0, tutorial1, tutorial2, straight,
+# wisp, stairs, hop, super, split, straight, shrine, ice in its first 30 s, as the TypeScript
+# original does with the same seed (module ids: ib_world.c IB_MOD_*). Task 1B-51.
+seed 42
+size 960x540
+# The game opens on the title: Space plays (the first Play uses the seed).
+press dash 1
+step 1
+expect chunk_module[*] [0,1,2]
+expect chunk_x[*] [0,1417.6399,2493.4]
+expect chunk_w[*] [1439.6399,1097.76,1276.6799]
+expect platform_count 13
+expect platform_x[*] [0,417.84,800.16,1177.44,1417.6399,1728.9199,1989.9199,2253.2,2493.4,2846.2,3176.2,2905.2,3507.88]
+expect platform_y[*] [0,0,0,0,0,-48,0,0,0,0,0,-150,0]
+expect platform_w[*] [387.6,342,342,262.19998,250.8,193.8,228,262.19998,250.8,228,296.4,110,262.19998]
+expect platform_kind[*] [0,0,0,0,0,0,0,0,0,0,0,1,0]
+expect world_rng 4167084944
+set autopilot 1
+step 600
+expect chunk_index[*] [0,1,2,3]
+expect chunk_module[*] [0,1,2,4]
+step 600
+expect chunk_index[*] [2,3,4,5]
+expect chunk_module[*] [2,4,12,6]
+step 600
+expect chunk_index[*] [4,5,6,7]
+expect chunk_module[*] [12,6,11,10]
+golden road
+step 600
+expect chunk_index[*] [6,7,8]
+expect chunk_module[*] [11,10,7]
+step 600
+expect chunk_index[*] [7,8,9,10]
+expect chunk_module[*] [10,7,4,14]
+step 600
+expect chunk_index[*] [9,10,11]
+expect chunk_module[*] [4,14,9]
+expect fallbacks 0
+expect alive true

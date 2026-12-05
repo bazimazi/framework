@@ -8,7 +8,10 @@
 //
 // Shapes: signed distance in pixels at each pixel center, negative inside. Circle and rotated
 // rounded rectangle in closed form; stars and regular polygons as a vertex ring (distance to the
-// nearest edge, sign from the even-odd crossing count).
+// nearest edge, sign from the even-odd crossing count). A clip (2-06) uses the same distances as
+// a mask: alpha = min(alpha, the shape's coverage as a byte).
+//
+// Gradient falloff (2-06): t -> 1 - (1 - t)^falloff (bmf_powf) when falloff is not 0 or 1.
 //
 // Compositing: straight-alpha "over" in f32 per pixel, stored rounded to the nearest byte.
 
@@ -167,6 +170,8 @@ void bmf_tex_gen_gradient(bmf_tex_image* image, const bmf_tex_gradient_desc* des
     f32 length_squared = ax * ax + ay * ay;
     BMF_ASSERT(length_squared > 0.0f && "bmf_tex_gen_gradient: from != to");
     f32 inv_length_squared = 1.0f / length_squared, inv_length = 1.0f / bmf_sqrtf(length_squared);
+    BMF_ASSERT(desc->falloff >= 0.0f && desc->falloff <= 16.0f && "bmf_tex_gen_gradient: falloff 0..16 (0 means 1)");
+    b32 curved = desc->falloff != 0.0f && desc->falloff != 1.0f;   // linear: exactly the t of before 2-06
     for (i32 y = 0; y < image->height; y++) {
         u8* row = image->pixels + (i64)y * image->width * 4;
         f32 py = (f32)y + 0.5f - desc->from.y;
@@ -174,7 +179,9 @@ void bmf_tex_gen_gradient(bmf_tex_image* image, const bmf_tex_gradient_desc* des
             f32 px = (f32)x + 0.5f - desc->from.x;
             f32 t = desc->kind == BMF_TEX_GRADIENT_LINEAR ? (px * ax + py * ay) * inv_length_squared
                                                           : bmf_sqrtf(px * px + py * py) * inv_length;
-            texgen_over_lerp(row + x * 4, desc->from_color, desc->to_color, bmf_saturatef(t), 1.0f);
+            t = bmf_saturatef(t);
+            if (curved) t = 1.0f - bmf_powf(1.0f - t, desc->falloff);
+            texgen_over_lerp(row + x * 4, desc->from_color, desc->to_color, t, 1.0f);
         }
     }
 }
@@ -197,27 +204,40 @@ static f32 texgen_polygon_distance(const f32* vx, const f32* vy, i32 count, f32 
     return inside ? -d : d;
 }
 
-void bmf_tex_gen_shape(bmf_tex_image* image, const bmf_tex_shape_desc* desc) {
-    BMF_ASSERT(image && image->pixels && desc && "bmf_tex_gen_shape: image, desc");
+// A shape ready for distances: its ring of vertices (stars, polygons) or its rectangle terms, and
+// how far from the center it reaches. Checked here for both users.
+typedef struct texgen_shape {
+    bmf_tex_shape_kind kind;
+    bmf_v2 center;
+    f32 radius;
+    f32 vx[BMF_TEX_GEN_MAX_VERTICES], vy[BMF_TEX_GEN_MAX_VERTICES];
+    i32 vertex_count;
+    f32 extent;   // distance from the center to the farthest point of the shape
+    f32 half_w, half_h, corner, rot_sin, rot_cos;
+} texgen_shape;
+
+static void texgen_shape_make(const bmf_tex_shape_desc* desc, texgen_shape* shape) {
     BMF_ASSERT((u32)desc->kind < BMF_TEX_SHAPE_KIND_COUNT && "bmf_tex_gen_shape: kind");
     BMF_ASSERT(desc->outline_width >= 0.0f && "bmf_tex_gen_shape: outline_width >= 0");
     BMF_ASSERT(desc->softness >= 0.0f && desc->softness <= 64.0f && "bmf_tex_gen_shape: softness 0..64");
-    f32 vx[BMF_TEX_GEN_MAX_VERTICES], vy[BMF_TEX_GEN_MAX_VERTICES];
-    i32 vertex_count = 0;
-    f32 extent = 0.0f;   // distance from the center to the farthest point of the shape
-    f32 half_w = 0.0f, half_h = 0.0f, corner = 0.0f, rot_sin = 0.0f, rot_cos = 1.0f;
+    shape->kind = desc->kind;
+    shape->center = desc->center;
+    shape->radius = desc->radius;
+    shape->vertex_count = 0;
+    shape->extent = 0.0f;
+    shape->half_w = 0.0f, shape->half_h = 0.0f, shape->corner = 0.0f, shape->rot_sin = 0.0f, shape->rot_cos = 1.0f;
     switch (desc->kind) {
     case BMF_TEX_SHAPE_CIRCLE:
         BMF_ASSERT(desc->radius > 0.0f && "bmf_tex_gen_shape: circle radius > 0");
-        extent = desc->radius;
+        shape->extent = desc->radius;
         break;
     case BMF_TEX_SHAPE_RECT:
         BMF_ASSERT(desc->size.x > 0.0f && desc->size.y > 0.0f && desc->corner >= 0.0f && "bmf_tex_gen_shape: rect size > 0, corner >= 0");
-        half_w = desc->size.x * 0.5f;
-        half_h = desc->size.y * 0.5f;
-        corner = bmf_fminf(desc->corner, bmf_fminf(half_w, half_h));
-        bmf_sincosf(desc->rotation, &rot_sin, &rot_cos);
-        extent = bmf_sqrtf(half_w * half_w + half_h * half_h);
+        shape->half_w = desc->size.x * 0.5f;
+        shape->half_h = desc->size.y * 0.5f;
+        shape->corner = bmf_fminf(desc->corner, bmf_fminf(shape->half_w, shape->half_h));
+        bmf_sincosf(desc->rotation, &shape->rot_sin, &shape->rot_cos);
+        shape->extent = bmf_sqrtf(shape->half_w * shape->half_w + shape->half_h * shape->half_h);
         break;
     case BMF_TEX_SHAPE_STAR:
     case BMF_TEX_SHAPE_POLYGON: {
@@ -226,22 +246,44 @@ void bmf_tex_gen_shape(bmf_tex_image* image, const bmf_tex_shape_desc* desc) {
         BMF_ASSERT((star ? desc->points >= 2 && desc->points <= BMF_TEX_GEN_MAX_VERTICES / 2 : desc->points >= 3 && desc->points <= BMF_TEX_GEN_MAX_VERTICES) &&
                    "bmf_tex_gen_shape: points: star 2..32 tips, polygon 3..64 sides");
         BMF_ASSERT((!star || (desc->inner_radius > 0.0f && desc->inner_radius < desc->radius)) && "bmf_tex_gen_shape: star 0 < inner_radius < radius");
-        vertex_count = star ? desc->points * 2 : desc->points;
-        f32 step = BMF_TAU / (f32)vertex_count;
-        for (i32 i = 0; i < vertex_count; i++) {
-            f32 s, c;
-            bmf_sincosf(desc->rotation - BMF_PI * 0.5f + step * (f32)i, &s, &c);
+        shape->vertex_count = star ? desc->points * 2 : desc->points;
+        f32 step = BMF_TAU / (f32)shape->vertex_count;
+        for (i32 i = 0; i < shape->vertex_count; i++) {
+            f32 sn, cs;
+            bmf_sincosf(desc->rotation - BMF_PI * 0.5f + step * (f32)i, &sn, &cs);
             f32 r = star && (i & 1) ? desc->inner_radius : desc->radius;
-            vx[i] = desc->center.x + c * r;
-            vy[i] = desc->center.y + s * r;
+            shape->vx[i] = desc->center.x + cs * r;
+            shape->vy[i] = desc->center.y + sn * r;
         }
-        extent = desc->radius;
+        shape->extent = desc->radius;
         break;
     }
     default: break;
     }
+}
+
+// Signed distance in pixels from the pixel center (px, py) to the shape's edge, negative inside.
+static f32 texgen_shape_distance(const texgen_shape* shape, f32 px, f32 py) {
+    if (shape->kind == BMF_TEX_SHAPE_CIRCLE) {
+        f32 dx = px - shape->center.x, dy = py - shape->center.y;
+        return bmf_sqrtf(dx * dx + dy * dy) - shape->radius;
+    }
+    if (shape->kind == BMF_TEX_SHAPE_RECT) {
+        f32 dx = px - shape->center.x, dy = py - shape->center.y;
+        f32 lx = bmf_fabsf(shape->rot_cos * dx + shape->rot_sin * dy) - (shape->half_w - shape->corner);
+        f32 ly = bmf_fabsf(-shape->rot_sin * dx + shape->rot_cos * dy) - (shape->half_h - shape->corner);
+        f32 ox = bmf_fmaxf(lx, 0.0f), oy = bmf_fmaxf(ly, 0.0f);
+        return bmf_sqrtf(ox * ox + oy * oy) + bmf_fminf(bmf_fmaxf(lx, ly), 0.0f) - shape->corner;
+    }
+    return texgen_polygon_distance(shape->vx, shape->vy, shape->vertex_count, px, py);
+}
+
+void bmf_tex_gen_shape(bmf_tex_image* image, const bmf_tex_shape_desc* desc) {
+    BMF_ASSERT(image && image->pixels && desc && "bmf_tex_gen_shape: image, desc");
+    texgen_shape shape;
+    texgen_shape_make(desc, &shape);
     // Pixels whose centers can have coverage: distance < 0.5 * (1 + softness) outside the shape.
-    f32 reach = extent + 0.5f * (1.0f + desc->softness) + 1.0f;
+    f32 reach = shape.extent + 0.5f * (1.0f + desc->softness) + 1.0f;
     i32 x_lo = bmf_f32_to_i32(bmf_floorf(desc->center.x - reach)), x_hi = bmf_f32_to_i32(bmf_floorf(desc->center.x + reach));
     i32 y_lo = bmf_f32_to_i32(bmf_floorf(desc->center.y - reach)), y_hi = bmf_f32_to_i32(bmf_floorf(desc->center.y + reach));
     if (x_lo < 0) x_lo = 0;
@@ -255,19 +297,7 @@ void bmf_tex_gen_shape(bmf_tex_image* image, const bmf_tex_shape_desc* desc) {
         f32 py = (f32)y + 0.5f;
         for (i32 x = x_lo; x <= x_hi; x++) {
             f32 px = (f32)x + 0.5f;
-            f32 d;
-            if (desc->kind == BMF_TEX_SHAPE_CIRCLE) {
-                f32 dx = px - desc->center.x, dy = py - desc->center.y;
-                d = bmf_sqrtf(dx * dx + dy * dy) - desc->radius;
-            } else if (desc->kind == BMF_TEX_SHAPE_RECT) {
-                f32 dx = px - desc->center.x, dy = py - desc->center.y;
-                f32 lx = bmf_fabsf(rot_cos * dx + rot_sin * dy) - (half_w - corner);
-                f32 ly = bmf_fabsf(-rot_sin * dx + rot_cos * dy) - (half_h - corner);
-                f32 ox = bmf_fmaxf(lx, 0.0f), oy = bmf_fmaxf(ly, 0.0f);
-                d = bmf_sqrtf(ox * ox + oy * oy) + bmf_fminf(bmf_fmaxf(lx, ly), 0.0f) - corner;
-            } else {
-                d = texgen_polygon_distance(vx, vy, vertex_count, px, py);
-            }
+            f32 d = texgen_shape_distance(&shape, px, py);
             f32 outer = bmf_saturatef(0.5f - d * inv_edge);
             if (outer <= 0.0f) continue;
             u8* p = row + x * 4;
@@ -278,6 +308,26 @@ void bmf_tex_gen_shape(bmf_tex_image* image, const bmf_tex_shape_desc* desc) {
             } else if (desc->fill) {
                 texgen_over_lerp(p, desc->fill, desc->fill, 0.0f, outer);
             }
+        }
+    }
+}
+
+// The clip (2-06): every pixel, inside or not; the coverage is the shape's, rounded to a byte as a
+// shape painted alone would be, so clipping equals masking by that shape's own alpha.
+void bmf_tex_gen_clip(bmf_tex_image* image, const bmf_tex_shape_desc* desc) {
+    BMF_ASSERT(image && image->pixels && desc && "bmf_tex_gen_clip: image, desc");
+    texgen_shape shape;
+    texgen_shape_make(desc, &shape);
+    f32 inv_edge = 1.0f / (1.0f + desc->softness);
+    for (i32 y = 0; y < image->height; y++) {
+        u8* row = image->pixels + (i64)y * image->width * 4;
+        f32 py = (f32)y + 0.5f;
+        for (i32 x = 0; x < image->width; x++) {
+            u8* p = row + x * 4;
+            if (p[3] == 0) continue;
+            f32 coverage = bmf_saturatef(0.5f - texgen_shape_distance(&shape, (f32)x + 0.5f, py) * inv_edge);
+            u8 keep = texgen_byte(coverage);
+            if (keep < p[3]) p[3] = keep;
         }
     }
 }

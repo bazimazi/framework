@@ -32,7 +32,16 @@ static struct {
     u32 bind_sound;            // init binds BMF_SFX_PRESET_COIN to this id when not 0
     i32 bound_frames;          // what that bmf_sfx_bind returned
     u32 play_sound;            // tick plays this id when not 0
+    f32 play_pitch;            // not 0: with bmf_sfx_play_ex at this pitch on the music bus
 } core_test_sound;
+
+// Save and date checks (1B-51); not reset by core_test_start.
+static struct {
+    b32 enabled;               // init reads the save and the day
+    i32 read;                  // bmf_save_read's result
+    u8 data[16];
+    i32 day;                   // bmf_utc_day's result
+} core_test_save;
 
 static void core_test_init(bmf_ctx* cx, void* state, u64 seed) {
     core_test_state* s = (core_test_state*)state;
@@ -42,6 +51,11 @@ static void core_test_init(bmf_ctx* cx, void* state, u64 seed) {
     s->init_calls++;
     s->seed = seed;
     s->dt_bits = bmf_f32_bits(cx->dt);
+    if (core_test_save.enabled) {
+        bmf_memset(core_test_save.data, 0, sizeof core_test_save.data);
+        core_test_save.read = bmf_save_read(cx, core_test_save.data, (i32)sizeof core_test_save.data);
+        core_test_save.day = bmf_utc_day(cx);
+    }
     if (core_test_sound.bind_sound) {
         bmf_sfx_desc coin = bmf_sfx_preset(BMF_SFX_PRESET_COIN);
         core_test_sound.bound_frames = bmf_sfx_bind(cx, core_test_sound.bind_sound, &coin);
@@ -59,7 +73,8 @@ static void core_test_tick(bmf_ctx* cx, void* state, const bmf_input* in) {
     s->tick_calls++;
     // Odd ids: volume 0.75, pan 0.5 (right); even ids: volume 0.5, pan -0.5.
     for (i32 i = 0; i < s->sfx_per_tick; i++) bmf_sfx_play(cx, (u32)i, i % 2 ? 0.75f : 0.5f, i % 2 ? 0.5f : -0.5f);
-    if (core_test_sound.play_sound) bmf_sfx_play(cx, core_test_sound.play_sound, 1.0f, 0.0f);
+    if (core_test_sound.play_sound && core_test_sound.play_pitch != 0.0f) bmf_sfx_play_ex(cx, core_test_sound.play_sound, 1.0f, 0.0f, core_test_sound.play_pitch, BMF_SFX_BUS_MUSIC);
+    else if (core_test_sound.play_sound) bmf_sfx_play(cx, core_test_sound.play_sound, 1.0f, 0.0f);
 }
 
 static void core_test_draw(bmf_ctx* cx, const void* state, f32 alpha) {
@@ -71,9 +86,9 @@ static void core_test_draw(bmf_ctx* cx, const void* state, f32 alpha) {
 }
 
 static const bmf_field CORE_TEST_FIELDS[] = {
-    { "value", BMF_T_I32, offsetof(core_test_state, value), 1, 0 },
-    { "ticks_seen", BMF_T_I64, offsetof(core_test_state, ticks_seen), 8, "tick_calls" },
-    { "tick_calls", BMF_T_I32, offsetof(core_test_state, tick_calls), 1, 0 },
+    { "value", BMF_FIELD_I32, offsetof(core_test_state, value), 1, 0 },
+    { "ticks_seen", BMF_FIELD_I64, offsetof(core_test_state, ticks_seen), 8, "tick_calls" },
+    { "tick_calls", BMF_FIELD_I32, offsetof(core_test_state, tick_calls), 1, 0 },
 };
 
 static const bmf_action CORE_TEST_ACTIONS[] = {
@@ -132,8 +147,8 @@ static void test_core_check_game(bmf_test* t) {
 
     // A count field may come after the array it counts; tick_rate 0 means 60.
     static const bmf_field later_count[] = {
-        { "items", BMF_T_U8, 0, 16, "item_count" },
-        { "item_count", BMF_T_I32, 16, 1, 0 },
+        { "items", BMF_FIELD_U8, 0, 16, "item_count" },
+        { "item_count", BMF_FIELD_I32, 16, 1, 0 },
     };
     bmf_game_desc ok = valid;
     ok.fields = later_count;
@@ -146,21 +161,21 @@ static void test_core_check_game(bmf_test* t) {
     ok.tick_rate = 240;
     bmf_check_eq_i64(t, bmf_core_check_game(&ok, error, (i32)sizeof error), BMF_OK, __FILE__, __LINE__, "tick rate 240");
 
-    static const bmf_field bad_name[] = { { "bad name", BMF_T_I32, 0, 1, 0 } };
-    static const bmf_field duplicate[] = { { "a", BMF_T_I32, 0, 1, 0 }, { "a", BMF_T_I32, 4, 1, 0 } };
-    static const bmf_field bad_type[] = { { "a", BMF_T_COUNT, 0, 1, 0 } };
-    static const bmf_field reserved[] = { { "tick", BMF_T_I64, 0, 1, 0 } };
-    static const bmf_field zero_count[] = { { "a", BMF_T_I32, 0, 0, 0 } };
-    static const bmf_field past_end[] = { { "a", BMF_T_V2, (i32)sizeof(core_test_state) - 4, 1, 0 } };
-    static const bmf_field negative[] = { { "a", BMF_T_I32, -4, 1, 0 } };
-    static const bmf_field misaligned[] = { { "a", BMF_T_I64, 4, 1, 0 } };
-    static const bmf_field scalar_count[] = { { "a", BMF_T_I32, 0, 1, "b" }, { "b", BMF_T_I32, 4, 1, 0 } };
-    static const bmf_field missing_count[] = { { "a", BMF_T_I32, 0, 4, "nope" } };
-    static const bmf_field float_count[] = { { "a", BMF_T_I32, 0, 4, "b" }, { "b", BMF_T_F32, 16, 1, 0 } };
+    static const bmf_field bad_name[] = { { "bad name", BMF_FIELD_I32, 0, 1, 0 } };
+    static const bmf_field duplicate[] = { { "a", BMF_FIELD_I32, 0, 1, 0 }, { "a", BMF_FIELD_I32, 4, 1, 0 } };
+    static const bmf_field bad_type[] = { { "a", BMF_FIELD_TYPE_COUNT, 0, 1, 0 } };
+    static const bmf_field reserved[] = { { "tick", BMF_FIELD_I64, 0, 1, 0 } };
+    static const bmf_field zero_count[] = { { "a", BMF_FIELD_I32, 0, 0, 0 } };
+    static const bmf_field past_end[] = { { "a", BMF_FIELD_V2, (i32)sizeof(core_test_state) - 4, 1, 0 } };
+    static const bmf_field negative[] = { { "a", BMF_FIELD_I32, -4, 1, 0 } };
+    static const bmf_field misaligned[] = { { "a", BMF_FIELD_I64, 4, 1, 0 } };
+    static const bmf_field scalar_count[] = { { "a", BMF_FIELD_I32, 0, 1, "b" }, { "b", BMF_FIELD_I32, 4, 1, 0 } };
+    static const bmf_field missing_count[] = { { "a", BMF_FIELD_I32, 0, 4, "nope" } };
+    static const bmf_field float_count[] = { { "a", BMF_FIELD_I32, 0, 4, "b" }, { "b", BMF_FIELD_F32, 16, 1, 0 } };
     static const bmf_action duplicate_actions[] = { { "a", BMF_ACTION_BUTTON, { 0 } }, { "a", BMF_ACTION_BUTTON, { 0 } } };
 
     struct { const char* what; const char* expected; } cases[] = {
-        { "api_version", "game: api_version 7, but the runtime is 0" },
+        { "api_version", "game: api_version 7, but the runtime is 1" },
         { "name", "game: name must be 1..63 bytes" },
         { "state_size", "game \"core_test\": state_size 0 out of range 1..1073741824" },
         { "tick_rate_low", "tick_rate 29 out of range 30..240 (0 = 60)" },
@@ -244,13 +259,27 @@ static void test_core_parse_args(bmf_test* t) {
     const char* profiled[] = { "game.exe", "--headless", "--replay", "x.bmfr", "--profile" };
     bmf_check(t, core_test_parse(5, profiled, &o, error) == BMF_OK && o.profile && !o.verify, __FILE__, __LINE__, "--profile with --replay");
     bmf_check(t, !o.help, __FILE__, __LINE__, "help is off by default");
+    bmf_check(t, !o.simd_baseline, __FILE__, __LINE__, "--simd auto by default (task 2-50)");
+    const char* simd[] = { "game.exe", "--simd", "baseline" };
+    bmf_check(t, core_test_parse(3, simd, &o, error) == BMF_OK && o.simd_baseline, __FILE__, __LINE__, "--simd baseline");
+    simd[2] = "auto";
+    bmf_check(t, core_test_parse(3, simd, &o, error) == BMF_OK && !o.simd_baseline, __FILE__, __LINE__, "--simd auto");
+    // --hardware-gpu (task 2-06): headless only.
+    bmf_check(t, !o.hardware_gpu, __FILE__, __LINE__, "WARP when headless by default");
+    const char* hardware[] = { "game.exe", "--hardware-gpu", "--headless" };
+    bmf_check(t, core_test_parse(3, hardware, &o, error) == BMF_OK && o.hardware_gpu && o.headless, __FILE__, __LINE__, "--hardware-gpu --headless");
+    bmf_check(t, core_test_parse(2, hardware, &o, error) == BMF_ERR_INVALID && core_test_contains(error, "--hardware-gpu needs --headless"), __FILE__, __LINE__, error);
     // --help (1B-64) wins over everything, a malformed flag before it included; nothing else is set.
     const char* help[] = { "game.exe", "--headless", "--seed", "x", "--help", "--bogus" };
     bmf_check(t, core_test_parse(6, help, &o, error) == BMF_OK && o.help && !o.headless && o.seed == 0, __FILE__, __LINE__, "--help");
 
     struct { i32 count; const char* values[3]; const char* expected; } bad[] = {
-        { 2, { "game.exe", "--bogus" }, "unknown argument \"--bogus\" (flags: --headless --control --no-gpu --replay FILE --verify --profile "
-                                        "--seed N --tick-rate N --scale X --size WxH --jobs N --help; --help describes them)" },
+        { 2, { "game.exe", "--bogus" }, "unknown argument \"--bogus\" (flags: --headless --control --no-gpu --hardware-gpu --replay FILE --verify --profile "
+                                        "--seed N --tick-rate N --scale X --size WxH --jobs N --save FILE --utc-day YYYYMMDD --simd MODE --help; --help describes them)" },
+        { 3, { "game.exe", "--simd", "avx2" }, "--simd \"avx2\": expected baseline or auto" },
+        { 2, { "game.exe", "--simd" }, "--simd needs a value" },
+        { 3, { "game.exe", "--utc-day", "20261301" }, "--utc-day \"20261301\": expected a date YYYYMMDD" },
+        { 2, { "game.exe", "--save" }, "--save needs a value" },
         { 2, { "game.exe", "headless" }, "unknown argument \"headless\"" },
         { 2, { "game.exe", "--seed" }, "--seed needs a value" },
         { 3, { "game.exe", "--seed", "-1" }, "--seed \"-1\": expected an integer 0..9223372036854775807" },
@@ -408,7 +437,7 @@ static void test_core_tick_input_events(bmf_test* t) {
 static void test_core_sfx_to_mixer(bmf_test* t) {
     static i16 samples[4800];
     for (i32 i = 0; i < 4800; i++) samples[i] = 8000;
-    bmf_mixer_sound sound = { samples, 4800, 1, 48000 };
+    bmf_mixer_sound sound = { samples, 4800, 1, 48000, 0 };
     bmf_core_sound_set(1, sound);
     bmf_game_desc game = core_test_game();
     bmf_core_options options = core_test_options();
@@ -440,7 +469,7 @@ static void test_core_sfx_to_mixer(bmf_test* t) {
     bmf_core_step(1);
     bmf_check_eq_i64(t, bmf_core_get_stats().sfx_silent, 8, __FILE__, __LINE__, "closed again: silent");
     bmf_core_audio_close();   // safe when closed
-    bmf_mixer_sound none = { 0, 0, 0, 0 };
+    bmf_mixer_sound none = { 0, 0, 0, 0, 0 };
     bmf_core_sound_set(1, none);
     bmf_core_stop();
 }
@@ -493,22 +522,99 @@ static void test_core_sfx_bind(bmf_test* t) {
     core_test_start(t, &game, &options);
     bmf_check_eq_i64(t, core_test_sound.bound_frames, frames, __FILE__, __LINE__, "binding a bound id again replaces it");
     bmf_core_stop();
-    bmf_mixer_sound none = { 0, 0, 0, 0 };
+    bmf_mixer_sound none = { 0, 0, 0, 0, 0 };
     bmf_core_sound_set(900, none);
     bmf_check(t, !bmf_core_sound_is_bound(900), __FILE__, __LINE__, "unbound by bmf_core_sound_set");
     core_test_sound.bind_sound = 0;
     core_test_sound.play_sound = 0;
 }
 
+// bmf_sfx_play_ex and bus volumes (1B-51): the play carries pitch and bus; a bus volume set
+// before the stream opens reaches the fresh mixer first.
+static void test_core_sfx_play_ex(bmf_test* t) {
+    bmf_game_desc game = core_test_game();
+    bmf_core_options options = core_test_options();
+    core_test_sound.bind_sound = 900;
+    core_test_sound.play_sound = 900;
+    core_test_sound.play_pitch = 2.0f;
+    core_test_start(t, &game, &options);
+    bmf_sfx_set_bus_volume(BMF_SFX_BUS_MUSIC, 0.5f);
+    bmf_core_audio_open(1);
+    bmf_mixer* mixer = bmf_core_audio_mixer();
+    bmf_core_step(1);
+    i64 plays = 0;
+    for (i32 waited = 0; waited < 500 && plays == 0; waited += 5) {
+        plays = bmf_atomic_load_i64(&mixer->stats.plays);
+        if (plays == 0) bmf_platform_sleep_ns(5000000);
+    }
+    bmf_core_audio_close();
+    bmf_check(t, mixer->commands[0].type == BMF_MIXER_COMMAND_SET_BUS_GAIN && mixer->commands[0].index == BMF_MIXER_BUS_MUSIC && mixer->commands[0].value == 0.5f,
+              __FILE__, __LINE__, "the music bus volume reaches the fresh mixer");
+    bmf_check(t, mixer->commands[1].type == BMF_MIXER_COMMAND_PLAY && mixer->commands[1].play.pitch == 2.0f && mixer->commands[1].play.bus == BMF_MIXER_BUS_MUSIC,
+              __FILE__, __LINE__, "the play: pitch 2 on the music bus");
+    bmf_core_stop();
+    bmf_mixer_sound none = { 0, 0, 0, 0, 0 };
+    bmf_core_sound_set(900, none);
+    core_test_sound.bind_sound = 0;
+    core_test_sound.play_sound = 0;
+    core_test_sound.play_pitch = 0.0f;
+}
+
 // An id that holds an asset sound asserts (expected crash).
 static void test_core_sfx_bind_asset_id(bmf_test* t) {
     static i16 samples[480];
-    bmf_mixer_sound sound = { samples, 480, 1, 48000 };
+    bmf_mixer_sound sound = { samples, 480, 1, 48000, 0 };
     bmf_core_sound_set(5, sound);   // as the pak loader binds asset sounds
     bmf_game_desc game = core_test_game();
     bmf_core_options options = core_test_options();
     core_test_sound.bind_sound = 5;
     core_test_start(t, &game, &options);
+}
+
+// ---------------------------------------------------------------- core.save
+// Task 1B-51: the save is read in init only and written any time; --save FILE in every run kind;
+// headless runs without it keep nothing; --utc-day and the civil date conversion.
+static void test_core_save(bmf_test* t) {
+    char path[1024];
+    i32 n = bmf_platform_exe_dir(path, (i32)sizeof path - 32);
+    bmf_fmt_buf(path + n, (i32)sizeof path - n, "core_save_test.sav");
+    bmf_platform_file_delete(path);
+    bmf_game_desc game = core_test_game();
+    bmf_core_options options = core_test_options();
+    options.headless = 1;
+    options.save_path = path;
+    options.utc_day = 20261201;
+    core_test_save.enabled = 1;
+    core_test_start(t, &game, &options);
+    bmf_check(t, core_test_save.read == 0 && core_test_save.day == 20261201, __FILE__, __LINE__, "no save yet; --utc-day");
+    bmf_save_write(bmf_core_ctx(), "abc", 3);
+    bmf_check(t, bmf_core_get_stats().saves_written == 1, __FILE__, __LINE__, "written (counted, the game sees no result)");
+    bmf_core_stop();
+    core_test_start(t, &game, &options);
+    bmf_check(t, core_test_save.read == 3 && bmf_memcmp(core_test_save.data, "abc", 3) == 0, __FILE__, __LINE__, "read back in init");
+    static const u8 big[20] = { 1 };
+    bmf_save_write(bmf_core_ctx(), big, (i32)sizeof big);
+    bmf_check(t, bmf_core_get_stats().saves_written == 1, __FILE__, __LINE__, "a larger save (counts per run)");
+    bmf_core_stop();
+    core_test_start(t, &game, &options);
+    bmf_check_eq_i64(t, core_test_save.read, -1, __FILE__, __LINE__, "larger than the capacity: -1");
+    bmf_core_stop();
+
+    // Headless without --save: nothing read or written, day 0.
+    options.save_path = 0;
+    options.utc_day = 0;
+    core_test_start(t, &game, &options);
+    bmf_save_write(bmf_core_ctx(), "x", 1);
+    bmf_check(t, core_test_save.read == 0 && core_test_save.day == 0 && bmf_core_get_stats().saves_skipped == 1 && bmf_core_get_stats().saves_written == 0,
+              __FILE__, __LINE__, "headless: saves off (skipped, counted), day 0");
+    bmf_core_stop();
+    core_test_save.enabled = 0;
+    bmf_platform_file_delete(path);
+
+    // Days since 1970-01-01 to YYYYMMDD.
+    bmf_check(t, bmf_core_civil_day(0) == 19700101 && bmf_core_civil_day(-1) == 19691231 && bmf_core_civil_day(59) == 19700301 &&
+                 bmf_core_civil_day(10957) == 20000101 && bmf_core_civil_day(11016) == 20000229 && bmf_core_civil_day(20788) == 20261201,
+              __FILE__, __LINE__, "civil dates");
 }
 
 // ---------------------------------------------------------------- core.swap

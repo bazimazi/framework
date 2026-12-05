@@ -565,3 +565,6 @@ b32 bmf_platform_gamepad_get(i32 index, bmf_gamepad* out) {
 // bmf.h (task 1B-44): fullscreen is a web request; native windows are resized by the player.
 void bmf_request_fullscreen(void) {}
 
+// bmf.h (task 1B-51): vibration is a web feature (phones); gamepad rumble is not wired.
+void bmf_vibrate(i32 ms) { BMF_ASSERT(ms >= 1 && ms <= 1000 && "bmf_vibrate: 1..1000 ms"); (void)ms; }
+

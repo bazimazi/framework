@@ -2,54 +2,64 @@
 // in src/debug/README.md.
 
 // ---------------------------------------------------------------- field types
+// A field's type is the element type in bits 0..7 plus, for arrays of structs, the element
+// stride in bytes times BMF_FIELD_STRIDE (bits 8..31; 0 = elements packed, task 2-05).
+static inline bmf_field_type reflect_base_type(bmf_field_type type) { return (bmf_field_type)((u32)type & 0xFFu); }
+
+// Bytes from one element of the field to the next.
+static inline i32 reflect_stride(const bmf_field* fd) {
+    i32 stride = (i32)((u32)fd->type >> 8);
+    return stride ? stride : bmf_field_type_size(fd->type);
+}
+
 i32 bmf_field_type_size(bmf_field_type type) {
-    switch (type) {
-    case BMF_T_I32: case BMF_T_U32: case BMF_T_F32: case BMF_T_B32: case BMF_T_HANDLE: return 4;
-    case BMF_T_I64: case BMF_T_U64: case BMF_T_V2: return 8;
-    case BMF_T_V3: return 12;
-    case BMF_T_V4: case BMF_T_RNG: return 16;
-    case BMF_T_U8: return 1;
-    case BMF_T_PHYS: return (i32)sizeof(bmf_phys_world);
+    switch (reflect_base_type(type)) {
+    case BMF_FIELD_I32: case BMF_FIELD_U32: case BMF_FIELD_F32: case BMF_FIELD_B32: case BMF_FIELD_HANDLE: return 4;
+    case BMF_FIELD_I64: case BMF_FIELD_U64: case BMF_FIELD_V2: return 8;
+    case BMF_FIELD_V3: return 12;
+    case BMF_FIELD_V4: case BMF_FIELD_RNG: return 16;
+    case BMF_FIELD_U8: return 1;
+    case BMF_FIELD_PHYS: return (i32)sizeof(bmf_phys_world);
     default: return 0;
     }
 }
 
 i32 bmf_field_type_align(bmf_field_type type) {
-    switch (type) {
-    case BMF_T_I64: case BMF_T_U64: case BMF_T_RNG: return 8;
-    case BMF_T_U8: return 1;
-    case BMF_T_I32: case BMF_T_U32: case BMF_T_F32: case BMF_T_B32: case BMF_T_HANDLE:
-    case BMF_T_V2: case BMF_T_V3: case BMF_T_V4: return 4;
-    case BMF_T_PHYS: return 64;
+    switch (reflect_base_type(type)) {
+    case BMF_FIELD_I64: case BMF_FIELD_U64: case BMF_FIELD_RNG: return 8;
+    case BMF_FIELD_U8: return 1;
+    case BMF_FIELD_I32: case BMF_FIELD_U32: case BMF_FIELD_F32: case BMF_FIELD_B32: case BMF_FIELD_HANDLE:
+    case BMF_FIELD_V2: case BMF_FIELD_V3: case BMF_FIELD_V4: return 4;
+    case BMF_FIELD_PHYS: return 64;
     default: return 0;
     }
 }
 
 const char* bmf_field_type_name(bmf_field_type type) {
-    switch (type) {
-    case BMF_T_I32: return "i32";
-    case BMF_T_U32: return "u32";
-    case BMF_T_I64: return "i64";
-    case BMF_T_U64: return "u64";
-    case BMF_T_F32: return "f32";
-    case BMF_T_V2: return "v2";
-    case BMF_T_V3: return "v3";
-    case BMF_T_V4: return "v4";
-    case BMF_T_B32: return "b32";
-    case BMF_T_U8: return "u8";
-    case BMF_T_HANDLE: return "handle";
-    case BMF_T_RNG: return "rng";
-    case BMF_T_PHYS: return "phys";
+    switch (reflect_base_type(type)) {
+    case BMF_FIELD_I32: return "i32";
+    case BMF_FIELD_U32: return "u32";
+    case BMF_FIELD_I64: return "i64";
+    case BMF_FIELD_U64: return "u64";
+    case BMF_FIELD_F32: return "f32";
+    case BMF_FIELD_V2: return "v2";
+    case BMF_FIELD_V3: return "v3";
+    case BMF_FIELD_V4: return "v4";
+    case BMF_FIELD_B32: return "b32";
+    case BMF_FIELD_U8: return "u8";
+    case BMF_FIELD_HANDLE: return "handle";
+    case BMF_FIELD_RNG: return "rng";
+    case BMF_FIELD_PHYS: return "phys";
     default: return "?";
     }
 }
 
 // Values a `set` takes for one element: one per component.
 static i32 reflect_components(bmf_field_type type) {
-    switch (type) {
-    case BMF_T_V2: case BMF_T_RNG: return 2;
-    case BMF_T_V3: return 3;
-    case BMF_T_V4: return 4;
+    switch (reflect_base_type(type)) {
+    case BMF_FIELD_V2: case BMF_FIELD_RNG: return 2;
+    case BMF_FIELD_V3: return 3;
+    case BMF_FIELD_V4: return 4;
     default: return 1;
     }
 }
@@ -98,11 +108,18 @@ bmf_err bmf_reflect_check_fields(const bmf_field* fields, i32 count, i32 state_s
             bmf_fmt_buf(error, error_capacity, "field %i \"%s\": count %i must be >= 1", f, field_name, field->count);
             return BMF_ERR_INVALID;
         }
-        if (field->type == BMF_T_PHYS && (field->count != 1 || field->count_field)) {
+        if (reflect_base_type(field->type) == BMF_FIELD_PHYS && (field->count != 1 || field->count_field)) {
             bmf_fmt_buf(error, error_capacity, "field %i \"%s\": a physics world field has count 1 and no count field", f, field_name);
             return BMF_ERR_INVALID;
         }
-        i64 end = (i64)field->offset + (i64)size * (i64)field->count;
+        i32 stride = (i32)((u32)field->type >> 8);
+        if (stride && (reflect_base_type(field->type) == BMF_FIELD_PHYS || stride < size ||
+                       stride % bmf_field_type_align(field->type) != 0)) {
+            bmf_fmt_buf(error, error_capacity, "field %i \"%s\": stride %i must be >= the element size %i and a multiple of %i (not for physics)",
+                        f, field_name, stride, size, bmf_field_type_align(field->type));
+            return BMF_ERR_INVALID;
+        }
+        i64 end = (i64)field->offset + (i64)(stride ? stride : size) * (i64)(field->count - 1) + size;
         if (field->offset < 0 || end > state_size) {
             bmf_fmt_buf(error, error_capacity, "field %i \"%s\": bytes %i..%li are outside the state block (state_size %i)",
                         f, field_name, field->offset, end, state_size);
@@ -129,7 +146,7 @@ bmf_err bmf_reflect_check_fields(const bmf_field* fields, i32 count, i32 state_s
             bmf_fmt_buf(error, error_capacity, "field %i \"%s\": count_field \"%s\" is not a field", f, field->name, field->count_field);
             return BMF_ERR_INVALID;
         }
-        if (fields[found].type != BMF_T_I32 || fields[found].count != 1) {
+        if (fields[found].type != BMF_FIELD_I32 || fields[found].count != 1) {
             bmf_fmt_buf(error, error_capacity, "field %i \"%s\": count_field \"%s\" must be an I32 scalar", f, field->name, field->count_field);
             return BMF_ERR_INVALID;
         }
@@ -183,8 +200,9 @@ void bmf_reflect_target_bytes(const bmf_reflect* r, bmf_reflect_target target, i
     BMF_ASSERT(target.field >= 0 && target.field < r->field_count);
     const bmf_field* fd = &r->fields[target.field];
     i32 element = bmf_field_type_size(fd->type);
-    *offset = fd->offset + (target.index > 0 ? element * target.index : 0);
-    *size = target.index < 0 && fd->count > 1 ? element * fd->count : element;
+    i32 stride = reflect_stride(fd);
+    *offset = fd->offset + (target.index > 0 ? stride * target.index : 0);
+    *size = target.index < 0 && fd->count > 1 ? stride * (fd->count - 1) + element : element;   // strided: the span
 }
 
 i32 bmf_reflect_live_count(const bmf_reflect* r, i32 field) {
@@ -218,11 +236,11 @@ const char* bmf_reflect_suggest(const bmf_reflect* r, bmf_str name) {
     return best;
 }
 
-// The BMF_T_PHYS field that `path` is or is below ("phys", "phys.body[0]"), or -1; *rest gets
+// The BMF_FIELD_PHYS field that `path` is or is below ("phys", "phys.body[0]"), or -1; *rest gets
 // the part after the field name.
 static i32 reflect_find_phys(const bmf_reflect* r, bmf_str path, bmf_str* rest) {
     for (i32 f = 0; f < r->field_count; f++) {
-        if (r->fields[f].type != BMF_T_PHYS) continue;
+        if (r->fields[f].type != BMF_FIELD_PHYS) continue;
         bmf_str name = bmf_str_from_cstr(r->fields[f].name);
         if (!bmf_str_starts_with(path, name) || (path.len > name.len && path.ptr[name.len] != '.')) continue;
         *rest = bmf_str_slice(path, name.len, path.len);
@@ -294,18 +312,18 @@ bmf_reflect_status bmf_reflect_resolve(const bmf_reflect* r, bmf_str path, bmf_r
 static void reflect_write_element(bmf_json_writer* w, bmf_field_type type, const u8* p) {
     i32 i32_value; u32 u32_value; i64 i64_value; u64 u64_value; f32 floats[4];
     switch (type) {
-    case BMF_T_I32: __builtin_memcpy(&i32_value, p, 4); bmf_json_i64(w, i32_value); break;
-    case BMF_T_U32: case BMF_T_HANDLE: __builtin_memcpy(&u32_value, p, 4); bmf_json_u64(w, u32_value); break;
-    case BMF_T_I64: __builtin_memcpy(&i64_value, p, 8); bmf_json_i64(w, i64_value); break;
-    case BMF_T_U64: __builtin_memcpy(&u64_value, p, 8); bmf_json_u64(w, u64_value); break;
-    case BMF_T_U8: bmf_json_u64(w, p[0]); break;
-    case BMF_T_B32:
+    case BMF_FIELD_I32: __builtin_memcpy(&i32_value, p, 4); bmf_json_i64(w, i32_value); break;
+    case BMF_FIELD_U32: case BMF_FIELD_HANDLE: __builtin_memcpy(&u32_value, p, 4); bmf_json_u64(w, u32_value); break;
+    case BMF_FIELD_I64: __builtin_memcpy(&i64_value, p, 8); bmf_json_i64(w, i64_value); break;
+    case BMF_FIELD_U64: __builtin_memcpy(&u64_value, p, 8); bmf_json_u64(w, u64_value); break;
+    case BMF_FIELD_U8: bmf_json_u64(w, p[0]); break;
+    case BMF_FIELD_B32:
         __builtin_memcpy(&i32_value, p, 4);
         if (i32_value == 0 || i32_value == 1) bmf_json_bool(w, i32_value);
         else bmf_json_i64(w, i32_value);
         break;
-    case BMF_T_F32: __builtin_memcpy(floats, p, 4); bmf_json_f32(w, floats[0]); break;
-    case BMF_T_V2: case BMF_T_V3: case BMF_T_V4: {
+    case BMF_FIELD_F32: __builtin_memcpy(floats, p, 4); bmf_json_f32(w, floats[0]); break;
+    case BMF_FIELD_V2: case BMF_FIELD_V3: case BMF_FIELD_V4: {
         i32 n = reflect_components(type);
         __builtin_memcpy(floats, p, (size_t)n * 4);
         bmf_json_array_begin(w);
@@ -313,7 +331,7 @@ static void reflect_write_element(bmf_json_writer* w, bmf_field_type type, const
         bmf_json_array_end(w);
         break;
     }
-    case BMF_T_RNG: {
+    case BMF_FIELD_RNG: {
         u64 words[2];
         __builtin_memcpy(words, p, 16);
         bmf_json_array_begin(w);
@@ -331,13 +349,14 @@ static void reflect_write_element(bmf_json_writer* w, bmf_field_type type, const
 static void reflect_write_target(const bmf_reflect* r, bmf_reflect_target target, bmf_json_writer* w) {
     if (target.field == BMF_REFLECT_TICK) { bmf_json_i64(w, *r->tick); return; }
     const bmf_field* fd = &r->fields[target.field];
-    i32 size = bmf_field_type_size(fd->type);
+    i32 stride = reflect_stride(fd);
+    bmf_field_type type = reflect_base_type(fd->type);
     const u8* base = r->state + fd->offset;
-    if (target.index >= 0) { reflect_write_element(w, fd->type, base + (i64)size * target.index); return; }
-    if (fd->count == 1) { reflect_write_element(w, fd->type, base); return; }
+    if (target.index >= 0) { reflect_write_element(w, type, base + (i64)stride * target.index); return; }
+    if (fd->count == 1) { reflect_write_element(w, type, base); return; }
     i32 live = bmf_reflect_live_count(r, target.field);
     bmf_json_array_begin(w);
-    for (i32 i = 0; i < live; i++) reflect_write_element(w, fd->type, base + (i64)size * i);
+    for (i32 i = 0; i < live; i++) reflect_write_element(w, type, base + (i64)stride * i);
     bmf_json_array_end(w);
 }
 
@@ -364,7 +383,7 @@ void bmf_reflect_dump(const bmf_reflect* r, bmf_str prefix, bmf_json_writer* w) 
     for (i32 f = 0; f < r->field_count; f++) {
         if (!bmf_str_starts_with(bmf_str_from_cstr(r->fields[f].name), prefix)) continue;
         bmf_json_key(w, r->fields[f].name);
-        if (r->fields[f].type == BMF_T_PHYS) {
+        if (r->fields[f].type == BMF_FIELD_PHYS) {
             char detail[128];
             phys_reflect_get((const bmf_phys_world*)(r->state + r->fields[f].offset), bmf_str_from_cstr(""), w, detail, (i32)sizeof detail);
             continue;
@@ -433,21 +452,22 @@ bmf_reflect_status bmf_reflect_set(const bmf_reflect* r, bmf_str path, const bmf
     u8 bytes[16];
     i32 size = bmf_field_type_size(fd->type);
     const char* type_name = bmf_field_type_name(fd->type);
-    switch (fd->type) {
-    case BMF_T_I32: {
+    bmf_field_type base_type = reflect_base_type(fd->type);
+    switch (base_type) {
+    case BMF_FIELD_I32: {
         i32 v;
         if (bmf_parse_i32(values[0], &v) != BMF_OK) { bmf_fmt_buf(detail, detail_capacity, "'%S' is not an i32", values[0]); return BMF_REFLECT_BAD_VALUE; }
         __builtin_memcpy(bytes, &v, 4);
         break;
     }
-    case BMF_T_I64: {
+    case BMF_FIELD_I64: {
         i64 v;
         if (bmf_parse_i64(values[0], &v) != BMF_OK) { bmf_fmt_buf(detail, detail_capacity, "'%S' is not an i64", values[0]); return BMF_REFLECT_BAD_VALUE; }
         __builtin_memcpy(bytes, &v, 8);
         break;
     }
-    case BMF_T_U32: case BMF_T_HANDLE: case BMF_T_U8: case BMF_T_U64: {
-        u64 max = fd->type == BMF_T_U8 ? 0xFFull : fd->type == BMF_T_U64 ? ~0ull : 0xFFFFFFFFull;
+    case BMF_FIELD_U32: case BMF_FIELD_HANDLE: case BMF_FIELD_U8: case BMF_FIELD_U64: {
+        u64 max = base_type == BMF_FIELD_U8 ? 0xFFull : base_type == BMF_FIELD_U64 ? ~0ull : 0xFFFFFFFFull;
         u64 v;
         if (!reflect_parse_unsigned(values[0], max, &v)) {
             bmf_fmt_buf(detail, detail_capacity, "'%S' is not a %s (0..%lu, decimal or 0x hex)", values[0], type_name, max);
@@ -460,7 +480,7 @@ bmf_reflect_status bmf_reflect_set(const bmf_reflect* r, bmf_str path, const bmf
         else bytes[0] = v8;
         break;
     }
-    case BMF_T_B32: {
+    case BMF_FIELD_B32: {
         i32 v;
         if (bmf_str_eq_cstr(values[0], "0") || bmf_str_eq_cstr(values[0], "false")) v = 0;
         else if (bmf_str_eq_cstr(values[0], "1") || bmf_str_eq_cstr(values[0], "true")) v = 1;
@@ -468,14 +488,14 @@ bmf_reflect_status bmf_reflect_set(const bmf_reflect* r, bmf_str path, const bmf
         __builtin_memcpy(bytes, &v, 4);
         break;
     }
-    case BMF_T_F32: case BMF_T_V2: case BMF_T_V3: case BMF_T_V4: {
+    case BMF_FIELD_F32: case BMF_FIELD_V2: case BMF_FIELD_V3: case BMF_FIELD_V4: {
         f32 v[4];
         for (i32 i = 0; i < components; i++)
             if (!reflect_parse_finite(values[i], &v[i], detail, detail_capacity)) return BMF_REFLECT_BAD_VALUE;
         __builtin_memcpy(bytes, v, (size_t)size);
         break;
     }
-    case BMF_T_RNG: {
+    case BMF_FIELD_RNG: {
         u64 words[2];
         for (i32 i = 0; i < 2; i++) {
             if (!reflect_parse_unsigned(values[i], ~0ull, &words[i])) {
@@ -495,7 +515,7 @@ bmf_reflect_status bmf_reflect_set(const bmf_reflect* r, bmf_str path, const bmf
         return BMF_REFLECT_BAD_VALUE;
     }
     // A count field must stay within the capacity of every array it counts.
-    if (fd->type == BMF_T_I32 && fd->count == 1) {
+    if (fd->type == BMF_FIELD_I32 && fd->count == 1) {
         i32 v;
         __builtin_memcpy(&v, bytes, 4);
         for (i32 f = 0; f < r->field_count; f++) {
@@ -509,7 +529,7 @@ bmf_reflect_status bmf_reflect_set(const bmf_reflect* r, bmf_str path, const bmf
         }
     }
     i32 element = target.index < 0 ? 0 : target.index;
-    __builtin_memcpy(r->state + fd->offset + (i64)size * element, bytes, (size_t)size);
+    __builtin_memcpy(r->state + fd->offset + (i64)reflect_stride(fd) * element, bytes, (size_t)size);
     return BMF_REFLECT_OK;
 }
 
@@ -519,14 +539,16 @@ b32 bmf_reflect_find_nonfinite(const bmf_reflect* r, char* path, i32 path_capaci
     path[0] = 0;
     for (i32 f = 0; f < r->field_count; f++) {
         const bmf_field* fd = &r->fields[f];
-        if (fd->type == BMF_T_PHYS && phys_reflect_find_nonfinite((const bmf_phys_world*)(r->state + fd->offset), fd->name, path, path_capacity)) return 1;
-        if (fd->type != BMF_T_F32 && fd->type != BMF_T_V2 && fd->type != BMF_T_V3 && fd->type != BMF_T_V4) continue;
-        i32 components = reflect_components(fd->type);
+        if (fd->type == BMF_FIELD_PHYS && phys_reflect_find_nonfinite((const bmf_phys_world*)(r->state + fd->offset), fd->name, path, path_capacity)) return 1;
+        bmf_field_type type = reflect_base_type(fd->type);
+        if (type != BMF_FIELD_F32 && type != BMF_FIELD_V2 && type != BMF_FIELD_V3 && type != BMF_FIELD_V4) continue;
+        i32 components = reflect_components(type);
+        i32 stride = reflect_stride(fd);
         const u8* base = r->state + fd->offset;
         for (i32 e = 0; e < fd->count; e++) {
             for (i32 c = 0; c < components; c++) {
                 u32 bits;
-                __builtin_memcpy(&bits, base + ((i64)e * components + c) * 4, 4);
+                __builtin_memcpy(&bits, base + (i64)e * stride + (i64)c * 4, 4);
                 if ((bits & 0x7F800000u) != 0x7F800000u) continue;
                 if (fd->count == 1) bmf_fmt_buf(path, path_capacity, "%s", fd->name);
                 else bmf_fmt_buf(path, path_capacity, "%s[%i]", fd->name, e);

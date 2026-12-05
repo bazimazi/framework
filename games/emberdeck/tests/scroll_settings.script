@@ -1,0 +1,130 @@
+# emberdeck: scrolling and settings: the builder list dragged with the mouse, scrolled with the
+# mouse wheel (three rows per notch), held down (repeat), page up/down, a card added with + and with Right; settings changed by key, slider
+# click and option chip (large text, colour-blind palette), seen in a battle, then settings
+# from the pause menu.
+seed 4
+size 640x360
+step 10
+pointer 0 150 258 down screen mouse
+step 2
+pointer 0 150 258 up screen mouse
+step 2
+expect screen 1
+pointer 0 150 250 down screen mouse
+step 2
+pointer 0 150 200 move screen mouse
+step 2
+pointer 0 150 120 move screen mouse
+step 2
+pointer 0 150 120 up screen mouse
+step 2
+expect builder_scroll 130
+step 20
+golden dragged
+wheel 0 -1
+step 2
+expect builder_scroll 208
+wheel 0 1
+step 2
+expect builder_scroll 130
+pointer 0 620 350 move screen mouse
+step 2
+press down 50
+step 52
+expect focus_arg 8
+expect builder_scroll 26
+press page_up 1
+step 2
+expect focus_arg 0
+expect builder_scroll 0
+press page_down 1
+step 2
+expect focus_arg 8
+expect builder_scroll 208
+step 30
+press page_up 1
+step 2
+press page_up 1
+step 2
+press down 1
+step 2
+press down 1
+step 2
+press down 1
+step 2
+press down 1
+step 2
+press down 1
+step 2
+press down 1
+step 2
+press right 1
+step 2
+expect profile.deck_counts [4,4,0,0,1,1,1,0,0,0,0,0,0,0,0,0,0,0]
+press down 1
+step 2
+pointer 0 325 249 down screen mouse
+step 2
+pointer 0 325 249 up screen mouse
+step 2
+expect profile.deck_counts [4,4,0,0,1,1,1,1,0,0,0,0,0,0,0,0,0,0]
+step 20
+press back 1
+step 2
+expect screen 0
+press down 1
+step 2
+press confirm 1
+step 2
+expect screen 2
+press left 1
+step 2
+expect profile.sfx_volume 7
+pointer 0 340 128 down screen mouse
+step 2
+pointer 0 340 128 up screen mouse
+step 2
+expect profile.music_volume 2
+pointer 0 520 172 down screen mouse
+step 2
+pointer 0 520 172 up screen mouse
+step 2
+expect profile.text_size 2
+press down 1
+step 2
+press right 1
+step 2
+expect profile.palette 1
+step 30
+press back 1
+step 2
+press up 1
+step 2
+press up 1
+step 2
+press confirm 1
+step 2
+expect screen 3
+step 30
+golden battle_large_cb
+press back 1
+step 2
+pointer 0 320 177 down screen mouse
+step 2
+pointer 0 320 177 up screen mouse
+step 2
+expect screen 2
+press down 1
+step 2
+press down 1
+step 2
+press left 1
+step 2
+expect profile.text_size 1
+press back 1
+step 2
+expect screen 3
+expect overlay 1
+press back 1
+step 2
+step 30

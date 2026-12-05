@@ -33,8 +33,8 @@ static bmf_handle contact_test_body(bmf_phys_world* w, bmf_phys_body_type type, 
 static void test_phys_contact_touch_sequence(bmf_test* t) {
     bmf_phys_world* w = world_test_init(&world_test_a);
     bmf_handle ground_shape, ball_shape;
-    contact_test_body(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, -1.0f), bmf_phys_geometry_polygon(bmf_phys_polygon_make_box(5.0f, 1.0f)), 0, &ground_shape);
-    bmf_handle ball = contact_test_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(0.0f, 3.0f), bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.5f), 0, &ball_shape);
+    contact_test_body(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), bmf_phys_geometry_polygon(bmf_phys_polygon_make_box(5.0f, 1.0f)), 0, &ground_shape);
+    bmf_handle ball = contact_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(0.0f, 3.0f), bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.5f), 0, &ball_shape);
     bmf_handle a = ground_shape < ball_shape ? ground_shape : ball_shape, b = ground_shape < ball_shape ? ball_shape : ground_shape;
     // Shape slots: ground 0, ball 1; pairs name the lower slot first.
     bmf_check(t, a == ground_shape, __FILE__, __LINE__, "slot order");
@@ -73,8 +73,8 @@ static void contact_test_update(bmf_phys_world* w) {
 static void test_phys_contact_warm_start(bmf_test* t) {
     bmf_phys_world* w = world_test_init(&world_test_a);
     bmf_handle ground_shape, box_shape;
-    contact_test_body(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, -1.0f), bmf_phys_geometry_polygon(bmf_phys_polygon_make_box(5.0f, 1.0f)), 0, &ground_shape);
-    bmf_handle box = contact_test_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(0.0f, 0.49f), bmf_phys_geometry_polygon(bmf_phys_polygon_make_box(0.5f, 0.5f)), 0, &box_shape);
+    contact_test_body(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), bmf_phys_geometry_polygon(bmf_phys_polygon_make_box(5.0f, 1.0f)), 0, &ground_shape);
+    bmf_handle box = contact_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(0.0f, 0.49f), bmf_phys_geometry_polygon(bmf_phys_polygon_make_box(0.5f, 0.5f)), 0, &box_shape);
     bmf_phys_step(w, 1.0f / 60.0f);
     phys_contact* c = &phys_contacts(w)[0];
     bmf_check(t, w->contact_count == 1 && c->manifold.point_count == 2, __FILE__, __LINE__, "a box on the ground: two points");
@@ -117,8 +117,8 @@ static void test_phys_contact_warm_start(bmf_test* t) {
 static void test_phys_contact_sensors_and_rules(bmf_test* t) {
     bmf_phys_world* w = world_test_init(&world_test_a);
     bmf_handle zone_shape, ball_shape;
-    contact_test_body(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, 0.0f), bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 1.0f), 1, &zone_shape);
-    bmf_handle ball = contact_test_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(5.0f, 0.0f), bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.5f), 0, &ball_shape);
+    contact_test_body(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, 0.0f), bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 1.0f), 1, &zone_shape);
+    bmf_handle ball = contact_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(5.0f, 0.0f), bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.5f), 0, &ball_shape);
     struct { f32 x; i32 count; bmf_phys_event_type type; const char* what; } script[] = {
         { 1.51f, 0, 0, "near but not overlapping: no sensor event" },
         { 1.4f, 1, BMF_PHYS_EVENT_SENSOR_BEGIN, "overlapping: sensor begin (sensor first)" },
@@ -133,7 +133,7 @@ static void test_phys_contact_sensors_and_rules(bmf_test* t) {
     }
     // Destroying a touching shape ends its contact at once (the event is there before the next step).
     bmf_handle ground_shape;
-    bmf_handle ground = contact_test_body(w, BMF_PHYS_STATIC, bmf_v2_make(10.0f, -0.5f), bmf_phys_geometry_polygon(bmf_phys_polygon_make_box(1.0f, 0.5f)), 0, &ground_shape);
+    bmf_handle ground = contact_test_body(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(10.0f, -0.5f), bmf_phys_geometry_polygon(bmf_phys_polygon_make_box(1.0f, 0.5f)), 0, &ground_shape);
     bmf_phys_body_set_transform(w, ball, bmf_v2_make(10.0f, 0.49f), 0.0f);
     bmf_phys_step(w, 1.0f / 60.0f);
     bmf_check(t, bmf_phys_contact_count(w) == 1, __FILE__, __LINE__, "touching the second ground");
@@ -144,8 +144,8 @@ static void test_phys_contact_sensors_and_rules(bmf_test* t) {
     // A joint without collide_connected keeps its bodies apart in the contact table; with it, they touch.
     w = world_test_init(&world_test_a);
     bmf_handle sa, sb;
-    bmf_handle body_a = contact_test_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(0.0f, 0.0f), bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.5f), 0, &sa);
-    bmf_handle body_b = contact_test_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(0.9f, 0.0f), bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.5f), 0, &sb);
+    bmf_handle body_a = contact_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(0.0f, 0.0f), bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.5f), 0, &sa);
+    bmf_handle body_b = contact_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(0.9f, 0.0f), bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.5f), 0, &sb);
     bmf_phys_joint_desc jd;
     bmf_memset(&jd, 0, sizeof jd);
     jd.type = BMF_PHYS_JOINT_REVOLUTE;
@@ -163,8 +163,8 @@ static void test_phys_contact_sensors_and_rules(bmf_test* t) {
     // Two sensors never pair.
     w = world_test_init(&world_test_a);
     bmf_handle s1, s2;
-    contact_test_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(0.0f, 0.0f), bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 1.0f), 1, &s1);
-    contact_test_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(0.5f, 0.0f), bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 1.0f), 1, &s2);
+    contact_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(0.0f, 0.0f), bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 1.0f), 1, &s1);
+    contact_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(0.5f, 0.0f), bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 1.0f), 1, &s2);
     bmf_phys_step(w, 1.0f / 60.0f);
     bmf_check(t, w->contact_count == 0 && bmf_phys_event_count(w) == 0, __FILE__, __LINE__, "two sensors: nothing");
 }
@@ -179,8 +179,8 @@ static void test_phys_contact_overflow(bmf_test* t) {
     bmf_phys_init(&small.phys.world, sizeof small.phys, &d);
     bmf_phys_world* w = &small.phys.world;
     bmf_handle shape;
-    contact_test_body(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, -1.0f), bmf_phys_geometry_polygon(bmf_phys_polygon_make_box(10.0f, 1.0f)), 0, &shape);
-    for (i32 i = 0; i < 4; i++) contact_test_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make((f32)i * 2.0f, 0.49f), bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.5f), 0, &shape);
+    contact_test_body(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), bmf_phys_geometry_polygon(bmf_phys_polygon_make_box(10.0f, 1.0f)), 0, &shape);
+    for (i32 i = 0; i < 4; i++) contact_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make((f32)i * 2.0f, 0.49f), bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.5f), 0, &shape);
     bmf_phys_step(w, 1.0f / 60.0f);
     bmf_check(t, w->contact_count == 2 && w->contacts_dropped == 2 && bmf_phys_event_count(w) == 2, __FILE__, __LINE__, "2 kept, 2 dropped, 2 begin events");
     bmf_phys_event e0 = bmf_phys_event_at(w, 0), e1 = bmf_phys_event_at(w, 1);

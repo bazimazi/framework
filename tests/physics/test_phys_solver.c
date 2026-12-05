@@ -37,9 +37,9 @@ static bmf_handle solver_test_box(bmf_phys_world* w, bmf_phys_body_type type, bm
 // ---------------------------------------------------------------- physics.solver.box_stack
 static void test_phys_solver_box_stack(bmf_test* t) {
     bmf_phys_world* w = solver_test_init();
-    solver_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, -1.0f), 0.0f, 20.0f, 1.0f, 0.6f, 0.0f);
+    solver_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), 0.0f, 20.0f, 1.0f, 0.6f, 0.0f);
     bmf_handle boxes[10];
-    for (i32 i = 0; i < 10; i++) boxes[i] = solver_test_box(w, BMF_PHYS_DYNAMIC, bmf_v2_make(0.0f, 0.5f + (f32)i), 0.0f, 0.5f, 0.5f, 0.6f, 0.0f);
+    for (i32 i = 0; i < 10; i++) boxes[i] = solver_test_box(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(0.0f, 0.5f + (f32)i), 0.0f, 0.5f, 0.5f, 0.6f, 0.0f);
     for (i32 tick = 0; tick < 600; tick++) bmf_phys_step(w, 1.0f / 60.0f);
     f32 worst_x = 0.0f, worst_y = 0.0f, worst_angle = 0.0f, worst_speed = 0.0f;
     for (i32 i = 0; i < 10; i++) {
@@ -59,9 +59,9 @@ static void test_phys_solver_box_stack(bmf_test* t) {
 static void test_phys_solver_circle_pile(bmf_test* t) {
     bmf_phys_world* w = solver_test_init();
     // A container 30 m wide: floor and two walls.
-    solver_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, -1.0f), 0.0f, 16.0f, 1.0f, 0.6f, 0.0f);
-    solver_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(-16.0f, 20.0f), 0.0f, 1.0f, 21.0f, 0.6f, 0.0f);
-    solver_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(16.0f, 20.0f), 0.0f, 1.0f, 21.0f, 0.6f, 0.0f);
+    solver_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), 0.0f, 16.0f, 1.0f, 0.6f, 0.0f);
+    solver_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(-16.0f, 20.0f), 0.0f, 1.0f, 21.0f, 0.6f, 0.0f);
+    solver_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(16.0f, 20.0f), 0.0f, 1.0f, 21.0f, 0.6f, 0.0f);
     bmf_phys_body_desc bd = bmf_phys_body_desc_default();
     bmf_phys_shape_desc sd = bmf_phys_shape_desc_default();
     sd.geometry = bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.25f);
@@ -83,7 +83,7 @@ static void test_phys_solver_circle_pile(bmf_test* t) {
     f32 fastest = 0.0f, highest = 0.0f;
     for (i32 i = 0; i < bmf_phys_body_count(w); i++) {
         bmf_handle b = bmf_phys_body_at(w, i);
-        if (bmf_phys_body_type_of(w, b) != BMF_PHYS_DYNAMIC) continue;
+        if (bmf_phys_body_type_of(w, b) != BMF_PHYS_BODY_DYNAMIC) continue;
         bmf_v2 p = bmf_phys_body_position(w, b);
         bmf_v2 v = bmf_phys_body_velocity(w, b);
         if (!(p.x == p.x) || !(v.x == v.x)) nonfinite++;
@@ -102,7 +102,7 @@ static void test_phys_solver_circle_pile(bmf_test* t) {
 // ---------------------------------------------------------------- physics.solver.restitution
 static void test_phys_solver_restitution(bmf_test* t) {
     bmf_phys_world* w = solver_test_init();
-    solver_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, -1.0f), 0.0f, 5.0f, 1.0f, 0.6f, 1.0f);
+    solver_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), 0.0f, 5.0f, 1.0f, 0.6f, 1.0f);
     bmf_phys_body_desc bd = bmf_phys_body_desc_default();
     bd.position = bmf_v2_make(0.0f, 5.0f);
     bmf_handle ball = bmf_phys_body_create(w, &bd);
@@ -137,7 +137,7 @@ static void test_phys_solver_restitution(bmf_test* t) {
 // bounces at about 5 m/s: the step-end restitution, not the in-substep bounce.
 static void test_phys_solver_restitution_touching(bmf_test* t) {
     bmf_phys_world* w = solver_test_init();
-    solver_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, -1.0f), 0.0f, 5.0f, 1.0f, 0.6f, 0.0f);
+    solver_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), 0.0f, 5.0f, 1.0f, 0.6f, 0.0f);
     bmf_phys_body_desc bd = bmf_phys_body_desc_default();
     bd.position = bmf_v2_make(0.0f, 0.5f);
     bmf_handle ball = bmf_phys_body_create(w, &bd);
@@ -162,8 +162,8 @@ static void test_phys_solver_restitution_touching(bmf_test* t) {
 // depth is about 9e-5 m (3.5e-4 m at the dynamic-pair stiffness).
 static void test_phys_solver_push_out(bmf_test* t) {
     bmf_phys_world* w = solver_test_init();
-    solver_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, -1.0f), 0.0f, 20.0f, 1.0f, 0.6f, 0.0f);
-    bmf_handle box = solver_test_box(w, BMF_PHYS_DYNAMIC, bmf_v2_make(0.0f, 0.0f), 0.0f, 0.5f, 0.5f, 0.6f, 0.0f);
+    solver_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), 0.0f, 20.0f, 1.0f, 0.6f, 0.0f);
+    bmf_handle box = solver_test_box(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(0.0f, 0.0f), 0.0f, 0.5f, 0.5f, 0.6f, 0.0f);
     f32 fastest = 0.0f, previous_y = 0.0f;   // the rise per step: relax removes the push velocity
     for (i32 tick = 0; tick < 120; tick++) {
         bmf_phys_step(w, 1.0f / 60.0f);
@@ -186,8 +186,8 @@ static f32 solver_test_slope_speed(f32 theta, f32 seconds) {
     bmf_phys_world* w = solver_test_init();
     bmf_rot r = bmf_rot_from_angle(theta);
     bmf_v2 up = bmf_v2_make(-r.s, r.c);   // the slope's surface normal
-    solver_test_box(w, BMF_PHYS_STATIC, bmf_v2_scale(up, -1.0f), theta, 30.0f, 1.0f, 0.5f, 0.0f);
-    bmf_handle box = solver_test_box(w, BMF_PHYS_DYNAMIC, bmf_v2_scale(up, 0.25f), theta, 0.5f, 0.25f, 0.5f, 0.0f);
+    solver_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_scale(up, -1.0f), theta, 30.0f, 1.0f, 0.5f, 0.0f);
+    bmf_handle box = solver_test_box(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_scale(up, 0.25f), theta, 0.5f, 0.25f, 0.5f, 0.0f);
     i32 ticks = (i32)(seconds * 60.0f + 0.5f);
     for (i32 tick = 0; tick < ticks; tick++) bmf_phys_step(w, 1.0f / 60.0f);
     return bmf_v2_length(bmf_phys_body_velocity(w, box));
@@ -210,13 +210,103 @@ static void test_phys_solver_deterministic(bmf_test* t) {
     u64 hashes[2];
     for (i32 run = 0; run < 2; run++) {
         bmf_phys_world* w = solver_test_init();
-        solver_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, -1.0f), 0.0f, 10.0f, 1.0f, 0.6f, 0.0f);
-        for (i32 i = 0; i < 40; i++) solver_test_box(w, BMF_PHYS_DYNAMIC, bmf_v2_make((f32)(i % 5) * 1.1f - 2.0f, 1.0f + (f32)(i / 5) * 1.2f), 0.1f * (f32)i, 0.4f, 0.3f, 0.6f, 0.2f);
+        solver_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), 0.0f, 10.0f, 1.0f, 0.6f, 0.0f);
+        for (i32 i = 0; i < 40; i++) solver_test_box(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make((f32)(i % 5) * 1.1f - 2.0f, 1.0f + (f32)(i / 5) * 1.2f), 0.1f * (f32)i, 0.4f, 0.3f, 0.6f, 0.2f);
         for (i32 tick = 0; tick < 240; tick++) bmf_phys_step(w, 1.0f / 60.0f);
         hashes[run] = bmf_hash(&solver_test_world, sizeof solver_test_world, 0);
     }
     char note[64];
     bmf_fmt_buf(note, (i32)sizeof note, "40 tumbling boxes, 4 s: state hash %016lx", hashes[0]);
     bmf_check(t, hashes[0] == hashes[1], __FILE__, __LINE__, note);
+    bmf_test_note(t, note);
+}
+
+// ---------------------------------------------------------------- physics.solver.rolling_resistance
+// (2-06) A disc (r 0.5 m) rolling at 3 m/s on flat ground: without rolling resistance it keeps
+// rolling (> 2.95 m/s after 2 s); with rolling_resistance 0.05 it decelerates at 2/3 x 0.05 x g
+// (a solid disc: the torque c r N slows spin and speed together) and stops (under 1 cm/s by 12 s).
+// A ball on ground whose polygon shape has rolling resistance rolls bit for bit as without it
+// (ignored on polygons), a sliding box with it slides bit for bit as without it, and a spinning
+// disc in the air keeps its spin exactly.
+static void solver_test_rolling(f32 ball_resistance, f32 ground_resistance, f32* speed_2s, f32* speed_12s, f32* spin_12s) {
+    bmf_phys_world* w = solver_test_init();
+    bmf_phys_body_desc gd = bmf_phys_body_desc_default();
+    gd.type = BMF_PHYS_BODY_STATIC;
+    gd.position = bmf_v2_make(0.0f, -1.0f);
+    bmf_handle ground = bmf_phys_body_create(w, &gd);
+    bmf_phys_shape_desc sd = bmf_phys_shape_desc_default();
+    sd.geometry = bmf_phys_geometry_polygon(bmf_phys_polygon_make_box(100.0f, 1.0f));
+    sd.rolling_resistance = ground_resistance;
+    bmf_phys_shape_create(w, ground, &sd);
+    bmf_phys_body_desc bd = bmf_phys_body_desc_default();
+    bd.position = bmf_v2_make(-40.0f, 0.5f);
+    bd.velocity = bmf_v2_make(3.0f, 0.0f);
+    bd.angular_velocity = -6.0f;   // rolling: v = -w r
+    bmf_handle ball = bmf_phys_body_create(w, &bd);
+    sd = bmf_phys_shape_desc_default();
+    sd.geometry = bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.5f);
+    sd.rolling_resistance = ball_resistance;
+    bmf_phys_shape_create(w, ball, &sd);
+    for (i32 tick = 0; tick < 720; tick++) {
+        bmf_phys_step(w, 1.0f / 60.0f);
+        if (tick == 119) *speed_2s = bmf_phys_body_velocity(w, ball).x;
+    }
+    *speed_12s = bmf_phys_body_velocity(w, ball).x;
+    *spin_12s = bmf_phys_body_angular_velocity(w, ball);
+}
+
+static u64 solver_test_rolling_box(f32 resistance) {
+    bmf_phys_world* w = solver_test_init();
+    solver_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), 0.0f, 50.0f, 1.0f, 0.6f, 0.0f);
+    bmf_phys_body_desc bd = bmf_phys_body_desc_default();
+    bd.position = bmf_v2_make(0.0f, 0.25f);
+    bd.velocity = bmf_v2_make(4.0f, 0.0f);
+    bmf_handle box = bmf_phys_body_create(w, &bd);
+    bmf_phys_shape_desc sd = bmf_phys_shape_desc_default();
+    sd.geometry = bmf_phys_geometry_polygon(bmf_phys_polygon_make_box(0.5f, 0.25f));
+    sd.friction = 0.3f;
+    sd.rolling_resistance = resistance;
+    bmf_phys_shape_create(w, box, &sd);
+    for (i32 tick = 0; tick < 120; tick++) bmf_phys_step(w, 1.0f / 60.0f);
+    // The material differs (it is stored); hash the motion only.
+    bmf_phys_transform x = bmf_phys_body_transform(w, box);
+    bmf_v2 v = bmf_phys_body_velocity(w, box);
+    f32 motion[5] = { x.position.x, x.position.y, x.rotation.s, v.x, v.y };
+    return bmf_hash(motion, (i64)sizeof motion, 0);
+}
+
+static void test_phys_solver_rolling_resistance(bmf_test* t) {
+    f32 free_2s = 0.0f, free_12s = 0.0f, free_spin = 0.0f;
+    f32 braked_2s = 0.0f, braked_12s = 0.0f, braked_spin = 0.0f;
+    f32 polygon_2s = 0.0f, polygon_12s = 0.0f, polygon_spin = 0.0f;
+    solver_test_rolling(0.0f, 0.0f, &free_2s, &free_12s, &free_spin);
+    solver_test_rolling(0.05f, 0.0f, &braked_2s, &braked_12s, &braked_spin);
+    solver_test_rolling(0.0f, 1.0f, &polygon_2s, &polygon_12s, &polygon_spin);
+    f32 expected_2s = 3.0f - 2.0f / 3.0f * 0.05f * 10.0f * 2.0f;   // g = 10
+    u64 box_plain = solver_test_rolling_box(0.0f), box_resisting = solver_test_rolling_box(0.5f);
+    // A spinning disc in the air (no contact): the spin is untouched.
+    bmf_phys_world* w = solver_test_init();
+    bmf_phys_set_gravity(w, bmf_v2_make(0.0f, 0.0f));
+    bmf_phys_body_desc bd = bmf_phys_body_desc_default();
+    bd.angular_velocity = 7.0f;
+    bmf_handle spinner = bmf_phys_body_create(w, &bd);
+    bmf_phys_shape_desc sd = bmf_phys_shape_desc_default();
+    sd.geometry = bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.5f);
+    sd.rolling_resistance = 1.0f;
+    bmf_handle spinner_shape = bmf_phys_shape_create(w, spinner, &sd);
+    for (i32 tick = 0; tick < 60; tick++) bmf_phys_step(w, 1.0f / 60.0f);
+    f32 air_spin = bmf_phys_body_angular_velocity(w, spinner);
+    f32 stored = bmf_phys_shape_get(w, spinner_shape).rolling_resistance;
+    char note[400];
+    bmf_fmt_buf(note, (i32)sizeof note, "free: %f m/s at 2 s, %f at 12 s; rolling_resistance 0.05: %f at 2 s (expected %f), %f at 12 s (spin %f); "
+                "ground polygon with 1.0: %f at 12 s; sliding box %s; spin in the air %f (7), stored %f",
+                (f64)free_2s, (f64)free_12s, (f64)braked_2s, (f64)expected_2s, (f64)braked_12s, (f64)braked_spin, (f64)polygon_12s,
+                box_plain == box_resisting ? "same" : "differs", (f64)air_spin, (f64)stored);
+    bmf_check(t, free_2s > 2.95f && free_12s > 2.9f, __FILE__, __LINE__, note);
+    bmf_check(t, bmf_fabsf(braked_2s - expected_2s) < 0.05f * expected_2s, __FILE__, __LINE__, note);
+    bmf_check(t, bmf_fabsf(braked_12s) < 0.01f && bmf_fabsf(braked_spin) < 0.02f, __FILE__, __LINE__, note);
+    bmf_check(t, polygon_2s == free_2s && polygon_12s == free_12s && polygon_spin == free_spin, __FILE__, __LINE__, note);
+    bmf_check(t, box_plain == box_resisting, __FILE__, __LINE__, note);
+    bmf_check(t, air_spin == 7.0f && stored == 1.0f, __FILE__, __LINE__, note);
     bmf_test_note(t, note);
 }

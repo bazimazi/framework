@@ -567,3 +567,39 @@ i32 bmf_platform_cpu_count(void) {
 }
 
 b32 bmf_platform_is_main_thread(void) { return GetCurrentThreadId() == win32_core.main_thread_id; }
+
+// ---------------------------------------------------------------- the save store (task 1B-51)
+static b32 win32_store_path(const char* key, char* out, i32 capacity, b32 create_dir) {
+    i32 n = bmf_platform_exe_dir(out, capacity - 16);
+    if (n <= 0) return 0;
+    i32 used = n + bmf_fmt_buf(out + n, capacity - n, "save");
+    if (create_dir) bmf_platform_dir_create(out);
+    return bmf_fmt_buf(out + used, capacity - used, "/%s.sav", key) < capacity - used;
+}
+
+i32 bmf_platform_store_read(const char* key, void* out, i32 capacity) {
+    char path[BMF_PLATFORM_PATH_MAX];
+    if (!win32_store_path(key, path, (i32)sizeof path, 0)) return 0;
+    bmf_file_map map;
+    if (bmf_platform_file_map(path, &map) != BMF_OK) return 0;
+    i64 size = map.size;
+    if (size > capacity) { bmf_platform_file_unmap(&map); return -1; }
+    bmf_memcpy(out, map.data, size);
+    bmf_platform_file_unmap(&map);
+    return (i32)size;
+}
+
+b32 bmf_platform_store_write(const char* key, const void* data, i32 size) {
+    char path[BMF_PLATFORM_PATH_MAX];
+    if (!win32_store_path(key, path, (i32)sizeof path, 1)) return 0;
+    return bmf_platform_file_write_atomic(path, data, size) == BMF_OK;
+}
+
+// ---------------------------------------------------------------- page protection (task 2-01)
+void bmf_platform_protect(void* base, i64 size, b32 accessible) {
+    u32 old = 0;
+    b32 ok = VirtualProtect(base, (size_t)size, accessible ? WIN32_PAGE_READWRITE : WIN32_PAGE_NOACCESS, &old) != 0;
+    BMF_ASSERT(ok && "bmf_platform_protect: VirtualProtect failed");
+    (void)ok;
+}
+

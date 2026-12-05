@@ -70,7 +70,7 @@ static f32 joint_test_period(i32 mode, f32 length, f32 amplitude, f32* expected)
     b32 distance = mode == 1;
     bmf_phys_world* w = joint_test_init();
     bmf_phys_body_desc pivot_desc = bmf_phys_body_desc_default();
-    pivot_desc.type = BMF_PHYS_STATIC;
+    pivot_desc.type = BMF_PHYS_BODY_STATIC;
     bmf_handle pivot = bmf_phys_body_create(w, &pivot_desc);
     bmf_v2 start = bmf_v2_make(length * bmf_sinf(amplitude), -length * bmf_cosf(amplitude));
     bmf_handle bob = 0;
@@ -82,7 +82,7 @@ static f32 joint_test_period(i32 mode, f32 length, f32 amplitude, f32* expected)
         sd.geometry = bmf_phys_geometry_circle(bmf_v2_make(0.0f, -length), 0.05f);
         bmf_phys_shape_create(w, bob, &sd);
     } else {
-        bob = joint_test_body(w, BMF_PHYS_DYNAMIC, start, joint_test_disc(0.05f));
+        bob = joint_test_body(w, BMF_PHYS_BODY_DYNAMIC, start, joint_test_disc(0.05f));
     }
     bmf_phys_joint_desc d = joint_test_desc(w, distance ? BMF_PHYS_JOINT_DISTANCE : BMF_PHYS_JOINT_REVOLUTE, pivot, bob, bmf_v2_make(0.0f, 0.0f));
     if (distance) {
@@ -136,7 +136,7 @@ static f32 joint_test_energy(const bmf_phys_world* w) {
     f32 energy = 0.0f;
     for (i32 i = 0; i < bmf_phys_body_count(w); i++) {
         bmf_handle b = bmf_phys_body_at(w, i);
-        if (bmf_phys_body_type_of(w, b) != BMF_PHYS_DYNAMIC) continue;
+        if (bmf_phys_body_type_of(w, b) != BMF_PHYS_BODY_DYNAMIC) continue;
         bmf_phys_mass_data m = bmf_phys_body_mass(w, b);
         bmf_v2 v = bmf_phys_body_velocity(w, b);
         f32 omega = bmf_phys_body_angular_velocity(w, b);
@@ -148,13 +148,13 @@ static f32 joint_test_energy(const bmf_phys_world* w) {
 static void test_phys_joint_chain(bmf_test* t) {
     bmf_phys_world* w = joint_test_init();
     bmf_phys_body_desc ground_desc = bmf_phys_body_desc_default();
-    ground_desc.type = BMF_PHYS_STATIC;
+    ground_desc.type = BMF_PHYS_BODY_STATIC;
     ground_desc.position = bmf_v2_make(0.0f, 20.0f);
     bmf_handle previous = bmf_phys_body_create(w, &ground_desc);
     bmf_handle joints[21];
     for (i32 i = 0; i < 21; i++) {
-        bmf_handle link = i < 20 ? joint_test_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(0.25f + 0.5f * (f32)i, 20.0f), joint_test_box(0.25f, 0.0625f))
-                                 : joint_test_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(10.25f, 20.0f), joint_test_disc(0.25f));
+        bmf_handle link = i < 20 ? joint_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(0.25f + 0.5f * (f32)i, 20.0f), joint_test_box(0.25f, 0.0625f))
+                                 : joint_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(10.25f, 20.0f), joint_test_disc(0.25f));
         if (i == 20) {   // the end weight: 5 links of mass
             bmf_phys_mass_data m = bmf_phys_body_mass(w, link);
             f32 scale = 5.0f * 0.0625f / m.mass;
@@ -193,7 +193,7 @@ typedef struct joint_test_ragdoll_result { f32 worst_limit, worst_gap, fastest, 
 
 static joint_test_ragdoll_result joint_test_ragdoll(void) {
     bmf_phys_world* w = joint_test_init();
-    joint_test_body(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, -1.0f), joint_test_box(20.0f, 1.0f));
+    joint_test_body(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), joint_test_box(20.0f, 1.0f));
     struct { bmf_v2 center; f32 half_width, half_height; } parts[10] = {
         { { 0.0f, 4.0f }, 0.2f, 0.4f },      // 0 torso
         { { 0.0f, 4.62f }, 0.2f, 0.0f },     // 1 head (disc)
@@ -219,7 +219,7 @@ static joint_test_ragdoll_result joint_test_ragdoll(void) {
     };
     bmf_handle bodies[10], joints[9];
     for (i32 i = 0; i < 10; i++)
-        bodies[i] = joint_test_body(w, BMF_PHYS_DYNAMIC, parts[i].center,
+        bodies[i] = joint_test_body(w, BMF_PHYS_BODY_DYNAMIC, parts[i].center,
                                     i == 1 ? joint_test_disc(parts[i].half_width) : joint_test_box(parts[i].half_width, parts[i].half_height));
     for (i32 i = 0; i < 9; i++) {
         bmf_phys_joint_desc d = joint_test_desc(w, BMF_PHYS_JOINT_REVOLUTE, bodies[links[i].a], bodies[links[i].b], links[i].at);
@@ -266,9 +266,9 @@ static void test_phys_joint_ragdoll(bmf_test* t) {
 static f32 joint_test_motor(f32 torque, i32 ticks, f32* inertia) {
     bmf_phys_world* w = joint_test_init();
     bmf_phys_body_desc ground_desc = bmf_phys_body_desc_default();
-    ground_desc.type = BMF_PHYS_STATIC;
+    ground_desc.type = BMF_PHYS_BODY_STATIC;
     bmf_handle ground = bmf_phys_body_create(w, &ground_desc);
-    bmf_handle wheel = joint_test_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(0.0f, 0.0f), joint_test_disc(0.5f));
+    bmf_handle wheel = joint_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(0.0f, 0.0f), joint_test_disc(0.5f));
     bmf_phys_joint_desc d = joint_test_desc(w, BMF_PHYS_JOINT_REVOLUTE, ground, wheel, bmf_v2_make(0.0f, 0.0f));
     d.enable_motor = 1;
     d.motor_speed = 5.0f;
@@ -300,9 +300,9 @@ static void test_phys_joint_distance(bmf_test* t) {
     // Spring.
     bmf_phys_world* w = joint_test_init();
     bmf_phys_body_desc anchor_desc = bmf_phys_body_desc_default();
-    anchor_desc.type = BMF_PHYS_STATIC;
+    anchor_desc.type = BMF_PHYS_BODY_STATIC;
     bmf_handle anchor = bmf_phys_body_create(w, &anchor_desc);
-    bmf_handle disc = joint_test_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(0.0f, -2.0f), joint_test_disc(0.1f));
+    bmf_handle disc = joint_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(0.0f, -2.0f), joint_test_disc(0.1f));
     bmf_phys_joint_desc d = joint_test_desc(w, BMF_PHYS_JOINT_DISTANCE, anchor, disc, bmf_v2_make(0.0f, 0.0f));
     d.local_anchor_b = bmf_v2_make(0.0f, 0.0f);
     d.length = 1.5f;
@@ -325,7 +325,7 @@ static void test_phys_joint_distance(bmf_test* t) {
     // Rope.
     w = joint_test_init();
     anchor = bmf_phys_body_create(w, &anchor_desc);
-    disc = joint_test_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(1.0f, 0.0f), joint_test_disc(0.1f));
+    disc = joint_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(1.0f, 0.0f), joint_test_disc(0.1f));
     d = joint_test_desc(w, BMF_PHYS_JOINT_DISTANCE, anchor, disc, bmf_v2_make(0.0f, 0.0f));
     d.local_anchor_b = bmf_v2_make(0.0f, 0.0f);
     d.length = 1.0f;
@@ -343,7 +343,7 @@ static void test_phys_joint_distance(bmf_test* t) {
     // Rod.
     w = joint_test_init();
     anchor = bmf_phys_body_create(w, &anchor_desc);
-    disc = joint_test_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(1.0f, 0.0f), joint_test_disc(0.1f));
+    disc = joint_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(1.0f, 0.0f), joint_test_disc(0.1f));
     d = joint_test_desc(w, BMF_PHYS_JOINT_DISTANCE, anchor, disc, bmf_v2_make(0.0f, 0.0f));
     d.local_anchor_b = bmf_v2_make(0.0f, 0.0f);
     d.length = 1.0f;
@@ -371,12 +371,12 @@ static void test_phys_joint_distance(bmf_test* t) {
 static f32 joint_test_cantilever(f32 hertz) {
     bmf_phys_world* w = joint_test_init();
     bmf_phys_body_desc wall_desc = bmf_phys_body_desc_default();
-    wall_desc.type = BMF_PHYS_STATIC;
+    wall_desc.type = BMF_PHYS_BODY_STATIC;
     wall_desc.position = bmf_v2_make(0.0f, 5.0f);
     bmf_handle previous = bmf_phys_body_create(w, &wall_desc);
     bmf_handle tip = 0;
     for (i32 i = 0; i < 5; i++) {
-        tip = joint_test_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(0.5f + (f32)i, 5.0f), joint_test_box(0.5f, 0.1f));
+        tip = joint_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(0.5f + (f32)i, 5.0f), joint_test_box(0.5f, 0.1f));
         bmf_phys_joint_desc d = joint_test_desc(w, BMF_PHYS_JOINT_WELD, previous, tip, bmf_v2_make((f32)i, 5.0f));
         d.hertz = hertz;
         d.damping_ratio = 1.0f;
@@ -401,7 +401,7 @@ static void test_phys_joint_weld(bmf_test* t) {
 // by g / omega^2 = 1 cm); with max_force below its weight it cannot hold and falls.
 static bmf_v2 joint_test_mouse(f32 force_per_weight) {
     bmf_phys_world* w = joint_test_init();
-    bmf_handle box = joint_test_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(0.0f, 0.0f), joint_test_box(0.5f, 0.25f));
+    bmf_handle box = joint_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(0.0f, 0.0f), joint_test_box(0.5f, 0.25f));
     bmf_phys_joint_desc d = joint_test_desc(w, BMF_PHYS_JOINT_MOUSE, 0, box, bmf_v2_make(0.0f, 0.0f));
     d.target = bmf_v2_make(2.0f, 3.0f);
     d.hertz = 5.0f;
@@ -432,7 +432,7 @@ static void test_phys_joint_mouse(bmf_test* t) {
 static void joint_test_angular_spring(bmf_phys_joint_type type, f32 start_angle, f32* period, f32* middle) {
     bmf_phys_world* w = joint_test_init();
     bmf_phys_body_desc ground_desc = bmf_phys_body_desc_default();
-    ground_desc.type = BMF_PHYS_STATIC;
+    ground_desc.type = BMF_PHYS_BODY_STATIC;
     bmf_handle ground = bmf_phys_body_create(w, &ground_desc);
     bmf_phys_body_desc bd = bmf_phys_body_desc_default();
     bd.angle = start_angle;
@@ -471,7 +471,7 @@ static void test_phys_joint_angular_spring(bmf_test* t) {
     joint_test_angular_spring(BMF_PHYS_JOINT_WELD, 0.7f, &weld_period, &weld_middle);
     joint_test_angular_spring(BMF_PHYS_JOINT_REVOLUTE, 3.1f, &wrapped_period, &wrapped_middle);   // swings across +-pi
     bmf_phys_world* w = joint_test_init();
-    bmf_handle box = joint_test_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(0.0f, 0.0f), joint_test_box(0.5f, 0.25f));
+    bmf_handle box = joint_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(0.0f, 0.0f), joint_test_box(0.5f, 0.25f));
     bmf_phys_joint_desc d = joint_test_desc(w, BMF_PHYS_JOINT_MOUSE, 0, box, bmf_v2_make(0.0f, 0.0f));
     d.max_force = 1000.0f;
     bmf_phys_joint_create(w, &d);
@@ -485,5 +485,75 @@ static void test_phys_joint_angular_spring(bmf_test* t) {
               __FILE__, __LINE__, note);
     bmf_check(t, bmf_fabsf(revolute_middle - 0.7f) < 0.01f && bmf_fabsf(weld_middle - 0.7f) < 0.01f, __FILE__, __LINE__, note);
     bmf_check(t, spin > 0.0f && spin < 9.0f, __FILE__, __LINE__, note);
+    bmf_test_note(t, note);
+}
+
+// ---------------------------------------------------------------- physics.joint.world_anchors
+// (2-06) bmf_phys_joint_world_anchors equals the bodies' transforms applied to the local anchors
+// while a rope and a revolute pendulum swing (a mouse joint without body_a: its target), and
+// bmf_phys_overlap_joints picks the joint whose link passes near a point: nearest first, the
+// total count past the capacity, nothing beyond the radius, and a destroyed (cut) joint is gone.
+static void test_phys_joint_world_anchors(bmf_test* t) {
+    bmf_phys_world* w = joint_test_init();
+    bmf_phys_body_desc ground_desc = bmf_phys_body_desc_default();
+    ground_desc.type = BMF_PHYS_BODY_STATIC;
+    ground_desc.position = bmf_v2_make(0.0f, 10.0f);
+    bmf_handle ground = bmf_phys_body_create(w, &ground_desc);
+    bmf_handle crate = joint_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(3.0f, 6.0f), joint_test_box(0.5f, 0.5f));
+    bmf_handle bob = joint_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(-8.0f, 10.0f), joint_test_disc(0.3f));
+    bmf_handle puck = joint_test_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(20.0f, 0.0f), joint_test_disc(0.3f));
+    bmf_phys_joint_desc rope = joint_test_desc(w, BMF_PHYS_JOINT_DISTANCE, ground, crate, bmf_v2_make(0.0f, 10.0f));
+    rope.local_anchor_b = bmf_v2_make(0.0f, 0.5f);   // the crate's top
+    rope.length = 5.0f;
+    rope.enable_limit = 1;
+    rope.max_length = 5.0f;
+    bmf_handle rope_joint = bmf_phys_joint_create(w, &rope);
+    bmf_phys_joint_desc swing = joint_test_desc(w, BMF_PHYS_JOINT_REVOLUTE, ground, bob, bmf_v2_make(-5.0f, 10.0f));
+    bmf_handle pendulum = bmf_phys_joint_create(w, &swing);
+    bmf_phys_joint_desc drag = joint_test_desc(w, BMF_PHYS_JOINT_MOUSE, 0, puck, bmf_v2_make(20.0f, 0.0f));
+    drag.target = bmf_v2_make(21.0f, 1.0f);
+    drag.max_force = 50.0f;
+    drag.hertz = 5.0f;
+    drag.damping_ratio = 0.7f;
+    bmf_handle mouse = bmf_phys_joint_create(w, &drag);
+    f32 worst = 0.0f;
+    for (i32 tick = 0; tick < 90; tick++) {
+        bmf_phys_step(w, 1.0f / 60.0f);
+        bmf_handle joints[3] = { rope_joint, pendulum, mouse };
+        for (i32 k = 0; k < 3; k++) {
+            bmf_phys_joint_desc d = bmf_phys_joint_get(w, joints[k]);
+            bmf_v2 a, b;
+            bmf_phys_joint_world_anchors(w, joints[k], &a, &b);
+            bmf_v2 ea = d.body_a ? bmf_phys_transform_point(bmf_phys_body_transform(w, d.body_a), d.local_anchor_a) : d.target;
+            bmf_v2 eb = bmf_phys_transform_point(bmf_phys_body_transform(w, d.body_b), d.local_anchor_b);
+            worst = bmf_fmaxf(worst, bmf_fmaxf(bmf_v2_length(bmf_v2_sub(a, ea)), bmf_v2_length(bmf_v2_sub(b, eb))));
+        }
+    }
+    // Picking: the rope's middle, a point far away, then near the rope's top anchor (0, 10): the
+    // pendulum's link (pivot (-5, 10), 3 m, swinging left of x = -2) is 2.1..5.1 m away, second.
+    bmf_v2 ra, rb;
+    bmf_phys_joint_world_anchors(w, rope_joint, &ra, &rb);
+    bmf_v2 rope_middle = bmf_v2_scale(bmf_v2_add(ra, rb), 0.5f);
+    bmf_handle hits[4] = { 0, 0, 0, 0 };
+    i32 on_rope = bmf_phys_overlap_joints(w, rope_middle, 0.1f, hits, 4);
+    bmf_handle rope_hit = hits[0];
+    i32 far = bmf_phys_overlap_joints(w, bmf_v2_make(-30.0f, -30.0f), 0.5f, hits, 4);
+    bmf_v2 near_rope = bmf_v2_add(ra, bmf_v2_make(0.1f, 0.0f));
+    i32 both = bmf_phys_overlap_joints(w, near_rope, 6.0f, hits, 4);
+    bmf_handle first = hits[0], second = hits[1];
+    bmf_handle one[1] = { 0 };
+    i32 truncated = bmf_phys_overlap_joints(w, near_rope, 6.0f, one, 1);
+    i32 counted = bmf_phys_overlap_joints(w, near_rope, 6.0f, 0, 0);
+    bmf_phys_joint_destroy(w, rope_joint);
+    i32 after_cut = bmf_phys_overlap_joints(w, rope_middle, 0.1f, hits, 4);
+    char note[400];
+    bmf_fmt_buf(note, (i32)sizeof note, "anchors within %f m of the transforms over 90 ticks; rope middle: %i hit(s) (%s); far: %i; "
+                "near the rope's top, radius 6: %i (first %s, second %s), capacity 1: %i kept %s, capacity 0: %i; after the cut: %i",
+                (f64)worst, on_rope, rope_hit == rope_joint ? "the rope" : "wrong", far, both, first == rope_joint ? "rope" : "other",
+                second == pendulum ? "pendulum" : "other", truncated, one[0] == rope_joint ? "the rope" : "wrong", counted, after_cut);
+    bmf_check(t, worst == 0.0f, __FILE__, __LINE__, note);
+    bmf_check(t, on_rope == 1 && rope_hit == rope_joint && far == 0, __FILE__, __LINE__, note);
+    bmf_check(t, both == 2 && first == rope_joint && second == pendulum && truncated == both && one[0] == rope_joint && counted == both, __FILE__, __LINE__, note);
+    bmf_check(t, after_cut == 0, __FILE__, __LINE__, note);
     bmf_test_note(t, note);
 }

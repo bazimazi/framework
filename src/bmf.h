@@ -22,19 +22,28 @@
 //   BMF_ASSERTs, checked in debug builds.
 // - Structs up to 16 bytes are passed by value, larger ones by const pointer.
 // - Counts and indices are i32; handles, bit sets and hashes are u32/u64 (D-15).
+// - Compatibility (API version 1): the API is what API.md and its module files show; declarations
+//   marked "Engine side" are not API. Structs named *_desc may gain fields at their end (zero keeps
+//   the earlier behavior): fill them with designated initializers ({ .field = x }, { 0 }) or their
+//   _default() constructor, never positionally (`build test` checks every game). Every other
+//   struct has a fixed layout. A breaking change bumps BMF_API_VERSION, with a migration note.
 #ifndef BMF_H
 #define BMF_H
 
 #include <stddef.h>   // offsetof, size_t (compiler-provided freestanding header, D-02)
 
-// Version of the public API a game was compiled against (bmf_game_desc.api_version). Bumped on
-// every breaking change to this header (R7); frozen at 1 at the end of Phase 2.
-#define BMF_API_VERSION 0
+// Version of the public API a game was compiled against (bmf_game_desc.api_version; the runtime
+// refuses a game built against another). 1 since the Phase 2 freeze; additive changes keep it (R7).
+#define BMF_API_VERSION 1
 
 // ================================================================================================
 // Types, platform macros, asserts (SPEC §5.1, D-15)
 // ================================================================================================
 // ---------------------------------------------------------------- types (SPEC §5.1)
+// No C runtime: struct copies, `= { 0 }` and large initializers may compile to memcpy, memset,
+// memmove or memcmp calls, which bmf defines on every target, so games may rely on them; no
+// other libc function exists. Varargs wrappers use __builtin_va_list / __builtin_va_start /
+// __builtin_va_end with bmf_fmt_va (no stdarg.h).
 typedef signed char        i8;
 typedef short              i16;
 typedef int                i32;
@@ -132,6 +141,7 @@ BMF_STATIC_ASSERT(sizeof(f32) == 4 && sizeof(f64) == 8, "float types");
 void bmf_platform_fatal(const char* file, i32 line, const char* kind, const char* what);
 
 // Reports a failed assert and stops the process (called by BMF_ASSERT). Never returns. Any thread.
+// O(1) plus writing the report.
 static inline __attribute__((noreturn, noinline, cold)) void bmf_assert_fail(const char* file, i32 line, const char* expr) {
     bmf_platform_fatal(file, line, "assert", expr);
     __builtin_trap();
@@ -139,7 +149,7 @@ static inline __attribute__((noreturn, noinline, cold)) void bmf_assert_fail(con
 
 // Reports an unrecoverable runtime error (corrupt data, out of memory: not programmer errors,
 // which are BMF_ASSERTs) and stops the process, in debug and release. Never returns. Any thread.
-// The crash report carries the return address instead of a file and line.
+// The crash report carries the return address instead of a file and line. O(1) plus the report.
 static inline __attribute__((noreturn, noinline, cold)) void bmf_panic(const char* message) {
     bmf_platform_fatal("?", 0, "panic", message);
     __builtin_trap();
@@ -179,7 +189,7 @@ typedef struct bmf_arena {
 // is exhausted (a memory budget error, D-39). O(1) plus commit cost on growth.
 void* bmf_arena_push_aligned(bmf_arena* a, i64 size, i64 align);
 
-// bmf_arena_push_aligned with 16-byte alignment (SPEC §5.2 default).
+// bmf_arena_push_aligned with 16-byte alignment (the default). O(1) plus commit cost on growth.
 void* bmf_arena_push(bmf_arena* a, i64 size);
 
 // Like bmf_arena_push_aligned, but zero-filled. O(size).
@@ -191,14 +201,14 @@ i64 bmf_arena_mark(const bmf_arena* a);
 // Frees everything pushed after `mark`. O(1) (O(popped bytes) in debug for the 0xDD fill).
 void bmf_arena_pop_to(bmf_arena* a, i64 mark);
 
-// Frees everything. Keeps memory committed.
+// Frees everything. Keeps memory committed. O(1) (O(used bytes) in debug for the 0xDD fill).
 void bmf_arena_reset(bmf_arena* a);
 
 // ---------------------------------------------------------------- scratch arenas
 // Two scratch arenas so a function can use scratch memory while its caller holds the other one:
 // pass the arena your caller gave you as `conflict` and you get the other. Always pair
 // bmf_scratch_begin with bmf_scratch_end.
-// Limit: main thread only until the job system (1B-12) gives workers their own pair.
+// Main thread only (job workers have no scratch arenas).
 typedef struct bmf_scratch {
     bmf_arena* arena;
     i64 mark;
@@ -214,15 +224,22 @@ void bmf_scratch_end(bmf_scratch s);
 
 // ---------------------------------------------------------------- memory budget (D-16, D-39)
 // Arena sizes a game asks for (bmf_game_desc.memory), in bytes; 0 = the default. The engine
-// reserves them at startup; running past one is a fatal memory-budget error.
+// reserves them at startup; running past one is a fatal memory-budget error naming the arena.
+// The same sizes on every target. On the web a reservation costs real memory (wasm memory has no
+// holes), so ask for what the game uses: the protocol's `mem` shows each arena's high water. The
+// engine's own arenas in `mem` (game_state's address range, replay.*) are not in this budget and
+// commit only what they use; the engine does not use the game's scratch arenas.
 typedef struct bmf_memory_desc {
-    i64 permanent;   // default 64 MiB
-    i64 level;       // default 64 MiB
-    i64 frame;       // default 32 MiB
-    i64 scratch;     // each of the two; default 16 MiB
+    i64 permanent;   // default 8 MiB
+    i64 level;       // default 16 MiB
+    i64 frame;       // default 12 MiB (draw2d takes 56 bytes per instance of its capacity every
+                     // frame, 3.7 MiB for the default 65 536, plus up to 64 bytes per instance drawn while it sorts)
+    i64 scratch;     // each of the two; default 4 MiB
+    i32 max_draw_instances;   // shapes, glyph strokes and sprites per frame; default 65 536 (task 2-05).
+                              // Past it submits are dropped; size `frame` to about 120 bytes per instance
 } bmf_memory_desc;
 
-// ---------------------------------------------------------------- pool (pointer-free, D-21)
+// ---------------------------------------------------------------- pool (pointer-free)
 // Fixed-capacity slot allocator with generational handles. It allocates slot indices only: the
 // caller keeps item data in its own arrays indexed by slot index. All state is in `bmf_pool` plus
 // one caller-owned `bmf_pool_slot[capacity]` array, so a pool can live inside the game state block.
@@ -274,7 +291,7 @@ bmf_handle bmf_pool_handle_of(const bmf_pool_slot* slots, i32 slot);
 // Every function in this section returns bit-identical results on every target (x64 SSE, wasm32, arm64)
 // and at every optimization level. They use only IEEE basic operations (+ - * / sqrt), the
 // exact rounding instructions (floor/ceil/trunc), compares and integer arithmetic. Transcendental
-// functions compute in f64 and round to f32 once at the end. All are allowed in `tick`.
+// functions compute in f64 and round to f32 once at the end. All are O(1) and allowed in `tick`.
 //
 // Accuracy: every transcendental function is faithfully rounded (max error < 1 ULP); sqrt, floor,
 // ceil, round, trunc, fabs, fmin, fmax and fmod are exact.
@@ -779,6 +796,7 @@ static inline bmf_u32x4 bmf_u32x4_load_unaligned(const u32* p) {
 static inline void bmf_u32x4_store_unaligned(u32* p, bmf_u32x4 v) { __builtin_memcpy(p, &v, sizeof v); }
 
 // ---------------------------------------------------------------- bit casts (no conversion)
+// The same 128 bits as another lane type (no value conversion).
 static inline bmf_i32x4 bmf_f32x4_as_i32x4(bmf_f32x4 v) { return (bmf_i32x4)v; }
 static inline bmf_f32x4 bmf_i32x4_as_f32x4(bmf_i32x4 v) { return (bmf_f32x4)v; }
 static inline bmf_u32x4 bmf_i32x4_as_u32x4(bmf_i32x4 v) { return (bmf_u32x4)v; }
@@ -806,7 +824,7 @@ static inline bmf_f32x4 bmf_f32x4_abs(bmf_f32x4 v) { return (bmf_f32x4)((bmf_i32
 // Correctly rounded IEEE square root per lane (sqrtps / f32x4.sqrt).
 static inline bmf_f32x4 bmf_f32x4_sqrt(bmf_f32x4 v) { return __builtin_elementwise_sqrt(v); }
 
-// ---------------------------------------------------------------- reductions (fixed order, D-37 rule 13)
+// ---------------------------------------------------------------- reductions (fixed order)
 // ((x + y) + z) + w: the same order as the scalar loop over the 4 lanes.
 static inline f32 bmf_f32x4_sum(bmf_f32x4 v) { return ((v.x + v.y) + v.z) + v.w; }
 // True if any lane of a comparison mask is set.
@@ -815,8 +833,8 @@ static inline b32 bmf_i32x4_any(bmf_i32x4 mask) { return (mask.x | mask.y | mask
 // ================================================================================================
 // Hashing (SPEC §5.4)
 // ================================================================================================
-// 64-bit hash (one-shot and streaming), CRC-32 and Adler-32. Deterministic on every target (the
-// same bits everywhere), allowed in tick, any thread. The bmf hash is an own 4-lane design (see
+// 64-bit hash, one-shot and streaming. Deterministic on every target (the same bits everywhere),
+// allowed in tick, any thread. The bmf hash is an own 4-lane design (see
 // src/base/README.md), not cryptographic; one-shot and streaming give identical results.
 
 typedef struct bmf_hasher {
@@ -834,11 +852,10 @@ void bmf_hasher_update(bmf_hasher* h, const void* data, i64 len); // O(len)
 u64  bmf_hasher_final(const bmf_hasher* h);                       // O(1); does not modify h
 u64  bmf_hash(const void* data, i64 len, u64 seed);               // O(len)
 
-// CRC-32 (IEEE 802.3, reflected polynomial 0xEDB88320), as used by PNG and zlib.
-// Start with crc = 0 and pass the previous result to continue. O(len).
+// Engine side (PNG and zlib checksums; games hash with bmf_hash; left out of API.md). CRC-32 (IEEE
+// 802.3, reflected polynomial 0xEDB88320): start with crc = 0 and pass the previous result to
+// continue. Adler-32 (RFC 1950): start with adler = 1. O(len) each.
 u32 bmf_crc32(u32 crc, const void* data, i64 len);
-
-// Adler-32 (RFC 1950), as used by zlib. Start with adler = 1. O(len).
 u32 bmf_adler32(u32 adler, const void* data, i64 len);
 
 // ================================================================================================
@@ -921,10 +938,18 @@ static inline f32 bmf_rng_normal(bmf_rng* r) {
 // n <= 32 uses insertion sort. O(n * passes), passes <= 4.
 void bmf_sort_u32(u32* keys, u32* payload, i32 n, u32* keys_tmp, u32* payload_tmp);
 
-// As bmf_sort_u32 for u64 keys. passes <= 8.
+// As bmf_sort_u32 for u64 keys. O(n * passes), passes <= 8.
 void bmf_sort_u64(u64* keys, u32* payload, i32 n, u64* keys_tmp, u32* payload_tmp);
 
-// Stable insertion sorts (any n; O(n^2)). Exposed for small arrays and as the test reference.
+// Engine side (left out of API.md; task 2-06): bmf_sort_u64 with a pre-pass that finds the digits
+// where keys differ (an OR over k ^ keys[0]) and histograms and scatters only those. Same contract
+// and the same result, bit for bit. Faster when most digits are shared (draw2d keys: layer,
+// pipeline, clip and texture bits mostly equal), slower when few are (broadphase cell and pair
+// keys): each caller picks by measurement. O(n * (1 + varying digits)).
+void bmf_sort_u64_varying_digits(u64* keys, u32* payload, i32 n, u64* keys_tmp, u32* payload_tmp);
+
+// Engine side (left out of API.md; the radix sorts above use insertion sort below 33 keys): stable
+// insertion sorts for any n, O(n^2); the tests' reference.
 void bmf_insertion_sort_u32(u32* keys, u32* payload, i32 n);
 void bmf_insertion_sort_u64(u64* keys, u32* payload, i32 n);
 
@@ -1007,6 +1032,7 @@ i32 bmf_fmt_va(char* buf, i32 capacity, const char* fmt, __builtin_va_list args)
 // The text lives as long as the arena allocation. O(output length).
 bmf_str bmf_fmt_arena(bmf_arena* arena, const char* fmt, ...);
 
+// Engine side (left out of API.md; games print floats with bmf_fmt_buf's %f, the same text).
 // Shortest round-trip text of an f32 into buf (at most 22 bytes, e.g. "-100000000000000000000",
 // plus NUL: capacity >= 23 never truncates). Returns the length. NaN prints "nan", infinities
 // "inf" / "-inf". O(1).
@@ -1014,7 +1040,7 @@ i32 bmf_f32_to_text(f32 x, char* buf, i32 capacity);
 
 // ---------------------------------------------------------------- parsing
 // The whole string must be the number: no surrounding whitespace (trim first), no trailing
-// characters. On error *out is unchanged unless stated.
+// characters. On error *out is unchanged unless stated. O(s.len).
 // Integers: optional + or -, decimal digits. BMF_ERR_RANGE when the value does not fit.
 bmf_err bmf_parse_i32(bmf_str s, i32* out);
 bmf_err bmf_parse_i64(bmf_str s, i64* out);
@@ -1028,9 +1054,8 @@ bmf_err bmf_parse_f32(bmf_str s, f32* out);
 // Keys (SPEC §10)
 // ================================================================================================
 // Physical key positions, named after the US layout (like the web `KeyboardEvent.code`): BMF_KEY_Q
-// is the key left of W whatever the layout prints on it. Text input comes separately as
-// BMF_EVENT_TEXT. Every key is a binding
-// for input actions (bmf_action.bindings).
+// is the key left of W whatever the layout prints on it. Text input comes separately
+// (bmf_input.text). Every key is a binding for input actions (bmf_action.bindings).
 typedef enum bmf_key {
     BMF_KEY_NONE = 0,
     BMF_KEY_A, BMF_KEY_B, BMF_KEY_C, BMF_KEY_D, BMF_KEY_E, BMF_KEY_F, BMF_KEY_G, BMF_KEY_H, BMF_KEY_I,
@@ -1080,6 +1105,12 @@ enum {
 static const f32 BMF_DRAW_WORLD_PIXELS_PER_METER = 64.0f;
 
 // ---------------------------------------------------------------- cameras
+// A fixed virtual canvas letterboxed into any view (e.g. a 640 x 360 UI): scale = min(view_w / 640,
+// view_h / 360) and offset = (view - 640 x 360 x scale) / 2, from in->view_width/height in tick
+// (hit tests) and from cx->view_size in draw, one function for both; draw with a SCREEN camera
+// whose pixels_per_unit is scale and position -offset / scale, and map pointer.screen with
+// bmf_camera_screen_to_world and that camera.
+
 typedef enum bmf_camera_space {
     BMF_CAMERA_WORLD = 0,    // y up, meters; `position` is the world point at the view center
     BMF_CAMERA_SCREEN = 1,   // y down, logical pixels; `position` is the point at the top-left corner
@@ -1120,12 +1151,27 @@ void bmf_draw_camera_pop(i32 layer);
 
 // ---------------------------------------------------------------- shapes
 // Every call adds one shape to the frame (O(1)), from the draw callback. Past the per-frame
-// limit (65 536 shapes and glyph strokes) shapes are dropped and counted. `layer` is 0..255.
+// limit (bmf_memory_desc.max_draw_instances shapes and glyph strokes, default 65 536) shapes are dropped and counted. `layer` is 0..255.
 // Positions, sizes and lengths are in the layer's current camera space; lengths scale with the
 // camera, and rotations are counter-clockwise on screen.
 
 // Axis-aligned or rotated filled rectangle: `center`, full `size`, `rotation` (radians, CCW).
 void bmf_draw_rect(i32 layer, bmf_v2 center, bmf_v2 size, f32 rotation, bmf_color color);
+
+// Blend of the shapes, text and sprites submitted after this call in the current frame (from
+// draw): NORMAL composites over what is below (premultiplied alpha, D-19); ADD adds light, like
+// canvas "lighter" (glows, sparks, lasers, trails). Within a layer everything NORMAL is drawn
+// before everything ADD (the blend is part of the sort key, above the texture), so additive light
+// lands on top of its layer. Every frame starts NORMAL. O(1).
+typedef enum bmf_draw_blend {
+    BMF_DRAW_BLEND_NORMAL = 0,
+    BMF_DRAW_BLEND_ADD = 1,
+} bmf_draw_blend;
+void bmf_draw_set_blend(bmf_draw_blend blend);
+
+// The frame's background (what the target is cleared to before the shapes), from draw, for this
+// frame; every frame starts with the engine's dark grey (0.06, 0.07, 0.09). O(1).
+void bmf_draw_set_clear_color(bmf_color color);
 
 // Rectangle with rounded corners; `corner_radius` is clamped by the shader to half the shorter side.
 void bmf_draw_rect_rounded(i32 layer, bmf_v2 center, bmf_v2 size, f32 rotation, f32 corner_radius, bmf_color color);
@@ -1142,7 +1188,21 @@ void bmf_draw_line(i32 layer, bmf_v2 a, bmf_v2 b, f32 thickness, bmf_color color
 // Filled triangle (any winding).
 void bmf_draw_triangle(i32 layer, bmf_v2 a, bmf_v2 b, bmf_v2 c, bmf_color color);
 
-// ---------------------------------------------------------------- text (built-in stroke font, task 1A-21)
+// Clips the shapes, text and sprites submitted to `layer` after this call (earlier ones keep
+// theirs) to `rect` (w, h >= 0): its corners are positions in the layer's current camera space,
+// mapped to pixels now and rounded outward to the pixel box around them (a rotated camera clips
+// to that box). Stays until changed, like the blend; every frame starts unclipped. Order within a
+// layer and blend: unclipped shapes first, then each clip box's shapes in the order the box was
+// first set this frame, so overlap between clip groups is not shape call order (use layers).
+// Each clip group costs a draw call. Past 255 distinct boxes per frame the call fails: the
+// layer's following shapes are dropped (counted, no assert). Put clipped content (a scrolled list)
+// on a layer of its own, and set the clip again on any overlay layer that marks its rows. O(clips this frame).
+void bmf_draw_set_clip(i32 layer, bmf_rect rect);
+
+// Shapes submitted to `layer` after this call are unclipped again. O(1).
+void bmf_draw_clear_clip(i32 layer);
+
+// ---------------------------------------------------------------- text (built-in stroke font)
 // Glyphs for ASCII 32..126 are line segments drawn as capsules, so text is sharp at every size and needs no assets. Metrics, as fractions of the font size
 // `size` (the line height): caps and ascenders 0.6875, lowercase x-height 0.5, descenders 0.1875
 // below the baseline, baseline 0.75 below the line top. Digits share one advance.
@@ -1150,6 +1210,8 @@ typedef enum bmf_text_align {
     BMF_TEXT_ALIGN_LEFT = 0,     // `position` is the left edge of every line
     BMF_TEXT_ALIGN_CENTER = 1,   // ... the center of every line
     BMF_TEXT_ALIGN_RIGHT = 2,    // ... the right edge of every line
+    BMF_TEXT_ALIGN_MIDDLE = 4,   // OR'ed in: `position` is the vertical middle from the first line's cap top to the
+                                 // last line's baseline (0.40625 x size below the top for one line), e.g. a button label
 } bmf_text_align;
 
 // The stroke width bmf_draw_text uses for stroke_width 0, as a fraction of the font size.
@@ -1177,6 +1239,45 @@ bmf_v2 bmf_text_measure(f32 size, bmf_str text);
 // the shape calls. O(text.len).
 void bmf_draw_text(i32 layer, bmf_v2 position, f32 size, f32 stroke_width, bmf_color color, bmf_text_align align, bmf_str text);
 
+// bmf_draw_text wrapped to `max_width` (> 0, camera-space length) at spaces: a line breaks before
+// the word that would cross it (a longer word stays whole on its own line), "\n" still breaks, the
+// spaces at a wrap are dropped. Lines are `line_height` x size apart (0 = 1). Advances add up, so
+// a line is as wide as bmf_text_measure says. Returns the box: (widest line, (lines - 1) x
+// line_height x size + size). bmf_text_measure_box gives the same box without drawing (allowed in
+// tick). O(text.len).
+bmf_v2 bmf_draw_text_box(i32 layer, bmf_v2 position, f32 size, f32 stroke_width, bmf_color color, bmf_text_align align, f32 max_width,
+                         f32 line_height, bmf_str text);
+bmf_v2 bmf_text_measure_box(f32 size, f32 max_width, f32 line_height, bmf_str text);
+
+// ---------------------------------------------------------------- text with fonts (assets/font/*.ttf)
+// A TrueType file in assets/font/ is baked into distance-field glyphs (sharp at any size and
+// rotation; id BMF_ASSET_FONT_<NAME>): code points 32..126 and 160..255 that the font has; other
+// code points and invalid UTF-8 bytes draw its replacement glyph. `size` is the em size (the font
+// size of other tools) in camera units. A line is the font's line height tall (ascent + descent +
+// line gap, often about 1.2 x size); kerning comes from the font. An unknown font id asserts.
+
+// The box of `text` (UTF-8) with `font` at `size`: (the widest line's advance sum with kerning,
+// line count x line height). "\n" starts a line, "\r" takes no space; bmf_draw_text_font lays out
+// with exactly these advances. Deterministic for a given pak; allowed in tick (a changed font
+// changes the result). O(text.len log glyphs).
+bmf_v2 bmf_text_measure_font(u32 font, f32 size, bmf_str text);
+
+// Draws `text` with `font`, laid out as bmf_text_measure_font says, placed like bmf_draw_text:
+// `position` is the top of the first line's box at its left edge, center or right edge per
+// `align` (| MIDDLE: the middle from the first line's cap top to the last line's baseline); upright
+// on screen, turning with the camera. One instance per glyph with ink (spaces cost nothing).
+// Glyphs batch by atlas page, so their overlap order with shapes and sprites in one layer is not
+// call order: use layers. O(text.len log glyphs).
+void bmf_draw_text_font(i32 layer, u32 font, bmf_v2 position, f32 size, bmf_color color, bmf_text_align align, bmf_str text);
+
+// bmf_draw_text_font wrapped to `max_width` (> 0) by bmf_draw_text_box's rules; lines are
+// `line_height` x the font's line height apart (0 = 1). Returns the box: (widest line, (lines - 1)
+// x that spacing + the line height). bmf_text_measure_font_box gives it without drawing (allowed
+// in tick). O(text.len log glyphs).
+bmf_v2 bmf_draw_text_font_box(i32 layer, u32 font, bmf_v2 position, f32 size, bmf_color color, bmf_text_align align, f32 max_width,
+                              f32 line_height, bmf_str text);
+bmf_v2 bmf_text_measure_font_box(u32 font, f32 size, f32 max_width, f32 line_height, bmf_str text);
+
 // ================================================================================================
 // Input: actions, bindings, the per-tick bmf_input (SPEC §10, D-24)
 // ================================================================================================
@@ -1190,7 +1291,8 @@ void bmf_draw_text(i32 layer, bmf_v2 position, f32 size, f32 stroke_width, bmf_c
 // counts: two taps within one frame give pressed, released, pressed, released on four ticks.
 //
 // Thread rule: main thread only. Not allowed in tick unless the contract says so: tick reads only
-// the bmf_input it is given (D-37 rule 8).
+// the bmf_input it is given (D-37 rule 8), which includes the view size (view_width/height);
+// bmf_ctx.view_size is draw-only.
 // ---------------------------------------------------------------- actions and bindings
 typedef enum bmf_action_type {
     BMF_ACTION_BUTTON = 0,    // digital: one bit of bmf_input.down/pressed/released
@@ -1218,6 +1320,9 @@ enum {
 enum {
     // Digital sources (BUTTON actions, or AXIS2 with a direction):
     BMF_MOUSE_LEFT = 0x100, BMF_MOUSE_RIGHT, BMF_MOUSE_MIDDLE, BMF_MOUSE_X1, BMF_MOUSE_X2,
+    // The mouse wheel (BUTTON actions only): every notch (or touchpad equivalent) is one press,
+    // released again, so a fast scroll is several presses on consecutive ticks. UP = away from the user.
+    BMF_MOUSE_WHEEL_UP, BMF_MOUSE_WHEEL_DOWN, BMF_MOUSE_WHEEL_LEFT, BMF_MOUSE_WHEEL_RIGHT,
     // Gamepad buttons (Xbox names and positions). Any connected gamepad counts.
     BMF_PAD_A = 0x200, BMF_PAD_B, BMF_PAD_X, BMF_PAD_Y, BMF_PAD_LEFT_SHOULDER, BMF_PAD_RIGHT_SHOULDER,
     BMF_PAD_BACK, BMF_PAD_START, BMF_PAD_LEFT_STICK_PRESS, BMF_PAD_RIGHT_STICK_PRESS,
@@ -1225,7 +1330,7 @@ enum {
     BMF_PAD_LEFT_TRIGGER, BMF_PAD_RIGHT_TRIGGER,   // down at BMF_INPUT_TRIGGER_DOWN or more
     // Two-dimensional sources (AXIS2 only, no direction). The sticks use the gamepad whose stick
     // is pushed furthest (the lowest index on a tie).
-    BMF_KEYS_WASD = 0x300, BMF_KEYS_ARROWS, BMF_PAD_LSTICK, BMF_PAD_RSTICK, BMF_PAD_DPAD,
+    BMF_KEYS_WASD = 0x300, BMF_KEYS_ARROWS, BMF_PAD_LEFT_STICK, BMF_PAD_RIGHT_STICK, BMF_PAD_DPAD,
     // Directions, OR'ed onto a digital source in an AXIS2 action.
     BMF_AXIS_UP = 0x1000, BMF_AXIS_DOWN = 0x2000, BMF_AXIS_LEFT = 0x3000, BMF_AXIS_RIGHT = 0x4000,
     BMF_BINDING_SOURCE_MASK = 0x0FFF,
@@ -1237,7 +1342,7 @@ static const f32 BMF_INPUT_TRIGGER_DOWN = 0.5f;
 
 // One entry of the game's action table, e.g.
 //   { "jump", BMF_ACTION_BUTTON, { BMF_KEY_SPACE, BMF_PAD_A } },
-//   { "move", BMF_ACTION_AXIS2,  { BMF_KEYS_WASD, BMF_PAD_LSTICK } },
+//   { "move", BMF_ACTION_AXIS2,  { BMF_KEYS_WASD, BMF_PAD_LEFT_STICK } },
 //   { "aim",  BMF_ACTION_POINTER },
 // BUTTON actions get the bits 0, 1, 2, ... of bmf_input.down/pressed/released in table order
 // (counting BUTTON actions only); AXIS2 actions get bmf_input.axis[0], [1], ... the same way.
@@ -1248,16 +1353,18 @@ typedef struct bmf_action {
 } bmf_action;
 
 // ---------------------------------------------------------------- the per-tick input
-// Pointer slot rules: the mouse is slot 0 (id 1; down = left button). Touch and pen contacts take
-// the lowest free slot (slot 0 too, while the mouse button is up; mouse motion is ignored for
-// slot 0 until that contact ends) and get ids 2, 3, ... in contact order. More contacts than
-// slots are ignored.
+// Pointer slot rules: the mouse is slot 0 (id 1; down = left button), also while it only hovers
+// (down 0). Touch and pen contacts take the lowest free slot (slot 0 too, while the mouse button
+// is up; mouse motion is ignored for slot 0 until that contact ends) and get ids 2, 3, ... in
+// contact order: id 1 is the mouse, ids >= 2 are touch or pen. More contacts than slots are ignored.
+// After the mouse leaves the window, slot 0 keeps id 1 and its last position (there is no leave
+// event). Hover changes: keep the last pointer.screen in the state and compare.
 typedef struct bmf_pointer {
     bmf_v2 world;      // position in the pointer camera's space (bmf_input_set_pointer_camera; default world, y up)
     bmf_v2 screen;     // logical pixels, y down, origin top-left
     u32 id;            // 0 = no pointer in this slot; stays the same while the contact lasts
     u8 down, pressed, released;
-    u8 reserved;       // 0
+    u8 reserved;       // 0, kept free for a later flag: games never name it
 } bmf_pointer;
 BMF_STATIC_ASSERT(sizeof(bmf_pointer) == 24, "bmf_pointer has no implicit padding");
 
@@ -1267,7 +1374,11 @@ typedef struct bmf_input {
     bmf_pointer pointer[BMF_INPUT_MAX_POINTERS];
     u32 text[BMF_INPUT_MAX_TEXT];                // text typed since the previous tick (UTF-32, no control characters)
     i32 text_len;
-    i32 reserved;                                // 0
+    u16 view_width, view_height;                 // the view in logical pixels when this tick's input was
+                                                 // sampled (saturated to 65535; 0 x 0 without a view, and
+                                                 // in replays recorded before task 2-03). Recorded like
+                                                 // every input, so tick may lay out window-anchored
+                                                 // controls from it (D-37 rule 8)
 } bmf_input;
 BMF_STATIC_ASSERT(sizeof(bmf_input) == 224, "bmf_input has no implicit padding (replays compare bytes)");
 
@@ -1279,10 +1390,15 @@ static inline b32 bmf_input_released(const bmf_input* in, i32 button) { return (
 // ---------------------------------------------------------------- virtual touch controls (SPEC §10)
 // On-screen sticks and buttons for touch screens, as plain helpers over bmf_input.pointer[]: no
 // engine state, so they are deterministic and replay like any input (allowed in tick). Positions
-// are in the pointer camera's space (bmf_pointer.world): place controls in a space that does not
-// depend on the window size (e.g. a camera that fits a fixed field, as games/hello's), or a
-// replay at another size reads them differently. Draw them from draw with the same camera
-// (bmf_draw_touch_stick / _button), from values the tick kept in the state.
+// are in the pointer camera's space (bmf_pointer.world). Anchor controls either in a space that
+// does not depend on the window size (a camera that fits a fixed field, as games/hello's) or to
+// the window from in->view_width/height (recorded, so replays at another size read them the
+// same; games/_touch, with the screen camera as pointer camera: stick values are then y down, so
+// flip y to move in a y-up world and draw the raw value). Draw them from draw with the same camera
+// (bmf_draw_touch_stick / _button), from values the tick kept in the state. Window-anchored
+// controls plus world aim: keep the screen camera as pointer camera and map pointer.screen with
+// bmf_camera_screen_to_world and the game's camera (rebuilt in tick from in->view_width/height).
+// Every helper sees the mouse too (id 1): skip it where only touch should count.
 typedef struct bmf_touch_button_state {
     b32 down;          // a pointer is down inside the circle
     b32 pressed;       // a pointer went down inside it this tick
@@ -1297,6 +1413,32 @@ bmf_v2 bmf_touch_stick(const bmf_input* in, bmf_v2 center, f32 radius);
 // A round button at `center` with `radius`: its state from every pointer slot. O(pointers).
 bmf_touch_button_state bmf_touch_button(const bmf_input* in, bmf_v2 center, f32 radius);
 
+// Pointer ownership (task 2-03), for several controls touched at once: a pointer that goes down
+// on a control belongs to it until it is lifted, wherever it moves, and other controls ignore it.
+// Keep a bmf_touch_owners in the state (pointer-free, zero = nothing owned). Each tick: update
+// once, then claim per control (in priority order), then read the owned values. Controls are
+// numbered by the game, > 0. A pointer nobody owns (control[slot] == 0) is free for steering.
+typedef struct bmf_touch_owners {
+    i32 control[BMF_INPUT_MAX_POINTERS];      // owning control per pointer slot, 0 = none
+    u32 pointer_id[BMF_INPUT_MAX_POINTERS];   // the owned pointer's id (a new contact in the slot is not owned)
+} bmf_touch_owners;
+
+// Frees the slots whose pointer is gone or is another contact now (an owned pointer stays owned
+// on the tick it is released, so its control sees the release). First call of the tick. O(pointers).
+void bmf_touch_owners_update(bmf_touch_owners* owners, const bmf_input* in);
+
+// Gives `control` (> 0) every unowned pointer that went down this tick inside the circle.
+// Returns whether `control` owns a pointer now. O(pointers).
+b32 bmf_touch_claim(bmf_touch_owners* owners, const bmf_input* in, i32 control, bmf_v2 center, f32 radius);
+
+// As bmf_touch_button, but from the pointers `control` owns only, wherever they are now (a
+// finger sliding off the button keeps it down). O(pointers).
+bmf_touch_button_state bmf_touch_button_owned(const bmf_touch_owners* owners, const bmf_input* in, i32 control);
+
+// As bmf_touch_stick, but from the first pointer `control` owns that is down, at any distance
+// (clamped to length 1). (0, 0) when it owns none. O(pointers).
+bmf_v2 bmf_touch_stick_owned(const bmf_touch_owners* owners, const bmf_input* in, i32 control, bmf_v2 center, f32 radius);
+
 // Draws a stick (a ring at `center`, a knob at center + value * radius) or a button (a disc,
 // brighter while `down`) in the layer's camera space, translucent `color`. From draw. O(1).
 void bmf_draw_touch_stick(i32 layer, bmf_v2 center, f32 radius, bmf_v2 value, bmf_color color);
@@ -1310,10 +1452,15 @@ void bmf_draw_touch_button(i32 layer, bmf_v2 center, f32 radius, b32 down, bmf_c
 // Natively it does nothing (windows are resized by the player). O(1).
 void bmf_request_fullscreen(void);
 
+// Vibrates the phone for `ms` milliseconds (1..1000) on the web where the browser allows it
+// (Android Chrome; not iPhone Safari). Presentation only: from tick (on an event) or draw; respect
+// the player's haptics setting. Natively it does nothing. O(1).
+void bmf_vibrate(i32 ms);
+
 // ---------------------------------------------------------------- actions at run time
 // The camera that bmf_pointer.world positions are mapped with (usually the game's world camera,
-// set from draw). Copied; stays until changed or the game restarts. camera->pixels_per_unit > 0.
-// O(1).
+// set from draw; the default world camera until set, so set it in init when the first ticks need
+// it). Copied; stays until changed or the game restarts. camera->pixels_per_unit > 0. O(1).
 void bmf_input_set_pointer_camera(const bmf_camera* camera);
 
 // Index of the action named `name` in the current table, or -1. O(actions x name length).
@@ -1338,10 +1485,12 @@ u16 bmf_input_binding(i32 action, i32 slot);
 void bmf_input_reset_bindings(void);
 
 // ================================================================================================
-// Profiling and logging (SPEC §11.3, §11.5)
+// Profiling and logging (SPEC §11.3)
 // ================================================================================================
 // Zones time named stretches of code on the main thread; the protocol's `profile` reports them.
-// The engine times its own (below BMF_ZONE_ENGINE_COUNT); a game uses BMF_ZONE_GAME_FIRST + 0..31
+// The engine times its own (below BMF_ZONE_ENGINE_COUNT: the five below, and inside them the steps
+// of bmf_phys_step and of the draw2d flush, reported as phys_* and draw2d_* zones that perf.budget
+// lines may name too); a game uses BMF_ZONE_GAME_FIRST + 0..31
 // and may name them in bmf_game_desc.zone_names. Zones must nest: every bmf_zone_end closes the
 // zone opened last (debug builds assert otherwise; a zone left open in tick is caught when the
 // engine closes its tick zone). Without BMF_TOOLS_ENABLED both calls compile to nothing.
@@ -1352,10 +1501,30 @@ typedef enum bmf_zone {
     BMF_ZONE_DRAW2D_FLUSH = 2,  // sorting, batching and submitting the frame's 2D draws
     BMF_ZONE_GPU_END_FRAME = 3, // ending the GPU frame (present)
     BMF_ZONE_DEBUG_HOOKS = 4,   // per-tick recording, checkpoints and watches (debug and agent builds)
-    BMF_ZONE_ENGINE_COUNT = 5,
+    BMF_ZONE_ENGINE_COUNT = 16,
     BMF_ZONE_GAME_FIRST = 32,   // a game's zones: BMF_ZONE_GAME_FIRST + 0 .. 31
     BMF_ZONE_COUNT = 64,
 } bmf_zone;
+
+// Engine side (left out of API.md): the engine's sub-zones (task 2-06), so `profile` shows which
+// kernel is hot. Physics, inside bmf_phys_step (main thread; workers run inside them): the step,
+// the broadphase pairs, the narrowphase manifolds and contact merge, island build and wake, the
+// solver (constraint setup, substeps, restitution), continuous collision, sleeping. Draw2d, inside
+// BMF_ZONE_DRAW2D_FLUSH: the key sort, the gather into sorted order, the ring upload, the
+// per-run draws. Names in src/debug/profile.c.
+enum {
+    BMF_ZONE_PHYS_STEP = 5,
+    BMF_ZONE_PHYS_BROADPHASE = 6,
+    BMF_ZONE_PHYS_NARROWPHASE = 7,
+    BMF_ZONE_PHYS_ISLANDS = 8,
+    BMF_ZONE_PHYS_SOLVER = 9,
+    BMF_ZONE_PHYS_TOI = 10,
+    BMF_ZONE_PHYS_SLEEP = 11,
+    BMF_ZONE_DRAW2D_SORT = 12,
+    BMF_ZONE_DRAW2D_GATHER = 13,
+    BMF_ZONE_DRAW2D_UPLOAD = 14,
+    BMF_ZONE_DRAW2D_BATCH = 15,
+};
 
 // Engine side of bmf_zone_begin/end (call those instead; left out of API.md). 0 <= zone <
 // BMF_ZONE_COUNT. Main thread. O(1): a timestamp and a stack push or pop.
@@ -1417,7 +1586,10 @@ static inline void bmf_log(bmf_log_level level, const char* fmt, ...) {
 // ================================================================================================
 // Deterministic rigid bodies in meters, kilograms, seconds and radians (counter-clockwise), y up.
 // Shapes are body-local; a bmf_phys_transform places them. Everything here is simulation code:
-// bit-identical results on every target for the same calls.
+// bit-identical results on every target for the same calls, allowed in init and tick; the
+// read-only functions (a const world: getters, queries, debug draw) and the pure helpers
+// (transforms, hulls, polygons, geometry) also in draw and present. Handles passed in must be
+// valid (asserted). O(1) unless a contract says otherwise.
 
 // ---------------------------------------------------------------- geometry
 // Contact slop in meters (hull points closer than this weld); tuned for objects of 0.1 to 10 m.
@@ -1521,8 +1693,8 @@ typedef struct bmf_phys_mass_data {
 // size). Storage holds no pointers: arrays are found by offsets from the header, so the state
 // block can be copied, hashed, snapshotted and reloaded at any address. Bodies, shapes and joints
 // are generational bmf_handle values (0 = none); a destroyed handle never becomes valid again
-// until its slot was reused 4095 times. Every physics function is simulation code: allowed in
-// init and tick, deterministic on every target. Handles passed in must be valid (asserted).
+// until its slot was reused 4095 times. Outcomes depend on dt: a golden replay runs at the game's
+// rate and at 120 Hz, so a scripted solution must work at both.
 enum {
     BMF_PHYS_BODY_BYTES = 192,       // storage per body (all its arrays)
     BMF_PHYS_SHAPE_BYTES = 320,      // per shape
@@ -1574,7 +1746,9 @@ typedef struct bmf_phys_world_desc {
 
 // Defaults for every field (capacities 0: set them).
 static inline bmf_phys_world_desc bmf_phys_world_desc_default(void) {
-    bmf_phys_world_desc d = { 0, 0, 0, 0, { 0.0f, -10.0f }, 4, 0.0f, 1.0f, 30.0f, 10.0f, 3.0f, 1.0f, 60.0f, 2.0f, 0.5f };
+    bmf_phys_world_desc d = { .gravity = { 0.0f, -10.0f }, .substeps = 4, .hit_speed = 1.0f, .contact_hertz = 30.0f,
+                              .contact_damping_ratio = 10.0f, .contact_push_speed = 3.0f, .restitution_threshold = 1.0f,
+                              .joint_hertz = 60.0f, .joint_damping_ratio = 2.0f, .time_to_sleep = 0.5f };
     return d;
 }
 
@@ -1584,7 +1758,7 @@ static inline bmf_phys_world_desc bmf_phys_world_desc_default(void) {
 void bmf_phys_init(bmf_phys_world* world, i64 decl_size, const bmf_phys_world_desc* desc);
 
 // Advances the world by dt seconds (> 0, normally cx->dt): contacts and events at the current
-// positions, then `substeps` rounds of the soft-step solver (gravity * gravity_scale, forces and
+// positions (only pairs with a dynamic body: kinematic and static shapes never touch each other), then `substeps` rounds of the soft-step solver (gravity * gravity_scale, forces and
 // damping, contacts with friction, positions), restitution, and forces cleared. Kinematic bodies
 // move with their velocity. O(bodies + contacts x substeps).
 void bmf_phys_step(bmf_phys_world* world, f32 dt);
@@ -1595,9 +1769,9 @@ bmf_v2 bmf_phys_gravity(const bmf_phys_world* world);
 
 // ---------------------------------------------------------------- bodies
 typedef enum bmf_phys_body_type {
-    BMF_PHYS_STATIC = 0,      // never moves (ground, walls)
-    BMF_PHYS_KINEMATIC = 1,   // moves only by its velocity, pushes dynamic bodies
-    BMF_PHYS_DYNAMIC = 2,     // moved by forces, contacts and joints
+    BMF_PHYS_BODY_STATIC = 0,      // never moves (ground, walls)
+    BMF_PHYS_BODY_KINEMATIC = 1,   // moves only by its velocity, pushes dynamic bodies
+    BMF_PHYS_BODY_DYNAMIC = 2,     // moved by forces, contacts and joints
 } bmf_phys_body_type;
 
 typedef struct bmf_phys_body_desc {
@@ -1616,7 +1790,7 @@ typedef struct bmf_phys_body_desc {
 
 // Defaults: dynamic at the origin, at rest, gravity scale 1, no damping.
 static inline bmf_phys_body_desc bmf_phys_body_desc_default(void) {
-    bmf_phys_body_desc d = { BMF_PHYS_DYNAMIC, { 0.0f, 0.0f }, 0.0f, { 0.0f, 0.0f }, 0.0f, 1.0f, 0.0f, 0.0f, 0, 0, 0 };
+    bmf_phys_body_desc d = { .type = BMF_PHYS_BODY_DYNAMIC, .gravity_scale = 1.0f };
     return d;
 }
 
@@ -1664,7 +1838,7 @@ void bmf_phys_body_apply_impulse(bmf_phys_world* world, bmf_handle body, bmf_v2 
 // change through this API (transform, velocities, mass, gravity scale, forces, impulses, their
 // shapes and joints, world gravity, a touching body destroyed or teleported). set_awake(0) puts a
 // dynamic body to sleep now (velocities zeroed); a touching awake body wakes it again. O(1).
-b32 bmf_phys_body_is_awake(const bmf_phys_world* world, bmf_handle body);
+b32 bmf_phys_body_awake(const bmf_phys_world* world, bmf_handle body);
 void bmf_phys_body_set_awake(bmf_phys_world* world, bmf_handle body, b32 awake);
 // Awake dynamic bodies. O(bodies).
 i32 bmf_phys_awake_body_count(const bmf_phys_world* world);
@@ -1683,6 +1857,12 @@ typedef struct bmf_phys_shape_desc {
     bmf_phys_filter filter;      // default category 1, mask all, group 0
     b32 sensor;                  // detects overlaps, never collides
     u32 user_data;
+    f32 rolling_resistance;      // >= 0; default 0 (none). Circles and capsules only (ignored on other
+                                 // shapes): rolling on a contact is braked by a torque up to
+                                 // rolling_resistance x radius x the normal force, so a disc rolling on
+                                 // flat ground decelerates at 2/3 x rolling_resistance x g and stops
+                                 // (0.02..0.1: a marble on wood); spin in the air is not braked. Pairs:
+                                 // the larger rolling_resistance x radius of the two shapes
 } bmf_phys_shape_desc;
 
 // Defaults: no geometry (set it), density 1, friction 0.6, restitution 0, category 1, mask all.
@@ -1726,8 +1906,10 @@ i32 bmf_phys_body_shape_count(const bmf_phys_world* world, bmf_handle body);
 bmf_handle bmf_phys_body_shape(const bmf_phys_world* world, bmf_handle body, i32 i);
 bmf_aabb bmf_phys_shape_aabb(const bmf_phys_world* world, bmf_handle shape);   // world space, as of the last step or change
 
-// The shape's description (geometry, density, friction, restitution, filter, sensor, user data).
+// The shape's description (geometry, density, friction, restitution, filter, sensor, user data,
+// rolling resistance).
 bmf_phys_shape_desc bmf_phys_shape_get(const bmf_phys_world* world, bmf_handle shape);
+u32 bmf_phys_shape_user_data(const bmf_phys_world* world, bmf_handle shape);   // its desc's user_data; O(1)
 // Changes everything but the geometry (ignored) and updates the body's mass. O(shapes of the body).
 void bmf_phys_shape_set(bmf_phys_world* world, bmf_handle shape, const bmf_phys_shape_desc* desc);
 
@@ -1736,7 +1918,8 @@ void bmf_phys_shape_set(bmf_phys_world* world, bmf_handle shape, const bmf_phys_
 // = a spring. Revolute and weld angles are relative to the bodies' angles at creation.
 typedef enum bmf_phys_joint_type {
     BMF_PHYS_JOINT_DISTANCE = 0,   // anchors `length` apart (rod, or spring); enable_limit: within
-                                   // [min_length, max_length], free between them when hertz is 0 (rope)
+                                   // [min_length, max_length], free between them when hertz is 0. Rope:
+                                   // enable_limit, hertz 0, min_length 0, max_length = rope (length > 0, unused)
     BMF_PHYS_JOINT_REVOLUTE = 1,   // anchors pinned, free rotation; limits, motor, spring (hertz)
     BMF_PHYS_JOINT_WELD = 2,       // anchors and relative angle pinned
     BMF_PHYS_JOINT_MOUSE = 3,      // pulls body_b's anchor to `target`, at most max_force (body_a may be 0)
@@ -1766,6 +1949,10 @@ void bmf_phys_joint_destroy(bmf_phys_world* world, bmf_handle joint);
 b32 bmf_phys_joint_valid(const bmf_phys_world* world, bmf_handle joint);
 bmf_phys_joint_desc bmf_phys_joint_get(const bmf_phys_world* world, bmf_handle joint);   // as created, target updated
 void bmf_phys_joint_set_target(bmf_phys_world* world, bmf_handle joint, bmf_v2 target);    // mouse joints
+// The joint's anchors in world space at the bodies' current poses: *anchor_a on body_a (a mouse
+// joint without body_a: its target), *anchor_b on body_b; e.g. to draw a rope. Read-only (draw and
+// present too). O(1).
+void bmf_phys_joint_world_anchors(const bmf_phys_world* world, bmf_handle joint, bmf_v2* anchor_a, bmf_v2* anchor_b);
 
 // ---------------------------------------------------------------- contacts and events
 // Each step first updates the contacts: every broadphase pair (shapes whose boxes come within
@@ -1819,13 +2006,18 @@ b32 bmf_phys_raycast_closest(const bmf_phys_world* world, bmf_v2 origin, bmf_v2 
 // Shapes the geometry, placed by `transform` and moved by `translation` (no rotation), touches
 // (sensors skipped; chain segments only from their solid side). A shape it already touches at the
 // start is a hit at fraction 0. Conservative advancement: a hit is never past the contact and the
-// surfaces are within BMF_PHYS_LINEAR_SLOP / 4 of each other at its fraction.
+// surfaces are within BMF_PHYS_LINEAR_SLOP / 4 of each other at its fraction. A zero translation is
+// an overlap test of the exact geometry: the shapes it overlaps (a gap under BMF_PHYS_LINEAR_SLOP / 4 may count).
 i32 bmf_phys_cast_shape(const bmf_phys_world* world, const bmf_phys_geometry* geometry, bmf_phys_transform transform, bmf_v2 translation,
                         bmf_phys_filter filter, bmf_phys_query_hit* hits, i32 capacity);
 // Shapes containing the point (on the surface counts; sensors included).
 i32 bmf_phys_overlap_point(const bmf_phys_world* world, bmf_v2 point, bmf_phys_filter filter, bmf_handle* shapes, i32 capacity);
 // Shapes whose bounding boxes overlap `box` (boxes only, not exact geometry; sensors included).
 i32 bmf_phys_overlap_aabb(const bmf_phys_world* world, bmf_aabb box, bmf_phys_filter filter, bmf_handle* shapes, i32 capacity);
+// Joints whose link (the segment between their world anchors) passes within `radius` (>= 0) of
+// `point`, nearest first (then by joint slot), e.g. "tap a rope to cut it". No filter (joints have
+// none). Scans every live joint: O(joints + matches x capacity).
+i32 bmf_phys_overlap_joints(const bmf_phys_world* world, bmf_v2 point, f32 radius, bmf_handle* joints, i32 capacity);
 
 // ---------------------------------------------------------------- debug draw
 // What bmf_phys_debug_draw shows (bits; BMF_PHYS_DRAW_ALL is every one).
@@ -1867,23 +2059,28 @@ enum {
 // Types of reflected state fields. The control protocol reads and writes the state through the
 // field table (get/set/dump, task 1A-30); the engine validates the table at startup.
 typedef enum bmf_field_type {
-    BMF_T_I32 = 0,
-    BMF_T_U32 = 1,
-    BMF_T_I64 = 2,
-    BMF_T_U64 = 3,
-    BMF_T_F32 = 4,
-    BMF_T_V2 = 5,
-    BMF_T_V3 = 6,
-    BMF_T_V4 = 7,
-    BMF_T_B32 = 8,
-    BMF_T_U8 = 9,
-    BMF_T_HANDLE = 10,   // bmf_handle (u32)
-    BMF_T_RNG = 11,      // bmf_rng (two u64: state, inc), e.g. the game's random number generator
-    BMF_T_PHYS = 12,     // a physics world (the `world` of a BMF_PHYS_DECL field), count 1: read-only paths
+    BMF_FIELD_I32 = 0,
+    BMF_FIELD_U32 = 1,
+    BMF_FIELD_I64 = 2,
+    BMF_FIELD_U64 = 3,
+    BMF_FIELD_F32 = 4,
+    BMF_FIELD_V2 = 5,
+    BMF_FIELD_V3 = 6,
+    BMF_FIELD_V4 = 7,
+    BMF_FIELD_B32 = 8,
+    BMF_FIELD_U8 = 9,
+    BMF_FIELD_HANDLE = 10,   // bmf_handle (u32)
+    BMF_FIELD_RNG = 11,      // bmf_rng (two u64: state, inc), e.g. the game's random number generator
+    BMF_FIELD_PHYS = 12,     // a physics world (the `world` of a BMF_PHYS_DECL field), count 1: read-only paths
                          // name.body_count, name.body[i] (i-th live body), name.body[i].position (also
                          // angle, velocity, angular_velocity, mass, type, handle, user_data), the same
                          // for name.shape[i] (body, type, aabb, friction, restitution, sensor, ...)
-    BMF_T_COUNT = 13,
+    BMF_FIELD_TYPE_COUNT = 13,
+    // Arrays of structs (task 2-05): type + BMF_FIELD_STRIDE * sizeof(element) reflects one member
+    // of `count` structs that many bytes apart; offset = that member of element 0, e.g.
+    //   { "enemy.hp", BMF_FIELD_I32 + BMF_FIELD_STRIDE * sizeof(enemy), offsetof(state, enemy[0].hp), 16, 0 }
+    // The stride is >= the member's size and a multiple of its alignment (not for BMF_FIELD_PHYS).
+    BMF_FIELD_STRIDE = 256,
 } bmf_field_type;
 
 // One reflected field of the state block. `count` > 1 makes it an array; `count_field` then may
@@ -1902,7 +2099,7 @@ enum {
 };
 
 // Size in bytes of one element of a field type (I32 4, I64 8, V2 8, V3 12, V4 16, U8 1, RNG 16,
-// ...); 0 for an invalid type. O(1). Allowed in tick.
+// ...; a BMF_FIELD_STRIDE part is ignored); 0 for an invalid type. O(1). Allowed in tick.
 i32 bmf_field_type_size(bmf_field_type type);
 
 // ---------------------------------------------------------------- context
@@ -1914,10 +2111,36 @@ typedef struct bmf_ctx {
     f32 dt;               // seconds per tick, exactly 1.0f / tick_rate (real division, R2)
     u64 seed;             // the run's seed (--seed, default 0), also given to init
     bmf_v2 view_size;     // draw only: the render target in logical pixels. Never read it in tick
-                          // (presentation state, D-37 rule 8)
+                          // (presentation state, D-37 rule 8); tick reads in->view_width/height
     bmf_arena* level;     // reset by the game on demand (D-16); not part of the state block
     bmf_arena* frame;     // reset by the engine after every rendered frame
+    const void* present;  // draw: the presentation block (bmf_game_desc.present_size bytes), else 0
 } bmf_ctx;
+
+// ---------------------------------------------------------------- persistent save and the date (task 1B-51)
+// One save per game: up to BMF_SAVE_MAX_SIZE bytes the game lays out itself (put a version
+// number first). Natively a file in <exe folder>/save/<game name>.sav (replaced atomically), on the
+// web the page's localStorage. Saves are only kept in normal runs: with --headless, and in
+// replays, nothing is read or written unless --save FILE names a file, so tests and replays never
+// depend on what an earlier run left behind. The save is read in init only, so the state after
+// init (which replays record) carries it; writing changes nothing in the state.
+enum { BMF_SAVE_MAX_SIZE = 64 * 1024 };
+
+// In init only: copies the save into out[0..capacity) and returns its size; 0 when there is none
+// (or saves are off in this run); -1 when it is larger than `capacity` (nothing copied). O(size).
+i32 bmf_save_read(bmf_ctx* cx, void* out, i32 capacity);
+
+// Replaces the save with data[0..size), 1..BMF_SAVE_MAX_SIZE bytes; from tick or draw (e.g. when a
+// run ends). Nothing comes back into the game (no result: a replay never writes, so a result in the
+// state would diverge): writes are skipped when saves are off in this run or a replay plays, and a
+// failed write (disk, browser quota) is logged; the protocol's `mem` counts all three. O(size); a
+// file write natively, so call it on events, not every tick.
+void bmf_save_write(bmf_ctx* cx, const void* data, i32 size);
+
+// In init only: today's date in UTC as YYYYMMDD (e.g. 20261201) for daily content; --utc-day
+// YYYYMMDD sets it; headless runs without --utc-day get 0, so tests stay the same on every day.
+// The value enters the state through init, so replays keep it. O(1).
+i32 bmf_utc_day(bmf_ctx* cx);
 
 // ---------------------------------------------------------------- the game
 typedef struct bmf_game_desc {
@@ -1931,7 +2154,8 @@ typedef struct bmf_game_desc {
     const bmf_field* fields;  i32 field_count;     // reflection (SPEC §8.4); may be 0, 0
     const bmf_action* actions; i32 action_count;   // input actions (SPEC §10); may be 0, 0
     const char* const* zone_names; i32 zone_name_count;   // names of zones BMF_ZONE_GAME_FIRST + i (0..32); may be 0, 0
-    // Called once with the zeroed state block (and again after a hot reload that resets it).
+    // Called once with the zeroed state block (and again after a hot reload that resets it, or the
+    // protocol's `restart`).
     // Deterministic: everything it does must depend only on `seed`.
     void (*init)(bmf_ctx* cx, void* state, u64 seed);
     // One fixed step of dt seconds. Deterministic (D-18, D-37): reads only the state and `in`.
@@ -1939,20 +2163,78 @@ typedef struct bmf_game_desc {
     // Renders the state with the bmf_draw_* functions; must not change it. `alpha` in [0, 1) is how far real time
     // is between the last tick and the next (interpolate prev/current positions with it).
     void (*draw)(bmf_ctx* cx, const void* state, f32 alpha);
+    // Optional presentation block (task 2-01): state that only drawing needs (camera, particles,
+    // trails, menu animation), kept out of the state block so it is not hashed or recorded.
+    // `present` runs after every tick with the new state and that tick's input and updates it
+    // deterministically (so replays and shots reproduce it); draw reads it as cx->present. The
+    // simulation never reads it: tick has no pointer to it, and native debug builds make it
+    // inaccessible during tick (a read crashes there). Zeroed at start and on a reset. Reflected
+    // and snapshotted like the state (`get`, `set`, `dump`, `snap`). No pointers inside, like the state.
+    i32 present_size;           // bytes, 0..BMF_CORE_MAX_STATE_SIZE; 0 = none (then present must be 0)
+    const bmf_field* present_fields; i32 present_field_count;   // its reflection; may be 0, 0
+    void (*present)(bmf_ctx* cx, const void* state, void* present, const bmf_input* in);
 } bmf_game_desc;
 
 // The one symbol a game exports (D-20). Defined in the game's game.c.
 BMF_EXPORT const bmf_game_desc* bmf_game(void);
 
 // ---------------------------------------------------------------- simulation-to-presentation events
+// Sounds have a queue (below). Other events for effects (a hit, a kill: particles, a shake) are a
+// small list in the state: tick zeroes its count at the start of every tick and appends (kind,
+// position; fixed capacity, overflow dropped), and `present` reads it. present runs after every
+// tick, so it sees each list once (the last one again after a load, which rebuilds the block).
+// Randomness for effects comes from a bmf_rng in the presentation block (seeded when its `inc` is
+// 0: the block starts zeroed), never from the state's; draw, which cannot change the block, varies
+// elements by bmf_hash of their index.
+
 // Queues a sound to play after the current tick (SPEC §8.3). Presentation only: not part of the
-// state, not hashed, never read back by the simulation. `sound` is a sound id (assets arrive in
-// M8; until then sounds are counted, not played), `volume` 0..1, `pan` -1 (left) .. 1 (right).
+// state, not hashed, never read back by the simulation. `sound` is a sound id (an asset sound or
+// one bound with bmf_sfx_bind), `volume` 0..1, `pan` -1 (left) .. 1 (right).
 // Only in init and tick. At most BMF_CORE_MAX_SFX_PER_TICK per tick; more are dropped and
 // counted. O(1). Allowed in tick (it is meant for tick).
 void bmf_sfx_play(bmf_ctx* cx, u32 sound, f32 volume, f32 pan);
 
-// ---------------------------------------------------------------- procedural sounds (SPEC §14.2)
+// The two buses a game plays on; each has a volume (bmf_sfx_set_bus_volume) under the master.
+typedef enum bmf_sfx_bus {
+    BMF_SFX_BUS_SFX = 0,     // bmf_sfx_play's bus
+    BMF_SFX_BUS_MUSIC = 1,
+} bmf_sfx_bus;
+
+// bmf_sfx_play with a playback rate and a bus: `pitch` 0.25..4 (2 = an octave up and half as
+// long; by resampling, so one baked note serves a whole scale), `bus` as above. Same rules as
+// bmf_sfx_play (init and tick only, presentation only, counted in the per-tick limit). Random
+// pitch variation: take it from an RNG of its own in the state, not the gameplay one. O(1).
+void bmf_sfx_play_ex(bmf_ctx* cx, u32 sound, f32 volume, f32 pan, f32 pitch, bmf_sfx_bus bus);
+
+// Volume 0..1 of a bus (e.g. from the game's settings), ramped over a few milliseconds and applied
+// to sounds already playing too. Presentation only: call it from init, tick or draw; it is kept
+// for the whole run (and for a stream opened later), but snapshots, replays and loads do not bring
+// it back: set it from the state (e.g. every tick from the saved settings). Default 1. O(1).
+void bmf_sfx_set_bus_volume(bmf_sfx_bus bus, f32 volume);
+
+// Procedural sounds (bmf_sfx_desc, presets, bmf_sfx_bind: sounds made in code) are in the
+// section "Procedural sounds" (API-audio.md).
+
+// ---------------------------------------------------------------- sprites (SPEC §14.3)
+// A sprite is an image drawn by id: a texture asset of the game's pak (assets.h,
+// BMF_ASSET_TEX_<NAME>), or a texture the game generates in init (section "Generated textures", ids from
+// BMF_TEX_GEN_ID_BASE). Both live in atlas pages with a 1-pixel extruded edge, so bilinear
+// filtering never pulls in a neighbour.
+
+// Draws `sprite` as a textured quad from the draw callback: `center`, full `size` and `rotation`
+// (radians, CCW) in the layer's camera space, as bmf_draw_rect; the image's top row is at the
+// top of the quad (y up or down). `tint` multiplies the texels (0xFFFFFFFF = unchanged; alpha
+// fades). Sprites and shapes in one layer are batched by texture, so their overlap order there
+// is not call order: use layers. An id that is no sprite asserts. O(1).
+void bmf_draw_sprite(i32 layer, u32 sprite, bmf_v2 center, bmf_v2 size, f32 rotation, bmf_color tint);
+
+// The sprite's size in pixels (its image), e.g. for its aspect ratio; (0, 0) when `sprite` is
+// no sprite. O(1).
+bmf_v2 bmf_sprite_size(u32 sprite);
+
+// ================================================================================================
+// Procedural sounds (SPEC §14.2)
+// ================================================================================================
 // A sound can be data instead of a .wav: a bmf_sfx_desc in physical units (seconds, Hz, octaves,
 // semitones). bmf_sfx_bind bakes it once, in init, into 16-bit mono 48 kHz samples and binds them
 // to a sound id, which bmf_sfx_play then plays like an asset sound. Start from a preset and change
@@ -2024,7 +2306,8 @@ typedef enum bmf_sfx_preset_id {
     BMF_SFX_PRESET_COUNT = 8,
 } bmf_sfx_preset_id;
 
-// A starting point for a common game sound. Asserts a valid id. O(1).
+// A starting point for a common game sound (the protocol's `audio preset NAME` prints its fields).
+// Asserts a valid id. O(1).
 bmf_sfx_desc bmf_sfx_preset(bmf_sfx_preset_id id);
 // Lowercase name of the preset ("jump", "power_up", ...). Asserts a valid id. O(1).
 const char* bmf_sfx_preset_name(bmf_sfx_preset_id id);
@@ -2041,35 +2324,23 @@ enum { BMF_SFX_MAX_SOUNDS = 1024 };   // sound ids are 0..1023 (asset sounds and
 // count (the envelope's length * 48000). O(frames): about 3.3 ms per second of sound (release).
 i32 bmf_sfx_bind(bmf_ctx* cx, u32 sound, const bmf_sfx_desc* desc);
 
-// ---------------------------------------------------------------- sprites (SPEC §14.3)
-// A sprite is an image drawn by id: a texture asset of the game's pak (assets.h,
-// BMF_ASSET_TEX_<NAME>), or a texture the game generates in init (below, ids from
-// BMF_TEX_GEN_ID_BASE). Both live in atlas pages with a 1-pixel extruded edge, so bilinear
-// filtering never pulls in a neighbour.
-
-// Draws `sprite` as a textured quad from the draw callback: `center`, full `size` and `rotation`
-// (radians, CCW) in the layer's camera space, as bmf_draw_rect; the image's top row is at the
-// top of the quad (y up or down). `tint` multiplies the texels (0xFFFFFFFF = unchanged; alpha
-// fades). Sprites and shapes in one layer are batched by texture, so their overlap order there
-// is not call order: use layers. An id that is no sprite asserts. O(1).
-void bmf_draw_sprite(i32 layer, u32 sprite, bmf_v2 center, bmf_v2 size, f32 rotation, bmf_color tint);
-
-// The sprite's size in pixels (its image), e.g. for its aspect ratio; (0, 0) when `sprite` is
-// no sprite. O(1).
-bmf_v2 bmf_sprite_size(u32 sprite);
-
-// ---------------------------------------------------------------- generated textures
+// ================================================================================================
+// Generated textures (SPEC §14.3)
+// ================================================================================================
 // Textures can be made in code, in init (load time): paint an image on an arena with noise,
-// gradients and shapes, each composited over what is there (an opaque operation replaces), then
-// add it under an id; draw it with bmf_draw_sprite from the first frame on. The engine packs the
+// gradients and shapes, each composited over what is there (an opaque operation replaces), clip it
+// to a shape (bmf_tex_gen_clip), then add it under an id; draw it with bmf_draw_sprite from the first frame on. The engine packs the
 // images into atlas pages after init. Deterministic (same calls, same pixels on every target),
-// but presentation only: never part of the state.
+// but presentation only: never part of the state. Every function here is for init only, except
+// bmf_tex_gen_noise_sample (any phase, allowed in tick).
 //   bmf_tex_image star = bmf_tex_gen_image(cx->frame, 64, 64, 0);
 //   bmf_tex_shape_desc shape = { .kind = BMF_TEX_SHAPE_STAR, .center = { 32, 32 }, .radius = 30,
 //                                .inner_radius = 12, .points = 5, .fill = 0xFFD040FFu };
 //   bmf_tex_gen_shape(&star, &shape);
 //   bmf_tex_gen_atlas_add(GAME_TEX_STAR, &star);       // in init; GAME_TEX_STAR = BMF_TEX_GEN_ID_BASE + 0
 //   bmf_draw_sprite(1, GAME_TEX_STAR, pos, bmf_v2_make(1, 1), 0, 0xFFFFFFFFu);   // in draw
+
+// Generated sprite ids and the image limits.
 enum {
     BMF_TEX_GEN_ID_BASE = 0x00020000,   // generated sprite ids: BASE .. BASE + MAX_TEXTURES - 1 (never asset ids)
     BMF_TEX_GEN_MAX_TEXTURES = 1024,
@@ -2125,6 +2396,10 @@ typedef struct bmf_tex_gradient_desc {
     bmf_tex_gradient_kind kind;
     bmf_v2 from, to;       // pixels (0,0 = the image's top-left corner); from != to
     bmf_color from_color, to_color;
+    f32 falloff;           // 0..16, 0 means 1 (linear). The color at position t (0 at `from`, 1 at the
+                           // end) is lerp(from_color, to_color, 1 - (1 - t)^falloff): above 1 it
+                           // leaves from_color sooner (a radial glow with a small bright core and a
+                           // long soft tail, e.g. 1.5), below 1 later (a wide core with a sharp edge)
 } bmf_tex_gradient_desc;
 
 // Paints the gradient over the whole image (sampled at pixel centers), composited over the
@@ -2162,10 +2437,17 @@ typedef struct bmf_tex_shape_desc {
 // pixels near the shape are touched. O(covered pixels * points).
 void bmf_tex_gen_shape(bmf_tex_image* image, const bmf_tex_shape_desc* desc);
 
+// Clips the image to the shape (a mask): every pixel's alpha becomes min(alpha, the shape's
+// coverage as bmf_tex_gen_shape would paint it), colors kept; `fill`, `outline` and
+// `outline_width` are not used, `softness` softens the cut. E.g. a gradient-filled disc: paint the
+// gradient over the image, then clip it to a circle; a band clipped to a ball: paint both, clip to
+// the ball's circle. O(width * height * points).
+void bmf_tex_gen_clip(bmf_tex_image* image, const bmf_tex_shape_desc* desc);
+
 // Only in init. Copies `image` into the atlas as sprite `id` (BMF_TEX_GEN_ID_BASE .. + MAX_TEXTURES - 1, not used
 // yet in this batch). Bottom-left skyline placement in the first page with room, in call order,
 // so the same calls give the same atlas. Returns 0 when it cannot be placed (larger than a page
-// with its border, or BMF_TEX_GEN_MAX_PAGES pages full); the atlas is unchanged then.
+// with its border, or every atlas page full); the atlas is unchanged then.
 // O(pages * segments^2 + width * height).
 b32 bmf_tex_gen_atlas_add(u32 id, const bmf_tex_image* image);
 

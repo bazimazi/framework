@@ -1,19 +1,28 @@
-# games/_touch golden scenario (task 1B-44): the stick held right then up, a button tap.
-# Pointer positions are world meters (the field's camera); the replays check the helpers
-# natively and on wasm.
+# games/_touch golden scenario (tasks 1B-44, 2-03), at 320x180: the controls are anchored to the
+# window corners in logical pixels (stick center 64,116; button center 268,128). The stick is
+# held right, then up while a second finger presses the button; the button finger slides over
+# the stick area and stays the button's (the stick keeps its own finger's value). Pointer
+# positions are screen pixels; the replays check the helpers natively, on wasm and at another
+# window size (golden.<g>.<replay>.resized).
 seed 1
 size 320x180
 step 5
-pointer 0 -5.0 -2.6 down
+pointer 0 88 116 down screen
 step 30
-pointer 0 -6.2 -1.0 move
-step 30
-golden stick
-pointer 0 -6.2 -1.0 up
-pointer 1 6.4 -2.8 down
+pointer 0 64 76 move screen
+pointer 1 268 128 down screen
 step 1
-golden button
-pointer 1 6.4 -2.8 up
+golden both
+expect presses 1
+expect owners[1] 2
+pointer 1 100 116 move screen
+step 29
+golden slide
+expect button_down 1
+expect owners[1] 2
+pointer 0 64 76 up screen
+pointer 1 100 116 up screen
 step 10
 expect presses 1
 expect color 1
+expect owners[0] 0

@@ -64,7 +64,8 @@ void bmf_input_set_gamepads(const bmf_gamepad* pads, i32 count);
 // Fills *out for one simulation tick from the device state, the injections and the presses
 // waiting since the previous tick (see the edge rules at the top). Text: up to
 // BMF_INPUT_MAX_TEXT queued codepoints; the rest wait for the next tick. Pointers stay 0 without
-// a POINTER action. O(actions x bindings + pointers + text queue).
+// a POINTER action. view_width/height: the view (bmf_input_set_view) in logical pixels, rounded,
+// saturated to 65535, 0 x 0 without a view (task 2-03). O(actions x bindings + pointers + text queue).
 void bmf_input_sample_tick(bmf_input* out);
 
 // Codepoints dropped because the text queue was full, since the last init. O(1).
@@ -90,5 +91,11 @@ typedef enum bmf_input_pointer_change {
 // when `camera_space`, else logical pixels; it is converted to logical pixels at once with the
 // current view and camera. A press counts like a device press. O(1).
 void bmf_input_inject_pointer(i32 slot, bmf_input_pointer_change change, bmf_v2 position, b32 camera_space);
+
+// The mouse as the platform would report it (2-11 friction): a move to `position` (pointer camera
+// space when `camera_space`, else logical pixels), then `button` down or up for DOWN / UP. It goes
+// through bmf_input_event, so the mouse pointer (slot 0, id 1, also while it hovers) and mouse
+// bindings (BMF_MOUSE_LEFT, _RIGHT, ...) see it like a real mouse. O(button actions x bindings).
+void bmf_input_inject_mouse(bmf_input_pointer_change change, bmf_v2 position, b32 camera_space, bmf_mouse_button button);
 
 #endif

@@ -43,7 +43,7 @@ static void bullets_init(bmf_ctx* cx, void* state, u64 seed) {
     bmf_rng_seed(&rng, seed, 7u);
     // The arena: four 0.1 m walls around [-30, 30] x [-17, 17] and the interior walls, one static body.
     bmf_phys_body_desc arena_desc = bmf_phys_body_desc_default();
-    arena_desc.type = BMF_PHYS_STATIC;
+    arena_desc.type = BMF_PHYS_BODY_STATIC;
     bmf_handle arena = bmf_phys_body_create(w, &arena_desc);
     bmf_phys_shape_desc wall = bmf_phys_shape_desc_default();
     wall.friction = 0.0f;
@@ -91,9 +91,9 @@ static void bullets_tick(bmf_ctx* cx, void* state, const bmf_input* in) {
 static void bullets_draw(bmf_ctx* cx, const void* state, f32 alpha) {}
 
 static const bmf_field bullets_fields[] = {
-    { "ticks", BMF_T_I32, offsetof(bullets_state, ticks), 1, 0 },
-    { "escaped", BMF_T_I32, offsetof(bullets_state, escaped), 1, 0 },
-    { "phys", BMF_T_PHYS, offsetof(bullets_state, phys.world), 1, 0 },
+    { "ticks", BMF_FIELD_I32, offsetof(bullets_state, ticks), 1, 0 },
+    { "escaped", BMF_FIELD_I32, offsetof(bullets_state, escaped), 1, 0 },
+    { "phys", BMF_FIELD_PHYS, offsetof(bullets_state, phys.world), 1, 0 },
 };
 
 static const bmf_game_desc bullets_game = {

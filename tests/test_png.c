@@ -73,8 +73,8 @@ static void test_png_roundtrip(bmf_test* t) {
     for (i32 c = 0; c < (i32)(sizeof sizes / sizeof sizes[0]); c++) {
         i32 w = sizes[c][0], h = sizes[c][1];
         png_test_fill(png_test_pixels, w, h, (u64)c + 1);
-        i64 expected_size = bmf_png_write_size(w, h);
-        i64 size = bmf_png_write(png_test_pixels, w, h, png_test_file, (i64)sizeof png_test_file);
+        i64 expected_size = bmf_png_write_stored_size(w, h);
+        i64 size = bmf_png_write_stored(png_test_pixels, w, h, png_test_file, (i64)sizeof png_test_file);
         char message[128];
         bmf_fmt_buf(message, (i32)sizeof message, "%ix%i image", w, h);
         bmf_check_eq_i64(t, size, expected_size, __FILE__, __LINE__, message);
@@ -89,7 +89,7 @@ static void test_png_roundtrip(bmf_test* t) {
     }
     // The encoding itself is pinned: same pixels, same bytes, on every target.
     png_test_fill(png_test_pixels, 3, 2, 7);
-    i64 size = bmf_png_write(png_test_pixels, 3, 2, png_test_file, (i64)sizeof png_test_file);
+    i64 size = bmf_png_write_stored(png_test_pixels, 3, 2, png_test_file, (i64)sizeof png_test_file);
     u64 hash = bmf_hash(png_test_file, size, 0);
     char message[128];
     bmf_fmt_buf(message, (i32)sizeof message, "3x2 encoding (%li bytes) pinned, got 0x%016lx", size, hash);
@@ -119,7 +119,7 @@ static void test_png_reference(bmf_test* t) {
 // ---------------------------------------------------------------- png.errors
 static void test_png_errors(bmf_test* t) {
     png_test_fill(png_test_pixels, 4, 3, 3);
-    i64 size = bmf_png_write(png_test_pixels, 4, 3, png_test_file, (i64)sizeof png_test_file);
+    i64 size = bmf_png_write_stored(png_test_pixels, 4, 3, png_test_file, (i64)sizeof png_test_file);
     static u8 broken[256];
     i32 w, h;
     bmf_check(t, size <= (i64)sizeof broken, __FILE__, __LINE__, "small file");
@@ -154,3 +154,63 @@ static void test_png_errors(bmf_test* t) {
                          c == 0 ? "interlaced" : "16-bit");
     }
 }
+
+// ---------------------------------------------------------------- png.compressed (2-12, 2-06)
+// bmf_png_write and bmf_png_write_fast: decode exactly with the full decoder (tools/bake/png.c)
+// for flat, striped, gradient and noise images and sizes that end mid-window; the same pixels give
+// the same bytes; flat UI-like images shrink to a small fraction of the stored size; noise never
+// grows past it. bmf_png_write's bytes are pinned (one hash over every case): golden PNGs are
+// those bytes, so a change to that encoder would change every golden re-recorded after it.
+static u8 png_test_compressed[(1 << 21) + 65536];
+
+static void test_png_compressed(bmf_test* t) {
+    static bmf_arena arena;
+    static b32 ready;
+    if (!ready) {
+        i64 reserve = 64ll << 20;
+        bmf_arena_init(&arena, "png test", (u8*)bmf_platform_reserve(reserve + BMF_PAGE_GRANULE), reserve);
+        ready = 1;
+    }
+    const i32 sizes[][2] = { { 1, 1 }, { 3, 2 }, { 17, 5 }, { 200, 400 }, { 1, 1000 }, { 127, 129 }, { 400, 300 } };
+    i32 failures = 0;
+    u64 golden_bytes_hash = 0;
+    for (i32 writer = 0; writer < 2; writer++) {   // 0 bmf_png_write, 1 bmf_png_write_fast
+        for (i32 c = 0; c < (i32)(sizeof sizes / sizeof sizes[0]); c++) {
+            for (i32 kind = 0; kind < 4; kind++) {
+                i32 w = sizes[c][0], h = sizes[c][1];
+                for (i32 y = 0; y < h; y++)
+                    for (i32 x = 0; x < w; x++) {
+                        u8* px = &png_test_pixels[((i64)y * w + x) * 4];
+                        u8 v = kind == 0 ? 40 : kind == 1 ? (u8)((x / 7 + y / 5) % 2 ? 200 : 30) : (u8)(x + 2 * y);
+                        px[0] = v; px[1] = (u8)(v / 2); px[2] = (u8)(255 - v); px[3] = kind == 2 ? (u8)(y * 3) : 255;
+                    }
+                if (kind == 3) png_test_fill(png_test_pixels, w, h, (u64)c + 11);
+                i64 capacity = bmf_png_write_size(w, h);
+                BMF_ASSERT(capacity <= (i64)sizeof png_test_compressed);
+                i64 size = writer == 0 ? bmf_png_write(png_test_pixels, w, h, png_test_compressed, capacity)
+                                       : bmf_png_write_fast(png_test_pixels, w, h, png_test_compressed, capacity);
+                u64 hash = bmf_hash(png_test_compressed, size, 0);
+                if (writer == 0) golden_bytes_hash = bmf_hash(&hash, 8, golden_bytes_hash);
+                i64 again = writer == 0 ? bmf_png_write(png_test_pixels, w, h, png_test_compressed, capacity)
+                                        : bmf_png_write_fast(png_test_pixels, w, h, png_test_compressed, capacity);
+                b32 same = again == size && bmf_hash(png_test_compressed, again, 0) == hash;
+                bmf_arena_reset(&arena);
+                bmf_png_image image;
+                b32 decoded = bmf_png_decode(png_test_compressed, size, &arena, &image) == BMF_OK && image.width == w && image.height == h &&
+                              bmf_memcmp(image.rgba, png_test_pixels, (i64)w * h * 4) == 0;
+                b32 small = kind == 3 || w * h < 10000 || size * 20 < bmf_png_write_stored_size(w, h);
+                b32 bounded = size <= bmf_png_write_stored_size(w, h);
+                if (!(same && decoded && small && bounded)) {
+                    failures++;
+                    char message[160];
+                    bmf_fmt_buf(message, (i32)sizeof message, "%s %ix%i kind %i: %li bytes (stored %li) same %i decoded %i",
+                                writer == 0 ? "write" : "write_fast", w, h, kind, size, bmf_png_write_stored_size(w, h), same, decoded);
+                    bmf_test_note(t, message);
+                }
+            }
+        }
+    }
+    bmf_check_eq_i64(t, failures, 0, __FILE__, __LINE__, "compressed PNGs decode exactly, deterministically, smaller than stored");
+    bmf_check_eq_u64(t, golden_bytes_hash, 0x6d4c78d46f70d02cull, __FILE__, __LINE__, "bmf_png_write's bytes (golden PNGs) are unchanged");
+}
+

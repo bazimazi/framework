@@ -24,15 +24,20 @@ BMF_WEB_IMPORT(bmf_wgpu_bindset_create) void bmf_wgpu_bindset_create(i32 slot, c
 BMF_WEB_IMPORT(bmf_wgpu_destroy) void bmf_wgpu_destroy(i32 kind, i32 slot);
 BMF_WEB_IMPORT(bmf_wgpu_submit) void bmf_wgpu_submit(const u32* words, i32 count);
 BMF_WEB_IMPORT(bmf_wgpu_read_end) i32 bmf_wgpu_read_end(u8* out, i32 capacity);
+BMF_WEB_IMPORT(bmf_wgpu_timing_init) i32 bmf_wgpu_timing_init(i32 frames, i32 passes, char* adapter, i32 adapter_capacity);
+BMF_WEB_IMPORT(bmf_wgpu_timing_read) i32 bmf_wgpu_timing_read(i32 slot, i32 stamp_count, u32* out);
 
 // Kinds for bmf_wgpu_destroy, ops of the command stream (bmf_web.js has the same numbers).
 enum { GPU_WEBGPU_BUFFER = 0, GPU_WEBGPU_TEXTURE = 1, GPU_WEBGPU_SAMPLER = 2, GPU_WEBGPU_PIPELINE = 3, GPU_WEBGPU_BINDSET = 4 };
 enum {
-    GPU_WEBGPU_OP_PASS = 1,      // color slot, depth slot (-1), color load, depth load, clear r g b a (f32 bits), clear depth (bits), to surface
+    GPU_WEBGPU_OP_PASS = 1,      // color slot, depth slot (-1), color load, depth load, clear r g b a (f32 bits), clear depth (bits), to surface,
+                                 // timestamp query of the pass's begin (its end is the next index; -1 = untimed, task 2-40)
     GPU_WEBGPU_OP_DRAW = 2,      // pipeline, bindset (-1), vb0 slot, vb0 offset, vb1 slot, vb1 offset, vertex count, instance count, first vertex, first instance
     GPU_WEBGPU_OP_PASS_END = 3,
     GPU_WEBGPU_OP_READ = 4,      // texture slot, width, height, format: copy into the readback buffer after the passes before it
     GPU_WEBGPU_OP_PRESENT = 5,   // nothing: the surface was rendered this frame (the browser presents it)
+    GPU_WEBGPU_OP_SCISSOR = 6,   // x, y, width, height: setScissorRect for the following draws of the pass (off = the whole target)
+    GPU_WEBGPU_OP_TIMING = 7,    // ring slot, stamp count: resolve the slot's stamps and copy them to its map buffer (task 2-40)
     GPU_WEBGPU_STREAM_WORDS = 64 * 1024,
 };
 
@@ -41,6 +46,7 @@ static struct {
     i32 count;
     b32 in_frame;
     b32 shaders_made;
+    char adapter[128];   // the adapter's vendor/architecture/description (timing info, task 2-40)
 } gpu_webgpu;
 
 static void gpu_webgpu_put(const u32* words, i32 n) {
@@ -121,13 +127,45 @@ static void gpu_webgpu_begin_frame(void) {
     gpu_webgpu.count = 0;
 }
 
-static void gpu_webgpu_begin_pass(i32 color_slot, i32 depth_slot, b32 to_surface, const bmf_gpu_pass_desc* desc) {
-    u32 words[11] = {
+// `query`: the pass's begin stamp index in the timing query set (frontend: slot * passes * 2 +
+// pass * 2; the end stamp is query + 1), or -1 when the pass is not timed.
+static void gpu_webgpu_begin_pass(i32 color_slot, i32 depth_slot, b32 to_surface, i32 query, const bmf_gpu_pass_desc* desc) {
+    u32 words[12] = {
         GPU_WEBGPU_OP_PASS, (u32)color_slot, (u32)depth_slot, (u32)desc->color_load, (u32)desc->depth_load,
         gpu_webgpu_bits(desc->clear_color.x), gpu_webgpu_bits(desc->clear_color.y), gpu_webgpu_bits(desc->clear_color.z),
-        gpu_webgpu_bits(desc->clear_color.w), gpu_webgpu_bits(desc->clear_depth), (u32)to_surface,
+        gpu_webgpu_bits(desc->clear_color.w), gpu_webgpu_bits(desc->clear_depth), (u32)to_surface, (u32)query,
     };
-    gpu_webgpu_put(words, 11);
+    gpu_webgpu_put(words, 12);
+}
+
+// ---------------------------------------------------------------- timing (task 2-40)
+// Asks the page for a query set of BMF_GPU_TIMING_FRAMES x BMF_GPU_TIMING_PASSES x 2 timestamps.
+// Returns 0 when the device has no `timestamp-query` (the page requests it when the adapter has it).
+static b32 gpu_webgpu_timing_init(const char** out_adapter, b32* out_software) {
+    i32 flags = bmf_wgpu_timing_init(BMF_GPU_TIMING_FRAMES, BMF_GPU_TIMING_PASSES, gpu_webgpu.adapter, (i32)sizeof gpu_webgpu.adapter);
+    gpu_webgpu.adapter[sizeof gpu_webgpu.adapter - 1] = 0;
+    *out_adapter = gpu_webgpu.adapter;
+    *out_software = (flags & 2) != 0;   // a fallback (software) adapter, e.g. SwiftShader
+    return (flags & 1) != 0;
+}
+
+// At end_frame, before the submit: the slot's stamps are resolved into the page's resolve buffer
+// and copied to the slot's map buffer, which is mapped after the submit.
+static void gpu_webgpu_timing_frame_end(i32 slot, i32 pass_count) {
+    if (pass_count == 0) return;
+    u32 words[3] = { GPU_WEBGPU_OP_TIMING, (u32)slot, (u32)(pass_count * 2) };
+    gpu_webgpu_put(words, 3);
+}
+
+// GPU_TIMING_READ_OK with `stamp_count` nanosecond timestamps in `ticks`, READ_PENDING while the
+// map is not back, READ_INVALID when it failed.
+static i32 gpu_webgpu_timing_read(i32 slot, i32 pass_count, u64* ticks) {
+    u32 words[BMF_GPU_TIMING_PASSES * 4];   // each stamp as two u32 halves, low first
+    i32 status = bmf_wgpu_timing_read(slot, pass_count * 2, words);
+    if (status == 0) return GPU_TIMING_READ_PENDING;
+    if (status < 0) return GPU_TIMING_READ_INVALID;
+    for (i32 i = 0; i < pass_count * 2; i++) ticks[i] = (u64)words[2 * i] | ((u64)words[2 * i + 1] << 32);
+    return GPU_TIMING_READ_OK;
 }
 
 static void gpu_webgpu_end_pass(void) {
@@ -142,6 +180,13 @@ static void gpu_webgpu_draw(i32 pipeline_slot, i32 bindset_slot, const i32 verte
         (u32)desc->vertex_count, (u32)desc->instance_count, (u32)desc->first_vertex, (u32)desc->first_instance,
     };
     gpu_webgpu_put(words, 11);
+}
+
+// Emitted by the frontend only when the scissor changes; a render pass starts with the whole
+// target, so a pass that never clips has no scissor op.
+static void gpu_webgpu_scissor(const bmf_gpu_scissor* scissor) {
+    u32 words[5] = { GPU_WEBGPU_OP_SCISSOR, (u32)scissor->x, (u32)scissor->y, (u32)scissor->w, (u32)scissor->h };
+    gpu_webgpu_put(words, 5);
 }
 
 static void gpu_webgpu_end_frame(b32 present) {

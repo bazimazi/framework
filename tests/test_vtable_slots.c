@@ -60,6 +60,7 @@ const unsigned int VTABLE_VALUES[] = {
     (unsigned int)(offsetof(ID3D11DeviceVtbl, CreateDepthStencilState) / sizeof(void*)),
     (unsigned int)(offsetof(ID3D11DeviceVtbl, CreateRasterizerState) / sizeof(void*)),
     (unsigned int)(offsetof(ID3D11DeviceVtbl, CreateSamplerState) / sizeof(void*)),
+    (unsigned int)(offsetof(ID3D11DeviceVtbl, CreateQuery) / sizeof(void*)),
     (unsigned int)(offsetof(ID3D11DeviceVtbl, CheckFeatureSupport) / sizeof(void*)),
     (unsigned int)(offsetof(ID3D11DeviceVtbl, GetFeatureLevel) / sizeof(void*)),
     (unsigned int)(offsetof(ID3D11DeviceVtbl, GetDeviceRemovedReason) / sizeof(void*)),
@@ -84,6 +85,9 @@ const unsigned int VTABLE_VALUES[] = {
     (unsigned int)(offsetof(CONTEXT_VTBL, IASetPrimitiveTopology) / sizeof(void*)),
     (unsigned int)(offsetof(CONTEXT_VTBL, VSSetShaderResources) / sizeof(void*)),
     (unsigned int)(offsetof(CONTEXT_VTBL, VSSetSamplers) / sizeof(void*)),
+    (unsigned int)(offsetof(CONTEXT_VTBL, Begin) / sizeof(void*)),
+    (unsigned int)(offsetof(CONTEXT_VTBL, End) / sizeof(void*)),
+    (unsigned int)(offsetof(CONTEXT_VTBL, GetData) / sizeof(void*)),
     (unsigned int)(offsetof(CONTEXT_VTBL, OMSetRenderTargets) / sizeof(void*)),
     (unsigned int)(offsetof(CONTEXT_VTBL, OMSetBlendState) / sizeof(void*)),
     (unsigned int)(offsetof(CONTEXT_VTBL, OMSetDepthStencilState) / sizeof(void*)),
@@ -239,7 +243,9 @@ const unsigned int VTABLE_SIZES[] = {
     (unsigned int)sizeof(D3D11_BOX),
     (unsigned int)sizeof(D3D11_MAPPED_SUBRESOURCE),
     (unsigned int)sizeof(D3D11_MESSAGE),
-    (unsigned int)sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS)
+    (unsigned int)sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS),
+    (unsigned int)sizeof(D3D11_QUERY_DESC),
+    (unsigned int)sizeof(D3D11_QUERY_DATA_TIMESTAMP_DISJOINT)
 };
 
 #if defined(VTABLE_SIDE_SDK)
@@ -284,6 +290,7 @@ static const char* const VTABLE_NAMES[] = {
     "ID3D11DeviceVtbl.CreateDepthStencilState",
     "ID3D11DeviceVtbl.CreateRasterizerState",
     "ID3D11DeviceVtbl.CreateSamplerState",
+    "ID3D11DeviceVtbl.CreateQuery",
     "ID3D11DeviceVtbl.CheckFeatureSupport",
     "ID3D11DeviceVtbl.GetFeatureLevel",
     "ID3D11DeviceVtbl.GetDeviceRemovedReason",
@@ -308,6 +315,9 @@ static const char* const VTABLE_NAMES[] = {
     "ID3D11DeviceContextVtbl.IASetPrimitiveTopology",
     "ID3D11DeviceContextVtbl.VSSetShaderResources",
     "ID3D11DeviceContextVtbl.VSSetSamplers",
+    "ID3D11DeviceContextVtbl.Begin",
+    "ID3D11DeviceContextVtbl.End",
+    "ID3D11DeviceContextVtbl.GetData",
     "ID3D11DeviceContextVtbl.OMSetRenderTargets",
     "ID3D11DeviceContextVtbl.OMSetBlendState",
     "ID3D11DeviceContextVtbl.OMSetDepthStencilState",
@@ -461,7 +471,9 @@ static const char* const VTABLE_SIZE_NAMES[] = {
     "sizeof(D3D11_BOX)",
     "sizeof(D3D11_MAPPED_SUBRESOURCE)",
     "sizeof(D3D11_MESSAGE)",
-    "sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS)"
+    "sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS)",
+    "sizeof(D3D11_QUERY_DESC)",
+    "sizeof(D3D11_QUERY_DATA_TIMESTAMP_DISJOINT)"
 };
 static const char* const VTABLE_GUID_NAMES[] = {
     "IID_ID3D11Texture2D",

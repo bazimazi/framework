@@ -1,0 +1,103 @@
+# Daily contracts (progress.ts ensureContracts, settleContracts, liveStreak; progress.test.ts "deals
+# the same hand for the same day", "pays a contract once and builds a streak"). At rank 3, the Play
+# of 2026-12-01 deals far 1000 m, nears 6 and course 800 m (ids 0, 3, 12), the hand the TypeScript
+# original deals for that day; 2026-12-02 deals speed 17, nears 6, course 800 (7, 3, 12), as there.
+# Goals are lowered with `set` so runs can meet them: a contract pays once (10 echoes, 60 XP), a
+# cleared board pays the sweep (15 + 3 per streak day) and builds the streak on consecutive days
+# (12-01, 12-02); a skipped day (12-04) starts it over. Later runs end from the pause menu (End
+# run). Task 1B-51 stage D.
+seed 9
+set meta.xp 331
+set today 20261201
+step 1
+press dash 1
+step 1
+expect meta.contract_day 20261201
+expect meta.contract_id[*] [0,3,12]
+expect meta.contract_goal[*] [1000,6,800]
+set meta.contract_goal[0] 50
+set autopilot 1
+step 1940
+expect screen 2
+expect summary.contract_count 1
+expect meta.contract_done[*] [true,false,false]
+expect summary.echo_parts[*] [1,0,13,0,10,10,13]
+expect meta.streak 0
+set autopilot 0
+set meta.contract_goal[1] 0
+set meta.contract_goal[2] 0
+step 1
+press dash 1
+step 2
+press pause 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press confirm 1
+step 2
+expect screen 2
+expect summary.contract_count 2
+expect meta.contract_done[*] [true,true,true]
+expect meta.streak 1
+expect meta.last_sweep 20261201
+expect summary.echo_parts[*] [0,0,0,0,0,38,8]
+press dash 1
+step 2
+press pause 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press confirm 1
+step 2
+expect summary.contract_count 0
+set today 20261202
+step 1
+press dash 1
+step 2
+expect meta.contract_day 20261202
+expect meta.contract_id[*] [7,3,12]
+set meta.contract_goal[0] 0
+set meta.contract_goal[1] 0
+set meta.contract_goal[2] 0
+step 1
+press pause 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press confirm 1
+step 2
+expect summary.contract_count 3
+expect meta.streak 2
+set today 20261204
+step 1
+press dash 1
+step 2
+set meta.contract_goal[0] 0
+set meta.contract_goal[1] 0
+set meta.contract_goal[2] 0
+step 1
+press pause 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press confirm 1
+step 2
+expect meta.streak 1
+expect meta.last_sweep 20261204
+golden contracts

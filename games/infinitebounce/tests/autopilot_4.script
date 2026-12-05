@@ -1,0 +1,14 @@
+# The autopilot survives 35 s and travels more than 180 m (sim.test.ts "lets a simple pilot travel
+# without dying", seed 4; checked against the TypeScript original, which reaches 294.3 m). Its replay checks
+# that the autopilot run is deterministic, on win64 and wasm. Task 1B-51.
+seed 4
+# The game opens on the title: Space plays (the first Play uses the seed).
+press dash 1
+step 1
+set autopilot 1
+step 4200
+expect alive true
+expect mode 0
+expect distance 294.31335
+expect fallbacks 0
+expect chunk_overflows 0

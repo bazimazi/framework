@@ -1,0 +1,82 @@
+# emberdeck: a save round trip in one script (2-06 `restart`). Part 1 starts without a save (the
+# file named by `flags` does not exist), resets the profile, starts a run, plays a turn and a half,
+# then Save & Quit. `restart` runs init again with the same flags, so it reads the save the run
+# wrote; part 2: the title offers Continue and the run resumes with the same turn, HP and hand.
+seed 3
+size 640x360
+flags --save tests/save_roundtrip.sav
+step 10
+pointer 0 150 298 down screen mouse
+step 2
+pointer 0 150 298 up screen mouse
+step 2
+expect screen 2
+pointer 0 190 317 down screen mouse
+step 2
+pointer 0 190 317 up screen mouse
+step 2
+expect overlay 2
+pointer 0 240 239 down screen mouse
+step 2
+pointer 0 240 239 up screen mouse
+step 2
+expect run.active 0
+pointer 0 450 317 down screen mouse
+step 2
+pointer 0 450 317 up screen mouse
+step 2
+pointer 0 150 178 down screen mouse
+step 2
+pointer 0 150 178 up screen mouse
+step 2
+expect screen 3
+expect profile.runs_started 1
+press confirm 1
+step 2
+press confirm 1
+step 2
+press end_turn 1
+step 2
+press confirm 1
+step 2
+expect run.turn 2
+expect run.player_hp 50
+expect run.enemy_hp 24
+expect run.hand [1,1,0,0]
+press back 1
+step 2
+pointer 0 320 219 down screen mouse
+step 2
+pointer 0 320 219 up screen mouse
+step 2
+expect overlay 2
+step 20
+pointer 0 240 239 down screen mouse
+step 2
+pointer 0 240 239 up screen mouse
+step 2
+expect screen 0
+expect run.active 1
+expect save_requests 4
+step 30
+restart
+step 10
+expect load_result 1
+expect run.active 1
+expect focus_id 1
+expect run.turn 2
+expect run.player_hp 50
+expect run.enemy_hp 24
+expect run.hand [1,1,0,0]
+step 10
+press confirm 1
+step 2
+expect screen 3
+expect run.hand [1,1,0,0]
+step 30
+golden resumed
+press confirm 1
+step 2
+expect run.enemy_hp 24
+expect run.cards_played 4
+step 10

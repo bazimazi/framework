@@ -9,7 +9,8 @@
 //                         with the same feature id
 // A contact touches while its manifold has points (surfaces within the speculative distance);
 // a sensor pair touches while the shapes overlap (some point with separation < 0). Events follow
-// the merge order, so they are deterministic. The new table is built on the arena and copied back.
+// the merge order, so they are deterministic. The merge runs in place (new contacts aside on the
+// arena, merged in from the back); a step with no active shape (a world at rest) skips it.
 // bmf-lint: sim
 
 static inline u64 phys_contact_key(const phys_contact* c) { return ((u64)(u32)c->shape_a << 32) | (u32)c->shape_b; }
@@ -152,39 +153,56 @@ static b32 phys_contact_update(bmf_phys_world* w, i32 a, i32 b, const bmf_phys_m
 
 void phys_update_contacts(bmf_phys_world* w, f32 dt, bmf_arena* arena) {
     w->event_count = 0;
+    bmf_zone_begin(BMF_ZONE_PHYS_BROADPHASE);
     phys_broad_result broad = phys_broadphase(w, dt, arena);
+    bmf_zone_end(BMF_ZONE_PHYS_BROADPHASE);
     if (w->max_contacts == 0) {
         w->contacts_dropped += broad.pair_count;
         return;
     }
+    // No shape on an active body (a world at rest, 1B-10): no pairs, and every contact is between
+    // two inactive bodies, so the merge below would keep the whole table as it is, without events.
+    if (broad.active_count == 0) return;
+    bmf_zone_begin(BMF_ZONE_PHYS_NARROWPHASE);   // manifolds and the merge into the contact table
     bmf_phys_manifold* manifolds = (bmf_phys_manifold*)bmf_arena_push(arena, (i64)(broad.pair_count > 0 ? broad.pair_count : 1) * (i64)sizeof(bmf_phys_manifold));
     phys_narrow_job narrow = { w, broad.pairs, dt, manifolds };
     if (broad.pair_count >= phys_narrow_parallel_min) bmf_job_parallel_for(broad.pair_count, PHYS_NARROW_CHUNK, phys_narrow_range, &narrow);
     else phys_narrow_range(&narrow, 0, broad.pair_count);   // too little work to wake workers for
-    phys_contact* old = phys_contacts(w);
+    // The merge, in place (key order: the same decisions, events and counts as building a new
+    // table). Pass 1 walks the table and the pairs together: kept and updated contacts are
+    // compacted to the front of the table (the write index never passes the read index, so
+    // nothing unread is overwritten), new contacts go to `fresh`. Pass 2 merges `fresh` in from
+    // the back. Contacts that stay where they are (a sleeping pile) are not copied.
+    phys_contact* table = phys_contacts(w);
     i32 old_count = w->contact_count;
-    phys_contact* table = (phys_contact*)bmf_arena_push(arena, (i64)w->max_contacts * (i64)sizeof(phys_contact));
-    i32 count = 0;
+    phys_contact* fresh = (phys_contact*)bmf_arena_push(arena, (i64)(broad.pair_count > 0 ? broad.pair_count : 1) * (i64)sizeof(phys_contact));
+    i32 kept = 0, fresh_count = 0;   // kept + fresh_count = the contacts so far (at most max_contacts)
     i32 i = 0, j = 0;
     while (i < old_count || j < broad.pair_count) {
-        u64 old_key = i < old_count ? phys_contact_key(&old[i]) : ~(u64)0;
+        u64 old_key = i < old_count ? phys_contact_key(&table[i]) : ~(u64)0;
         u64 new_key = j < broad.pair_count ? broad.pairs[j] : ~(u64)0;
         if (old_key < new_key) {   // not paired this step
             // Two inactive bodies (asleep or static, 1B-10) are not paired by the broadphase: their
             // contact is kept as it was (manifold and impulses for the wake, no events).
-            if (!phys_body_active(w, phys_shape_bodies(w)[old[i].shape_a]) && !phys_body_active(w, phys_shape_bodies(w)[old[i].shape_b]) &&
-                count < w->max_contacts) {
-                table[count++] = old[i];
+            if (!phys_body_active(w, phys_shape_bodies(w)[table[i].shape_a]) && !phys_body_active(w, phys_shape_bodies(w)[table[i].shape_b]) &&
+                kept + fresh_count < w->max_contacts) {
+                if (kept != i) table[kept] = table[i];
+                kept++;
             } else {
-                phys_emit_end(w, &old[i]);
+                phys_emit_end(w, &table[i]);
             }
             i++;
             continue;
         }
-        const phys_contact* previous = old_key == new_key ? &old[i] : 0;
+        const phys_contact* previous = old_key == new_key ? &table[i] : 0;
         i32 a = (i32)(new_key >> 32), b = (i32)(new_key & 0xFFFFFFFFu);
-        if (count < w->max_contacts) {
-            if (phys_contact_update(w, a, b, &manifolds[j], previous, &table[count])) count++;
+        if (kept + fresh_count < w->max_contacts) {
+            if (previous) {
+                phys_contact updated;   // built aside: table[kept] may be the previous contact itself
+                if (phys_contact_update(w, a, b, &manifolds[j], previous, &updated)) table[kept++] = updated;
+            } else if (phys_contact_update(w, a, b, &manifolds[j], 0, &fresh[fresh_count])) {
+                fresh_count++;
+            }
         } else {
             w->contacts_dropped++;
             if (previous) phys_emit_end(w, previous);
@@ -192,8 +210,14 @@ void phys_update_contacts(bmf_phys_world* w, f32 dt, bmf_arena* arena) {
         if (previous) i++;
         j++;
     }
-    bmf_memcpy(old, table, (i64)count * (i64)sizeof(phys_contact));
-    w->contact_count = count;
+    // Pass 2: both runs are sorted and their keys distinct (fresh pairs were not in the table).
+    i32 t = kept - 1, f = fresh_count - 1;
+    for (i32 o = kept + fresh_count - 1; f >= 0; o--) {
+        if (t >= 0 && phys_contact_key(&table[t]) > phys_contact_key(&fresh[f])) table[o] = table[t--];
+        else table[o] = fresh[f--];
+    }
+    w->contact_count = kept + fresh_count;
+    bmf_zone_end(BMF_ZONE_PHYS_NARROWPHASE);
 }
 
 void phys_remove_shape_contacts(bmf_phys_world* w, i32 shape) {

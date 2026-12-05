@@ -1,0 +1,62 @@
+# emberdeck: every main screen by keyboard: title, deck builder, settings, battle with the card
+# detail panel, the foe's intent tooltip, the pause menu and a confirmation dialog (back closes both).
+seed 5
+size 640x360
+step 30
+expect screen 0
+expect focus_id 2
+golden title
+press down 1
+step 2
+press confirm 1
+step 2
+expect screen 1
+step 30
+golden builder
+press back 1
+step 2
+press down 1
+step 2
+press confirm 1
+step 2
+expect screen 2
+step 30
+golden settings
+press back 1
+step 2
+press up 1
+step 2
+press up 1
+step 2
+press confirm 1
+step 2
+expect screen 3
+expect run.hand [0,0,1,4,0]
+step 30
+golden battle
+press up 1
+step 2
+expect focus_id 32
+step 20
+press back 1
+step 2
+expect overlay 1
+step 20
+golden pause
+press down 1
+step 2
+press down 1
+step 2
+press confirm 1
+step 2
+expect overlay 2
+expect focus_id 51
+step 20
+golden confirm
+press back 1
+step 2
+expect overlay 1
+press back 1
+step 2
+expect overlay 0
+step 10

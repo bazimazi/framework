@@ -8,7 +8,7 @@
 //               sliding back and forth (its velocity is reversed every 2 s)
 //   2 joints    a chain of revolute links, a welded beam, a disc on a distance spring and a box
 //               pulled by a mouse joint
-// The world is reflected (BMF_T_PHYS), so the protocol reads it:
+// The world is reflected (BMF_FIELD_PHYS), so the protocol reads it:
 //   get phys.body_count, get phys.body[1].position, get phys.joint[0], dump phys,
 //   phys query ray -10 2 20 0, phys draw on
 // bmf-lint: sim
@@ -49,7 +49,7 @@ static bmf_phys_joint_desc physics_joint(bmf_phys_world* w, bmf_phys_joint_type 
 
 static void physics_scene_falling(bmf_phys_world* w) {
     bmf_phys_body_desc ground = bmf_phys_body_desc_default();
-    ground.type = BMF_PHYS_STATIC;
+    ground.type = BMF_PHYS_BODY_STATIC;
     bmf_handle ground_body = bmf_phys_body_create(w, &ground);
     bmf_phys_shape_desc material = bmf_phys_shape_desc_default();
     bmf_v2 floor[3] = { { -10.0f, 0.0f }, { 0.0f, -1.0f }, { 10.0f, 0.0f } };
@@ -82,13 +82,13 @@ static void physics_scene_falling(bmf_phys_world* w) {
 }
 
 static void physics_scene_stack(physics_state* s, bmf_phys_world* w) {
-    physics_body(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, -1.0f), physics_box(12.0f, 1.0f));
-    for (i32 i = 0; i < 5; i++) physics_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(-6.0f, 0.5f + (f32)i), physics_box(0.5f, 0.5f));
-    physics_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(-2.0f, 3.0f), bmf_phys_geometry_capsule(bmf_v2_make(-0.6f, 0.0f), bmf_v2_make(0.6f, 0.0f), 0.3f));
-    physics_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(0.5f, 4.0f), bmf_phys_geometry_polygon(bmf_phys_polygon_make_rounded_box(0.6f, 0.3f, 0.15f)));
+    physics_body(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), physics_box(12.0f, 1.0f));
+    for (i32 i = 0; i < 5; i++) physics_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(-6.0f, 0.5f + (f32)i), physics_box(0.5f, 0.5f));
+    physics_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(-2.0f, 3.0f), bmf_phys_geometry_capsule(bmf_v2_make(-0.6f, 0.0f), bmf_v2_make(0.6f, 0.0f), 0.3f));
+    physics_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(0.5f, 4.0f), bmf_phys_geometry_polygon(bmf_phys_polygon_make_rounded_box(0.6f, 0.3f, 0.15f)));
     // A sensor area over the platform's path.
     bmf_phys_body_desc sensor_body = bmf_phys_body_desc_default();
-    sensor_body.type = BMF_PHYS_STATIC;
+    sensor_body.type = BMF_PHYS_BODY_STATIC;
     sensor_body.position = bmf_v2_make(6.0f, 3.0f);
     bmf_handle sensor = bmf_phys_body_create(w, &sensor_body);
     bmf_phys_shape_desc sensor_shape = bmf_phys_shape_desc_default();
@@ -97,50 +97,50 @@ static void physics_scene_stack(physics_state* s, bmf_phys_world* w) {
     bmf_phys_shape_create(w, sensor, &sensor_shape);
     // A kinematic platform with a box riding on it.
     bmf_phys_body_desc platform = bmf_phys_body_desc_default();
-    platform.type = BMF_PHYS_KINEMATIC;
+    platform.type = BMF_PHYS_BODY_KINEMATIC;
     platform.position = bmf_v2_make(4.0f, 1.0f);
     platform.velocity = bmf_v2_make(1.5f, 0.0f);
     s->platform = bmf_phys_body_create(w, &platform);
     bmf_phys_shape_desc platform_shape = bmf_phys_shape_desc_default();
     platform_shape.geometry = physics_box(1.2f, 0.2f);
     bmf_phys_shape_create(w, s->platform, &platform_shape);
-    physics_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(4.0f, 1.7f), physics_box(0.4f, 0.4f));
+    physics_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(4.0f, 1.7f), physics_box(0.4f, 0.4f));
 }
 
 static void physics_scene_joints(bmf_phys_world* w) {
-    physics_body(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, -1.0f), physics_box(12.0f, 1.0f));
+    physics_body(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), physics_box(12.0f, 1.0f));
     bmf_phys_body_desc anchor_desc = bmf_phys_body_desc_default();
-    anchor_desc.type = BMF_PHYS_STATIC;
+    anchor_desc.type = BMF_PHYS_BODY_STATIC;
     anchor_desc.position = bmf_v2_make(-8.0f, 8.0f);
     bmf_handle previous = bmf_phys_body_create(w, &anchor_desc);
     for (i32 i = 0; i < 6; i++) {   // a chain released horizontally
-        bmf_handle link = physics_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(-7.75f + 0.5f * (f32)i, 8.0f), physics_box(0.25f, 0.06f));
+        bmf_handle link = physics_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(-7.75f + 0.5f * (f32)i, 8.0f), physics_box(0.25f, 0.06f));
         bmf_phys_joint_desc d = physics_joint(w, BMF_PHYS_JOINT_REVOLUTE, previous, link, bmf_v2_make(-8.0f + 0.5f * (f32)i, 8.0f));
         bmf_phys_joint_create(w, &d);
         previous = link;
     }
     bmf_phys_body_desc wall_desc = bmf_phys_body_desc_default();   // a beam of 3 welded boxes on a wall
-    wall_desc.type = BMF_PHYS_STATIC;
+    wall_desc.type = BMF_PHYS_BODY_STATIC;
     wall_desc.position = bmf_v2_make(-2.0f, 4.0f);
     previous = bmf_phys_body_create(w, &wall_desc);
     for (i32 i = 0; i < 3; i++) {
-        bmf_handle beam = physics_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(-1.5f + (f32)i, 4.0f), physics_box(0.5f, 0.1f));
+        bmf_handle beam = physics_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(-1.5f + (f32)i, 4.0f), physics_box(0.5f, 0.1f));
         bmf_phys_joint_desc d = physics_joint(w, BMF_PHYS_JOINT_WELD, previous, beam, bmf_v2_make(-2.0f + (f32)i, 4.0f));
         bmf_phys_joint_create(w, &d);
         previous = beam;
     }
     bmf_phys_body_desc hook_desc = bmf_phys_body_desc_default();   // a disc on a 1 Hz spring
-    hook_desc.type = BMF_PHYS_STATIC;
+    hook_desc.type = BMF_PHYS_BODY_STATIC;
     hook_desc.position = bmf_v2_make(4.0f, 7.0f);
     bmf_handle hook = bmf_phys_body_create(w, &hook_desc);
-    bmf_handle disc = physics_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(4.0f, 4.0f), bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.35f));
+    bmf_handle disc = physics_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(4.0f, 4.0f), bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.35f));
     bmf_phys_joint_desc spring = physics_joint(w, BMF_PHYS_JOINT_DISTANCE, hook, disc, bmf_v2_make(4.0f, 7.0f));
     spring.local_anchor_b = bmf_v2_make(0.0f, 0.0f);
     spring.length = 2.0f;
     spring.hertz = 1.0f;
     spring.damping_ratio = 0.1f;
     bmf_phys_joint_create(w, &spring);
-    bmf_handle crate = physics_body(w, BMF_PHYS_DYNAMIC, bmf_v2_make(8.0f, 0.5f), physics_box(0.5f, 0.5f));   // pulled up and left
+    bmf_handle crate = physics_body(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(8.0f, 0.5f), physics_box(0.5f, 0.5f));   // pulled up and left
     bmf_phys_joint_desc mouse = physics_joint(w, BMF_PHYS_JOINT_MOUSE, 0, crate, bmf_v2_make(8.3f, 0.8f));
     mouse.target = bmf_v2_make(7.0f, 3.0f);
     mouse.hertz = 2.0f;
@@ -188,11 +188,11 @@ static void physics_draw(bmf_ctx* cx, const void* state, f32 alpha) {
 }
 
 static const bmf_field physics_fields[] = {
-    { "ticks", BMF_T_I32, offsetof(physics_state, ticks), 1, 0 },
-    { "scene", BMF_T_I32, offsetof(physics_state, scene), 1, 0 },
-    { "view", BMF_T_V2, offsetof(physics_state, view), 1, 0 },
-    { "zoom", BMF_T_F32, offsetof(physics_state, zoom), 1, 0 },
-    { "phys", BMF_T_PHYS, offsetof(physics_state, phys.world), 1, 0 },
+    { "ticks", BMF_FIELD_I32, offsetof(physics_state, ticks), 1, 0 },
+    { "scene", BMF_FIELD_I32, offsetof(physics_state, scene), 1, 0 },
+    { "view", BMF_FIELD_V2, offsetof(physics_state, view), 1, 0 },
+    { "zoom", BMF_FIELD_F32, offsetof(physics_state, zoom), 1, 0 },
+    { "phys", BMF_FIELD_PHYS, offsetof(physics_state, phys.world), 1, 0 },
 };
 
 static const bmf_game_desc physics_game = {

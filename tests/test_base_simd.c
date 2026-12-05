@@ -68,3 +68,36 @@ static void test_simd_integer_and_memory(bmf_test* t) {
     bmf_check_eq_u64(t, simd_bits(bmf_f32x4_sum(v)), simd_bits(15.0f), __FILE__, __LINE__, "fixed-order sum");
     bmf_check(t, bmf_i32x4_any(v > 7.0f) && !bmf_i32x4_any(v > 8.0f), __FILE__, __LINE__, "any");
 }
+
+// ---------------------------------------------------------------- base.cpu.dispatch (task 2-50)
+// The AVX2 decision from raw CPUID / XGETBV values: every condition is needed (the CPU's AVX and
+// AVX2 bits, the OS's OSXSAVE bit and its XMM + YMM state in XCR0, CPUID leaf 7 present), and
+// bmf_cpu_init(1) forces the baseline path.
+static void test_cpu_dispatch(bmf_test* t) {
+    u32 osxsave = 1u << 27, avx = 1u << 28, avx2 = 1u << 5;
+    struct { u32 max_leaf, leaf1_ecx, leaf7_ebx; u64 xcr0; b32 expected; const char* what; } cases[] = {
+        { 7, osxsave | avx, avx2, 0x7, 1, "everything: AVX2" },
+        { 0x20, osxsave | avx | 0x1u, avx2 | 0x8u, 0xE7, 1, "other bits set too (AVX-512 state in XCR0, SSE3, BMI1)" },
+        { 7, avx, avx2, 0x7, 0, "no OSXSAVE: the OS does not save YMM (XCR0 unreadable)" },
+        { 7, osxsave, avx2, 0x7, 0, "no AVX bit" },
+        { 7, osxsave | avx, 0, 0x7, 0, "no AVX2 bit" },
+        { 7, osxsave | avx, avx2, 0x3, 0, "XCR0 without YMM state" },
+        { 7, osxsave | avx, avx2, 0x5, 0, "XCR0 without XMM state" },
+        { 7, osxsave | avx, avx2, 0x0, 0, "XCR0 zero" },
+        { 6, osxsave | avx, avx2, 0x7, 0, "no leaf 7 (a stale leaf 7 value is ignored)" },
+    };
+    for (i32 c = 0; c < (i32)(sizeof cases / sizeof cases[0]); c++)
+        bmf_check_eq_i64(t, bmf_cpu_avx2_usable(cases[c].max_leaf, cases[c].leaf1_ecx, cases[c].leaf7_ebx, cases[c].xcr0), cases[c].expected,
+                         __FILE__, __LINE__, cases[c].what);
+    bmf_cpu_features saved = bmf_cpu;
+    bmf_cpu_init(1);
+    bmf_check(t, !bmf_cpu.avx2 && bmf_cpu.forced_baseline && bmf_cstr_eq(bmf_cpu_path_name(), "baseline"), __FILE__, __LINE__,
+              "forced: the baseline path");
+    b32 supported = bmf_cpu.avx2_supported;
+    bmf_cpu_init(0);
+    bmf_check(t, bmf_cpu.avx2 == supported && bmf_cpu.avx2_supported == supported && !bmf_cpu.forced_baseline, __FILE__, __LINE__,
+              "auto: AVX2 exactly when supported");
+    bmf_check(t, bmf_cstr_eq(bmf_cpu_path_name(), supported ? "avx2" : "baseline"), __FILE__, __LINE__, "path name");
+    bmf_cpu = saved;
+    bmf_test_note(t, supported ? "this CPU and OS: AVX2 usable" : "this CPU and OS: no AVX2 (the AVX2 twins are not run here)");
+}

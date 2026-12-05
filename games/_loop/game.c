@@ -23,10 +23,10 @@ static const f32 LOOP_HALF_WIDTH = 10.0f;
 static const f32 LOOP_HALF_HEIGHT = 5.625f;
 
 static const bmf_field loop_fields[] = {
-    { "position", BMF_T_V2, offsetof(loop_state, position), 1, 0 },
-    { "velocity", BMF_T_V2, offsetof(loop_state, velocity), 1, 0 },
-    { "bounces", BMF_T_I32, offsetof(loop_state, bounces), 1, 0 },
-    { "reversals", BMF_T_I32, offsetof(loop_state, reversals), 1, 0 },
+    { "position", BMF_FIELD_V2, offsetof(loop_state, position), 1, 0 },
+    { "velocity", BMF_FIELD_V2, offsetof(loop_state, velocity), 1, 0 },
+    { "bounces", BMF_FIELD_I32, offsetof(loop_state, bounces), 1, 0 },
+    { "reversals", BMF_FIELD_I32, offsetof(loop_state, reversals), 1, 0 },
 };
 
 static const bmf_action loop_actions[] = {

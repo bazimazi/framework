@@ -17,13 +17,13 @@ typedef struct crash_test_state {
 } crash_test_state;
 
 static const bmf_field CRASH_TEST_FIELDS[] = {
-    { "ticks", BMF_T_I32, offsetof(crash_test_state, ticks), 1, 0 },
-    { "jumps", BMF_T_I32, offsetof(crash_test_state, jumps), 1, 0 },
-    { "mode", BMF_T_I32, offsetof(crash_test_state, mode), 1, 0 },
-    { "crash_tick", BMF_T_I32, offsetof(crash_test_state, crash_tick), 1, 0 },
-    { "zero", BMF_T_I32, offsetof(crash_test_state, zero), 1, 0 },
-    { "rng", BMF_T_RNG, offsetof(crash_test_state, rng), 1, 0 },
-    { "pos", BMF_T_V2, offsetof(crash_test_state, pos), 4, 0 },
+    { "ticks", BMF_FIELD_I32, offsetof(crash_test_state, ticks), 1, 0 },
+    { "jumps", BMF_FIELD_I32, offsetof(crash_test_state, jumps), 1, 0 },
+    { "mode", BMF_FIELD_I32, offsetof(crash_test_state, mode), 1, 0 },
+    { "crash_tick", BMF_FIELD_I32, offsetof(crash_test_state, crash_tick), 1, 0 },
+    { "zero", BMF_FIELD_I32, offsetof(crash_test_state, zero), 1, 0 },
+    { "rng", BMF_FIELD_RNG, offsetof(crash_test_state, rng), 1, 0 },
+    { "pos", BMF_FIELD_V2, offsetof(crash_test_state, pos), 4, 0 },
 };
 
 static const bmf_action CRASH_TEST_ACTIONS[] = {

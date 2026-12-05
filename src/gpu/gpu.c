@@ -30,6 +30,18 @@ typedef struct gpu_texture_info {
     const char* label;
 } gpu_texture_info;
 
+// Timing (task 2-40, gpu.h "timing"): one ring slot per frame in flight, slot = frame % ring size.
+// READY and INVALID wait for bmf_gpu_timing_pop.
+enum { GPU_TIMING_FREE = 0, GPU_TIMING_RECORDING = 1, GPU_TIMING_PENDING = 2, GPU_TIMING_READY = 3, GPU_TIMING_INVALID = 4 };
+
+typedef struct gpu_timing_slot {
+    i32 state;                                   // GPU_TIMING_*
+    i32 pass_count;                              // timed passes (stamps 2p, 2p + 1)
+    u64 frame;                                   // the frame number this slot holds
+    const char* labels[BMF_GPU_TIMING_PASSES];
+    u64 pass_ns[BMF_GPU_TIMING_PASSES];          // READY: the durations
+} gpu_timing_slot;
+
 static struct {
     b32 running;
     bmf_gpu_desc desc;
@@ -49,6 +61,9 @@ static struct {
     bmf_gpu_format pass_depth_format;
     bmf_gpu_pipeline pass_last_pipeline;   // {0} at pass start
     bmf_gpu_bindset pass_last_bindset;
+    bmf_gpu_scissor pass_scissor;          // the last draw's scissor resolved (off = {0, 0, width, height})
+    i32 pass_width;                        // color target size in pixels
+    i32 pass_height;
     b32 pass_first_draw;
     b32 pass_dropped;              // a surface pass while the surface is unusable: validate only
 
@@ -57,6 +72,21 @@ static struct {
 
     bmf_gpu_stats frame;           // counters of the frame in progress
     bmf_gpu_stats last;            // counters of the last completed frame
+
+    // Timing (task 2-40).
+    b32 timing_on;
+    const char* timing_reason;     // why timing_on is 0
+    const char* timing_adapter;
+    b32 timing_software;
+    b32 timing_frame;              // the frame in progress is timed (its slot was free)
+    i32 timing_pass;               // the current pass's index among the frame's timed passes, -1 = untimed
+    u64 timing_pop_frame;          // the next frame bmf_gpu_timing_pop looks at
+    u64 timing_poll_frame;         // the oldest frame that may still be in flight
+    u64 timing_frames_timed;
+    u64 timing_dropped;
+    u64 timing_invalid;
+    u64 timing_untimed_passes;
+    gpu_timing_slot timing[BMF_GPU_TIMING_FRAMES];
 
     bmf_pool buffer_pool;
     bmf_pool texture_pool;
@@ -115,6 +145,115 @@ static inline i32 gpu_vertex_format_bytes(bmf_gpu_vertex_format f) {
     return 0;
 }
 
+// ---------------------------------------------------------------- timing backends (task 2-40)
+#if defined(BMF_BUILD_TESTS)
+// The fake GPU clock of the null backend (gpu.h bmf_gpu_test_timing). Kept outside gpu_frontend,
+// which init and shutdown clear: a test sets it before bmf_gpu_init.
+static bmf_gpu_test_timing gpu_test_timing;
+static struct {
+    u64 clock;
+    u64 ticks[BMF_GPU_TIMING_FRAMES][BMF_GPU_TIMING_PASSES * 2];
+} gpu_fake_timing;
+
+void bmf_gpu_test_timing_fake(const bmf_gpu_test_timing* fake) {
+    bmf_memset(&gpu_test_timing, 0, sizeof gpu_test_timing);
+    if (fake) gpu_test_timing = *fake;
+    gpu_fake_timing.clock = 1000000;
+}
+#endif
+
+// Timestamp `index` of the frame in `slot`: 2p at pass p's begin, 2p + 1 at its end. D3D11 ends a
+// timestamp query; WebGPU writes both stamps through the pass descriptor (nothing here).
+static void gpu_timing_backend_stamp(i32 slot, i32 index) {
+#if BMF_OS_WINDOWS
+    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_timing_stamp(slot, index);
+#endif
+#if defined(BMF_BUILD_TESTS)
+    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_NULL) {
+        u64 frame = gpu_frontend.timing[slot].frame;
+        gpu_fake_timing.clock += index % 2 == 0 ? 7u : (frame * 16 + (u64)(index / 2) + 1) * 1000;
+        gpu_fake_timing.ticks[slot][index] = gpu_fake_timing.clock;
+    }
+#endif
+    (void)slot;
+    (void)index;
+}
+
+// Reads the stamps of the frame in `slot` without waiting (`flush`: D3D11 may flush the queue; the
+// fake ignores its latency). GPU_TIMING_READ_OK fills ticks[0 .. 2 * pass_count) and the ticks
+// per second; READ_INVALID = a disjoint frame; READ_PENDING = not back yet.
+static i32 gpu_timing_backend_read(i32 slot, const gpu_timing_slot* s, u64* ticks, u64* frequency, b32 flush) {
+#if BMF_OS_WINDOWS
+    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) return gpu_d3d11_timing_read(slot, s->pass_count, ticks, frequency, flush);
+#endif
+#if BMF_OS_WEB
+    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) {
+        if (s->pass_count == 0) return GPU_TIMING_READ_OK;   // nothing was resolved for this frame
+        *frequency = 1000000000ull;                           // WebGPU timestamps are nanoseconds
+        return gpu_webgpu_timing_read(slot, s->pass_count, ticks);
+    }
+#endif
+#if defined(BMF_BUILD_TESTS)
+    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_NULL) {
+        if (s->pass_count == 0) return GPU_TIMING_READ_OK;   // nothing was measured (like WebGPU)
+        if (!flush && gpu_frontend.last.frames < s->frame + (u64)gpu_test_timing.latency_frames) return GPU_TIMING_READ_PENDING;
+        // Like D3D11: the stamps and the frequency are read either way; the disjoint flag decides.
+        for (i32 i = 0; i < s->pass_count * 2; i++) ticks[i] = gpu_fake_timing.ticks[slot][i];
+        *frequency = gpu_test_timing.frequency;
+        b32 disjoint = gpu_test_timing.disjoint_every && s->frame % gpu_test_timing.disjoint_every == gpu_test_timing.disjoint_phase;
+        return disjoint ? GPU_TIMING_READ_INVALID : GPU_TIMING_READ_OK;
+    }
+#endif
+    (void)slot;
+    (void)s;
+    (void)ticks;
+    (void)frequency;
+    (void)flush;
+    return GPU_TIMING_READ_INVALID;
+}
+
+// Ticks of a `frequency` Hz clock in nanoseconds, without overflow for clocks up to 18 GHz.
+static inline u64 gpu_timing_ns(u64 ticks, u64 frequency) {
+    return ticks / frequency * 1000000000ull + ticks % frequency * 1000000000ull / frequency;
+}
+
+// Tries to read the PENDING frame in `slot`: READY with its durations, INVALID, FREE when it had
+// no timed pass, or still PENDING. Returns 1 when it is no longer pending.
+static b32 gpu_timing_read(i32 slot, b32 flush) {
+    gpu_timing_slot* s = &gpu_frontend.timing[slot];
+    u64 ticks[BMF_GPU_TIMING_PASSES * 2];
+    u64 frequency = 0;
+    i32 result = gpu_timing_backend_read(slot, s, ticks, &frequency, flush);
+    if (result == GPU_TIMING_READ_PENDING) return 0;
+    if (s->pass_count == 0) {   // a frame without timed passes (D3D11 read its disjoint query): no result
+        s->state = GPU_TIMING_FREE;
+        return 1;
+    }
+    b32 valid = result == GPU_TIMING_READ_OK && frequency > 0;
+    for (i32 p = 0; p < s->pass_count && valid; p++) valid = ticks[2 * p + 1] >= ticks[2 * p];
+    if (!valid) {
+        gpu_frontend.timing_invalid++;
+        s->state = GPU_TIMING_INVALID;   // popped as invalid, so a report knows its frame
+        return 1;
+    }
+    for (i32 p = 0; p < s->pass_count; p++) s->pass_ns[p] = gpu_timing_ns(ticks[2 * p + 1] - ticks[2 * p], frequency);
+    s->state = GPU_TIMING_READY;
+    gpu_frontend.timing_frames_timed++;
+    return 1;
+}
+
+// Reads the frames in flight in frame order, up to the first one not back yet (results stay in
+// order; on every backend later frames finish later). `through_frame` limits it.
+static void gpu_timing_poll(u64 through_frame, b32 flush) {
+    while (gpu_frontend.timing_poll_frame <= through_frame) {
+        u64 frame = gpu_frontend.timing_poll_frame;
+        i32 slot = (i32)(frame % BMF_GPU_TIMING_FRAMES);
+        gpu_timing_slot* s = &gpu_frontend.timing[slot];
+        if (s->frame == frame && s->state == GPU_TIMING_PENDING && !gpu_timing_read(slot, flush)) return;
+        gpu_frontend.timing_poll_frame++;
+    }
+}
+
 // ---------------------------------------------------------------- init and surface
 bmf_err bmf_gpu_init(const bmf_gpu_desc* desc) {
     BMF_ASSERT(!gpu_frontend.running && "bmf_gpu_init: already running (call bmf_gpu_shutdown first)");
@@ -163,6 +302,38 @@ bmf_err bmf_gpu_init(const bmf_gpu_desc* desc) {
         }
     }
 #endif
+
+    // Timing (task 2-40): on when requested and the backend can measure; else the reason.
+    gpu_frontend.timing_reason = "not requested (bmf_gpu_desc.timing: debug and BMF_AGENT builds)";
+    gpu_frontend.timing_adapter = "";
+    gpu_frontend.timing_pass = -1;
+    gpu_frontend.timing_pop_frame = 1;
+    gpu_frontend.timing_poll_frame = 1;
+    if (desc->timing) {
+        if (desc->backend == BMF_GPU_BACKEND_NULL) {
+            gpu_frontend.timing_reason = "the null backend has no GPU (--no-gpu, or no device)";
+#if defined(BMF_BUILD_TESTS)
+            if (gpu_test_timing.on) {
+                gpu_frontend.timing_on = 1;
+                gpu_frontend.timing_adapter = "fake clock (tests)";
+            }
+#endif
+        }
+#if BMF_OS_WINDOWS
+        if (desc->backend == BMF_GPU_BACKEND_D3D11) {
+            gpu_frontend.timing_on = gpu_d3d11_timing_init();
+            gpu_frontend.timing_reason = "the D3D11 device cannot create timestamp queries";
+            gpu_frontend.timing_adapter = gpu_d3d11.adapter_name;
+            gpu_frontend.timing_software = gpu_d3d11.warp;
+        }
+#endif
+#if BMF_OS_WEB
+        if (desc->backend == BMF_GPU_BACKEND_WEBGPU) {
+            gpu_frontend.timing_on = gpu_webgpu_timing_init(&gpu_frontend.timing_adapter, &gpu_frontend.timing_software);
+            gpu_frontend.timing_reason = "the WebGPU device has no timestamp-query feature";
+        }
+#endif
+    }
     return BMF_OK;
 }
 
@@ -494,12 +665,46 @@ b32 bmf_gpu_begin_frame(void) {
     if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_begin_frame();
 #endif
     gpu_frontend.frame_surface_usable = usable;
+    gpu_frontend.timing_frame = 0;
+    if (gpu_frontend.timing_on) {
+        // This frame's slot. When the frame that had it (BMF_GPU_TIMING_FRAMES or more earlier) is
+        // still in flight or its result was not taken yet (bmf_gpu_timing_pop is in frame order and
+        // may wait for an older frame), this frame is not timed (dropped): never a wait, and the
+        // older result is kept, however late it comes (a GPU far behind, like SwiftShader under a
+        // fast page loop; a query that never comes back means a lost device, which ends the run).
+        u64 frame = gpu_frontend.last.frames + 1;
+        i32 slot = (i32)(frame % BMF_GPU_TIMING_FRAMES);
+        gpu_timing_slot* s = &gpu_frontend.timing[slot];
+        if (s->state != GPU_TIMING_FREE) {
+            gpu_frontend.timing_dropped++;
+        } else {
+            gpu_frontend.timing_frame = 1;
+            s->state = GPU_TIMING_RECORDING;
+            s->frame = frame;
+            s->pass_count = 0;
+#if BMF_OS_WINDOWS
+            if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_timing_frame_begin(slot);
+#endif
+        }
+    }
     return usable;
 }
 
 void bmf_gpu_end_frame(void) {
     BMF_ASSERT(gpu_frontend.in_frame && "bmf_gpu_end_frame: not inside a frame");
     BMF_ASSERT(!gpu_frontend.in_pass && "bmf_gpu_end_frame: inside a pass (missing bmf_gpu_end_pass)");
+    if (gpu_frontend.timing_frame) {
+        // Before the backend submits: WebGPU resolves the frame's stamps in its command stream.
+        u64 frame = gpu_frontend.last.frames + 1;
+        i32 slot = (i32)(frame % BMF_GPU_TIMING_FRAMES);
+        gpu_frontend.timing[slot].state = GPU_TIMING_PENDING;
+#if BMF_OS_WINDOWS
+        if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_timing_frame_end(slot);
+#endif
+#if BMF_OS_WEB
+        if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_timing_frame_end(slot, gpu_frontend.timing[slot].pass_count);
+#endif
+    }
 #if BMF_OS_WINDOWS
     if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_end_frame(gpu_frontend.frame_surface_rendered);
 #endif
@@ -511,6 +716,8 @@ void bmf_gpu_end_frame(void) {
     gpu_frontend.frame.frames = gpu_frontend.last.frames + 1;
     gpu_frontend.last = gpu_frontend.frame;
     bmf_memset(&gpu_frontend.frame, 0, sizeof gpu_frontend.frame);
+    gpu_frontend.timing_frame = 0;
+    if (gpu_frontend.timing_on) gpu_timing_poll(gpu_frontend.last.frames, 0);   // results that are back, without waiting
 }
 
 void bmf_gpu_begin_pass(const bmf_gpu_pass_desc* desc) {
@@ -539,19 +746,38 @@ void bmf_gpu_begin_pass(const bmf_gpu_pass_desc* desc) {
     gpu_frontend.pass_depth_format = depth_format;
     gpu_frontend.pass_last_pipeline.id = 0;
     gpu_frontend.pass_last_bindset.id = 0;
+    gpu_frontend.pass_width = color->width;
+    gpu_frontend.pass_height = color->height;
+    gpu_frontend.pass_scissor = (bmf_gpu_scissor){ 0, 0, color->width, color->height };   // backends start a pass with it off
     gpu_frontend.pass_first_draw = 1;
     gpu_frontend.frame.passes++;
     b32 to_surface = desc->color.id == gpu_frontend.surface.id;
     gpu_frontend.pass_dropped = to_surface && !gpu_frontend.frame_surface_usable;
+    gpu_frontend.timing_pass = -1;
     if (gpu_frontend.pass_dropped) return;
     if (to_surface) gpu_frontend.frame_surface_rendered = 1;
+    // Timing: the first BMF_GPU_TIMING_PASSES passes of the frame get a begin stamp before the
+    // pass's clears and an end stamp after its last draw (a dropped pass renders nothing: untimed).
+    i32 timing_slot = (i32)((gpu_frontend.last.frames + 1) % BMF_GPU_TIMING_FRAMES);
+    if (gpu_frontend.timing_frame) {
+        gpu_timing_slot* s = &gpu_frontend.timing[timing_slot];
+        if (s->pass_count < BMF_GPU_TIMING_PASSES) {
+            gpu_frontend.timing_pass = s->pass_count;
+            s->labels[s->pass_count] = desc->label;
+            gpu_timing_backend_stamp(timing_slot, 2 * s->pass_count);
+        } else {
+            gpu_frontend.timing_untimed_passes++;
+        }
+    }
 #if BMF_OS_WINDOWS
     if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11)
         gpu_d3d11_begin_pass(gpu_handle_slot(desc->color.id), desc->depth.id ? gpu_handle_slot(desc->depth.id) : -1, color->width,
                              color->height, desc);
 #endif
 #if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_begin_pass(gpu_handle_slot(desc->color.id), desc->depth.id ? gpu_handle_slot(desc->depth.id) : -1, to_surface, desc);
+    // WebGPU writes the pass's two stamps through its descriptor: query indices 2p, 2p + 1 of the slot's range.
+    i32 query = gpu_frontend.timing_pass >= 0 ? timing_slot * BMF_GPU_TIMING_PASSES * 2 + gpu_frontend.timing_pass * 2 : -1;
+    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_begin_pass(gpu_handle_slot(desc->color.id), desc->depth.id ? gpu_handle_slot(desc->depth.id) : -1, to_surface, query, desc);
 #endif
 }
 
@@ -560,6 +786,13 @@ void bmf_gpu_end_pass(void) {
 #if BMF_OS_WEB
     if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU && !gpu_frontend.pass_dropped) gpu_webgpu_end_pass();
 #endif
+    if (gpu_frontend.timing_pass >= 0) {
+        i32 slot = (i32)((gpu_frontend.last.frames + 1) % BMF_GPU_TIMING_FRAMES);
+        gpu_timing_slot* s = &gpu_frontend.timing[slot];
+        gpu_timing_backend_stamp(slot, 2 * gpu_frontend.timing_pass + 1);
+        s->pass_count = gpu_frontend.timing_pass + 1;
+        gpu_frontend.timing_pass = -1;
+    }
     gpu_frontend.in_pass = 0;
     gpu_frontend.pass_dropped = 0;
     // backend: D3D11 does nothing (it rebinds targets at the next begin_pass).
@@ -570,6 +803,13 @@ void bmf_gpu_draw(const bmf_gpu_draw_desc* desc) {
     BMF_ASSERT(gpu_pipeline_live(desc->pipeline) && "bmf_gpu_draw: pipeline is not live");
     BMF_ASSERT(desc->vertex_count >= 0 && desc->instance_count >= 0 && desc->first_vertex >= 0 && desc->first_instance >= 0 &&
                "bmf_gpu_draw: counts and first indices must be >= 0");
+    const bmf_gpu_scissor* scissor = &desc->scissor;
+    BMF_ASSERT((scissor->w != 0 || (scissor->x == 0 && scissor->y == 0 && scissor->h == 0)) &&
+               "bmf_gpu_draw: scissor off (w = 0) needs x, y and h = 0 too");
+    BMF_ASSERT((scissor->w == 0 || (scissor->w > 0 && scissor->h > 0 && scissor->x >= 0 && scissor->y >= 0 &&
+                                    (i64)scissor->x + scissor->w <= gpu_frontend.pass_width &&
+                                    (i64)scissor->y + scissor->h <= gpu_frontend.pass_height)) &&
+               "bmf_gpu_draw: scissor must have w, h > 0 and lie inside the pass's color target");
     const bmf_gpu_pipeline_desc* pipeline = &gpu_frontend.pipelines[gpu_handle_slot(desc->pipeline.id)];
 #if BMF_DEBUG
     BMF_ASSERT(pipeline->color_format == gpu_frontend.pass_color_format && "bmf_gpu_draw: pipeline color_format differs from the pass color target");
@@ -612,6 +852,11 @@ void bmf_gpu_draw(const bmf_gpu_draw_desc* desc) {
     if (desc->vertex_count == 0 || desc->instance_count == 0) return;
     if (gpu_frontend.pass_first_draw || desc->pipeline.id != gpu_frontend.pass_last_pipeline.id) gpu_frontend.frame.pipeline_changes++;
     if (gpu_frontend.pass_first_draw || desc->bindset.id != gpu_frontend.pass_last_bindset.id) gpu_frontend.frame.bindset_changes++;
+    bmf_gpu_scissor resolved = scissor->w ? *scissor : (bmf_gpu_scissor){ 0, 0, gpu_frontend.pass_width, gpu_frontend.pass_height };
+    b32 scissor_changed = resolved.x != gpu_frontend.pass_scissor.x || resolved.y != gpu_frontend.pass_scissor.y ||
+                          resolved.w != gpu_frontend.pass_scissor.w || resolved.h != gpu_frontend.pass_scissor.h;
+    if (scissor_changed) gpu_frontend.frame.scissor_changes++;
+    gpu_frontend.pass_scissor = resolved;
     gpu_frontend.pass_first_draw = 0;
     gpu_frontend.pass_last_pipeline = desc->pipeline;
     gpu_frontend.pass_last_bindset = desc->bindset;
@@ -620,6 +865,13 @@ void bmf_gpu_draw(const bmf_gpu_draw_desc* desc) {
     gpu_frontend.frame.vertices += (i64)desc->vertex_count * desc->instance_count;
     (void)pipeline;
     if (gpu_frontend.pass_dropped) return;
+    // backend: the scissor first, only when it changed (resolved: off = the whole target).
+#if BMF_OS_WINDOWS
+    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11 && scissor_changed) gpu_d3d11_scissor(&resolved);
+#endif
+#if BMF_OS_WEB
+    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU && scissor_changed) gpu_webgpu_scissor(&resolved);
+#endif
 #if BMF_OS_WINDOWS
     if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) {
         i32 vertex_buffer_slots[BMF_GPU_MAX_VERTEX_BUFFERS] = { -1, -1 };
@@ -684,4 +936,67 @@ bmf_gpu_stats bmf_gpu_get_stats(void) {
     s.pipelines = gpu_frontend.pipeline_pool.live_count;
     s.bindsets = gpu_frontend.bindset_pool.live_count;
     return s;
+}
+
+// ---------------------------------------------------------------- timing (task 2-40)
+bmf_gpu_timing_info bmf_gpu_timing_get_info(void) {
+    bmf_gpu_timing_info info;
+    bmf_memset(&info, 0, sizeof info);
+    info.adapter = "";
+    if (!gpu_frontend.running) {
+        info.reason = "the GPU is not running (no display)";
+        return info;
+    }
+    info.available = gpu_frontend.timing_on;
+    info.reason = gpu_frontend.timing_on ? "" : gpu_frontend.timing_reason;
+    info.adapter = gpu_frontend.timing_adapter;
+    info.software = gpu_frontend.timing_software;
+    info.frames_timed = gpu_frontend.timing_frames_timed;
+    info.dropped = gpu_frontend.timing_dropped;
+    info.invalid = gpu_frontend.timing_invalid;
+    info.untimed_passes = gpu_frontend.timing_untimed_passes;
+    return info;
+}
+
+b32 bmf_gpu_timing_pop(bmf_gpu_timing_frame* out) {
+    if (!gpu_frontend.running || !gpu_frontend.timing_on) return 0;
+    u64 newest = gpu_frontend.last.frames;   // ended frames
+    while (gpu_frontend.timing_pop_frame <= newest) {
+        u64 frame = gpu_frontend.timing_pop_frame;
+        gpu_timing_slot* s = &gpu_frontend.timing[frame % BMF_GPU_TIMING_FRAMES];
+        if (s->frame == frame && s->state == GPU_TIMING_PENDING) return 0;   // in order: wait for it
+        gpu_frontend.timing_pop_frame++;
+        if (s->frame != frame || (s->state != GPU_TIMING_READY && s->state != GPU_TIMING_INVALID)) continue;   // untimed, or without passes
+        out->frame = frame;
+        out->invalid = s->state == GPU_TIMING_INVALID;
+        out->pass_count = out->invalid ? 0 : s->pass_count;
+        for (i32 p = 0; p < BMF_GPU_TIMING_PASSES; p++) {
+            out->labels[p] = p < out->pass_count ? s->labels[p] : 0;
+            out->pass_ns[p] = p < out->pass_count ? s->pass_ns[p] : 0;
+        }
+        s->state = GPU_TIMING_FREE;
+        return 1;
+    }
+    return 0;
+}
+
+i32 bmf_gpu_timing_pending(u64 through_frame) {
+    if (!gpu_frontend.running || !gpu_frontend.timing_on) return 0;
+    i32 pending = 0;
+    for (i32 i = 0; i < BMF_GPU_TIMING_FRAMES; i++)
+        pending += gpu_frontend.timing[i].state == GPU_TIMING_PENDING && gpu_frontend.timing[i].frame <= through_frame;
+    return pending;
+}
+
+i32 bmf_gpu_timing_finish(u64 through_frame, i64 timeout_ns) {
+    BMF_ASSERT(!gpu_frontend.in_frame && "bmf_gpu_timing_finish: inside a frame (it is for reports, never the frame loop)");
+    if (!gpu_frontend.running || !gpu_frontend.timing_on) return 0;
+    if (through_frame > gpu_frontend.last.frames) through_frame = gpu_frontend.last.frames;
+    i64 start = bmf_platform_time_ns();
+    for (;;) {
+        gpu_timing_poll(through_frame, 1);
+        i32 pending = bmf_gpu_timing_pending(through_frame);
+        if (pending == 0 || BMF_OS_WEB || bmf_platform_time_ns() - start >= timeout_ns) return pending;
+        bmf_platform_sleep_ns(100000);   // the GPU is still busy with them
+    }
 }

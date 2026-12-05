@@ -28,7 +28,7 @@ static void test_shot_diff(bmf_test* t) {
     bmf_check(t, r.differing == 1 && r.first_x == 0 && r.first_y == 0 && r.max_channel_diff == 128, __FILE__, __LINE__, "alpha difference");
 
     // The diff image survives a PNG round trip (it is what golden tests write).
-    i64 size = bmf_png_write(diff, 16, 8, png_test_file, (i64)sizeof png_test_file);
+    i64 size = bmf_png_write_stored(diff, 16, 8, png_test_file, (i64)sizeof png_test_file);
     i32 w, h;
     bmf_check_eq_i64(t, bmf_png_read_stored(png_test_file, size, png_test_decoded, (i64)sizeof png_test_decoded, &w, &h), BMF_OK, __FILE__, __LINE__, "diff PNG");
     bmf_check_eq_mem(t, png_test_decoded, diff, (i64)sizeof diff, __FILE__, __LINE__, "diff PNG round trip");
@@ -72,7 +72,7 @@ static void test_shot_capture(bmf_test* t) {
     bmf_check(t, bmf_platform_exe_dir(dir, (i32)sizeof dir) > 0, __FILE__, __LINE__, "exe dir");
     char request[1400], expected[1400], path[1200];
     bmf_fmt_buf(path, (i32)sizeof path, "%sshot_test.png", dir);
-    i64 png_size = bmf_png_write_size(320, 180);
+    i64 png_bound = bmf_png_write_stored_size(320, 180);   // a compressed shot is at most this (2-12)
 
     // Full view: the circle (values[0] = 0.5: 32 px right of the center, radius 64 px).
     bmf_fmt_buf(request, (i32)sizeof request, "shot %s", path);
@@ -83,19 +83,24 @@ static void test_shot_capture(bmf_test* t) {
     bmf_json_key(&w, "path"); bmf_json_string(&w, path);
     bmf_json_key(&w, "width"); bmf_json_i64(&w, 320);
     bmf_json_key(&w, "height"); bmf_json_i64(&w, 180);
-    bmf_json_key(&w, "bytes"); bmf_json_i64(&w, png_size);
-    bmf_json_key(&w, "tick"); bmf_json_i64(&w, 0);
-    bmf_json_object_end(&w);
-    expected[w.len] = '\n';
-    expected[w.len + 1] = 0;
-    protocol_expect(t, request, expected, __LINE__);
+    bmf_json_key(&w, "bytes");
+    expected[w.len] = 0;   // the response up to the size, which depends on the compression
+    protocol_capture.length = 0;
+    bmf_protocol_execute(bmf_str_from_cstr(request));
+    i64 shot_bytes = 0;
+    b32 shot_ok = bmf_str_starts_with(bmf_str_from_cstr(protocol_capture.text), bmf_str_from_cstr(expected)) &&
+                  bmf_parse_i64(bmf_str_slice(bmf_str_from_cstr(protocol_capture.text), w.len,
+                                              bmf_str_find_byte(bmf_str_from_cstr(protocol_capture.text), ',', w.len)), &shot_bytes) == BMF_OK &&
+                  core_test_contains(protocol_capture.text, ",\"tick\":0}");
+    bmf_check(t, shot_ok && shot_bytes > 0 && shot_bytes < png_bound, __FILE__, __LINE__, protocol_capture.text);
 
     bmf_arena* arena = &bmf_core_memory()->permanent;
     i64 mark = bmf_arena_mark(arena);
     bmf_str file;
     bmf_check_eq_i64(t, bmf_platform_file_read(path, arena, &file), BMF_OK, __FILE__, __LINE__, "read the shot back");
+    bmf_check_eq_i64(t, file.len, shot_bytes, __FILE__, __LINE__, "the response's byte count");
     i32 width = 0, height = 0;
-    bmf_check_eq_i64(t, bmf_png_read_stored(file.ptr, file.len, png_test_decoded, (i64)sizeof png_test_decoded, &width, &height), BMF_OK, __FILE__, __LINE__, "decode the shot");
+    bmf_check(t, golden_png_read(file.ptr, file.len, png_test_decoded, (i64)sizeof png_test_decoded, &width, &height), __FILE__, __LINE__, "decode the shot");
     bmf_check(t, width == 320 && height == 180, __FILE__, __LINE__, "320x180");
     const u8* circle = &png_test_decoded[(90 * 320 + 192) * 4];
     const u8* corner = &png_test_decoded[(5 * 320 + 5) * 4];
@@ -104,9 +109,11 @@ static void test_shot_capture(bmf_test* t) {
     // A second shot of the same state is byte-identical.
     static u8 first[320 * 180 * 4];
     bmf_memcpy(first, png_test_decoded, sizeof first);
-    protocol_expect(t, request, expected, __LINE__);
+    protocol_capture.length = 0;
+    bmf_protocol_execute(bmf_str_from_cstr(request));
     bmf_check_eq_i64(t, bmf_platform_file_read(path, arena, &file), BMF_OK, __FILE__, __LINE__, "read again");
-    bmf_check_eq_i64(t, bmf_png_read_stored(file.ptr, file.len, png_test_decoded, (i64)sizeof png_test_decoded, &width, &height), BMF_OK, __FILE__, __LINE__, "decode again");
+    bmf_check_eq_i64(t, file.len, shot_bytes, __FILE__, __LINE__, "the same state gives the same PNG size (deterministic encoding)");
+    bmf_check(t, golden_png_read(file.ptr, file.len, png_test_decoded, (i64)sizeof png_test_decoded, &width, &height), __FILE__, __LINE__, "decode again");
     bmf_image_diff_result r = bmf_image_diff(first, png_test_decoded, 320, 180, 0, 0);
     bmf_check(t, r.differing == 0, __FILE__, __LINE__, "repeat shot identical");
     bmf_arena_pop_to(arena, mark);
@@ -119,7 +126,7 @@ static void test_shot_capture(bmf_test* t) {
     bmf_check(t, core_test_contains(protocol_capture.text, "\"width\":64,\"height\":32"), __FILE__, __LINE__, protocol_capture.text);
     bmf_check_eq_i64(t, arena->used, mark, __FILE__, __LINE__, "the shot gave its memory back");
     bmf_check_eq_i64(t, bmf_platform_file_read(path, arena, &file), BMF_OK, __FILE__, __LINE__, "read the small shot");
-    bmf_check_eq_i64(t, bmf_png_read_stored(file.ptr, file.len, png_test_decoded, (i64)sizeof png_test_decoded, &width, &height), BMF_OK, __FILE__, __LINE__, "decode");
+    bmf_check(t, golden_png_read(file.ptr, file.len, png_test_decoded, (i64)sizeof png_test_decoded, &width, &height), __FILE__, __LINE__, "decode");
     b32 all_red = width == 64 && height == 32;
     for (i32 p = 0; p < 64 * 32 && all_red; p++) all_red = png_test_decoded[p * 4] == 255 && png_test_decoded[p * 4 + 1] == 0;
     bmf_check(t, all_red, __FILE__, __LINE__, "64x32 inside the circle: all red");
@@ -171,7 +178,7 @@ static i32 protocol_phys_drawn_pixels(bmf_test* t, const char* path, i32* leftmo
     i32 drawn = -1, width = 0, height = 0;
     *leftmost = -1;
     if (bmf_platform_file_read(path, arena, &file) == BMF_OK &&
-        bmf_png_read_stored(file.ptr, file.len, png_test_decoded, (i64)sizeof png_test_decoded, &width, &height) == BMF_OK) {
+        golden_png_read(file.ptr, file.len, png_test_decoded, (i64)sizeof png_test_decoded, &width, &height)) {
         drawn = 0;
         for (i32 y = 0; y < height; y++)
             for (i32 x = 0; x < width; x++) {

@@ -6,10 +6,17 @@
 //   golden/d3d11/<scenario>.<R>hz.<label>.png   a WARP shot of the replay at a tick ...
 //   golden/d3d11/<scenario>.<R>hz.<label>.shot  ... named by this sidecar: "replay F", "tick T", "size WxH"
 // `test.exe --golden [filter]` (run by `build test` after building each such game in debug):
-//   - lint: simulation sources must not use bmf_fast_*, rdtsc, __builtin_fma or raw float-to-int
+//   - lint: simulation sources must not use bmf_fast_*, rdtsc, __builtin_fma, FMA or rcp/rsqrt
+//     intrinsics (_mm*fmadd*, _mm*_rcp*, ...; task 2-50) or raw float-to-int
 //     casts (D-37 rules 1, 4, 9, 12); scanned: src/physics2d/*.c and every game or bench scene .c
 //     file with a line "// bmf-lint: sim" (the whole file is treated as simulation code);
 //   - every tests/*.bmfr: `game.exe --replay F --verify` must exit 0 (all checkpoints match);
+//   - every tests/*.bmfr again at another window size (task 2-03, golden.<g>.<replay>.resized):
+//     `--headless --control --size 517x293 --tick-rate R --simd baseline`, `replay F`, `step <its ticks>`:
+//     every checkpoint must match ({"verify":"ok"}), so tick reads no view size but the recorded one
+//     (bmf_input.view_width/height; bmf_ctx.view_size is draw-only, D-37 rule 8), and the
+//     dispatched kernels' baseline path gives the hashes recorded with AVX2 (task 2-50, D-37 rule 7:
+//     the recording and the plain --verify take the AVX2 path where the CPU has it);
 //   - every golden/d3d11/*.shot: the replay is played to the tick (`--replay F --control --headless
 //     --size WxH`, `step`, `shot`) and compared with the .png: a pixel differs when a channel is
 //     off by more than 2, and at most 0.1% of the pixels may differ (SPEC §15). A failure writes
@@ -90,6 +97,22 @@ static b32 golden_read(const char* path, bmf_str* out) {
     return bmf_platform_file_read(path, &golden_arena, out) == BMF_OK;
 }
 
+// Decodes any PNG (compressed goldens and shots, 2-12; the tools' full decoder) into out_rgba
+// (width * height * 4 bytes of out_capacity). Its temporaries are popped from golden_arena again.
+static b32 golden_png_read(const u8* data, i64 size, u8* out_rgba, i64 out_capacity, i32* width, i32* height) {
+    golden_init();
+    i64 mark = bmf_arena_mark(&golden_arena);
+    bmf_png_image image;
+    b32 ok = bmf_png_decode(data, size, &golden_arena, &image) == BMF_OK && (i64)image.width * image.height * 4 <= out_capacity;
+    if (ok) {
+        bmf_memcpy(out_rgba, image.rgba, (i64)image.width * image.height * 4);
+        *width = image.width;
+        *height = image.height;
+    }
+    bmf_arena_pop_to(&golden_arena, mark);
+    return ok;
+}
+
 // Writes `data` to `path` and reports it, with "changed" from a byte comparison against the old
 // file (ignoring [ignore_offset, ignore_offset + ignore_size), e.g. a replay's build id).
 static b32 golden_write(const char* path, const void* data, i64 size, i64 ignore_offset, i64 ignore_size) {
@@ -111,8 +134,13 @@ static b32 golden_write(const char* path, const void* data, i64 size, i64 ignore
 // ---------------------------------------------------------------- image comparison
 // Compares `actual` with the golden PNG at `golden_path`. On failure writes `<out_stem>.png` (the
 // actual image) and `<out_stem>.diff.png`, and a readable message. Returns 1 when within tolerance.
+// *max_channel_diff and *pixels_over (each may be 0) get the largest channel difference and the
+// pixels over the tolerance, also when it passes (task 2-60: drift within the tolerance is
+// reported, so it is seen before a re-record hides it); -1 and 0 when the images were not compared.
 static b32 golden_compare_image(const char* golden_path, const u8* actual, i32 width, i32 height, const char* out_stem,
-                                char* message, i32 message_capacity) {
+                                char* message, i32 message_capacity, i32* max_channel_diff, i64* pixels_over) {
+    if (max_channel_diff) *max_channel_diff = -1;
+    if (pixels_over) *pixels_over = 0;
     i64 mark = bmf_arena_mark(&golden_arena);
     b32 ok = 0;
     bmf_str file;
@@ -125,11 +153,13 @@ static b32 golden_compare_image(const char* golden_path, const u8* actual, i32 w
         i64 bytes = (i64)width * height * 4;
         u8* expected = (u8*)bmf_arena_push_aligned(&golden_arena, bytes, 64);
         u8* diff = (u8*)bmf_arena_push_aligned(&golden_arena, bytes, 64);
-        if (bmf_png_read_stored(file.ptr, file.len, expected, bytes, &gw, &gh) != BMF_OK) {
-            bmf_fmt_buf(message, message_capacity, "golden '%s' is not a stored-deflate PNG", golden_path);
+        if (!golden_png_read(file.ptr, file.len, expected, bytes, &gw, &gh)) {
+            bmf_fmt_buf(message, message_capacity, "golden '%s' is not a readable PNG", golden_path);
         } else {
             bmf_image_diff_result r = bmf_image_diff(expected, actual, width, height, GOLDEN_TOLERANCE, diff);
             ok = r.differing_fraction <= GOLDEN_MAX_FRACTION;
+            if (max_channel_diff) *max_channel_diff = r.max_channel_diff;
+            if (pixels_over) *pixels_over = r.differing;
             if (!ok) {
                 char path[1200];
                 i64 png_capacity = bmf_png_write_size(width, height);
@@ -137,9 +167,9 @@ static b32 golden_compare_image(const char* golden_path, const u8* actual, i32 w
                 bmf_fmt_buf(path, (i32)sizeof path, "%s/out/test/golden", golden_root_dir);
                 bmf_platform_dir_create(path);
                 bmf_fmt_buf(path, (i32)sizeof path, "%s.png", out_stem);
-                bmf_platform_file_write_atomic(path, png, bmf_png_write(actual, width, height, png, png_capacity));
+                bmf_platform_file_write_atomic(path, png, bmf_png_write_fast(actual, width, height, png, png_capacity));
                 bmf_fmt_buf(path, (i32)sizeof path, "%s.diff.png", out_stem);
-                bmf_platform_file_write_atomic(path, png, bmf_png_write(diff, width, height, png, png_capacity));
+                bmf_platform_file_write_atomic(path, png, bmf_png_write_fast(diff, width, height, png, png_capacity));
                 bmf_fmt_buf(message, message_capacity,
                             "%li of %li pixels differ by more than %i (%f%%, at most %f%%), largest channel difference %i, first at (%i, %i); actual %s.png, diff %s.diff.png",
                             r.differing, r.pixels, (i32)GOLDEN_TOLERANCE, r.differing_fraction * 100.0, GOLDEN_MAX_FRACTION * 100.0,
@@ -171,7 +201,7 @@ static void test_golden_image_backend(bmf_test* t, const char* backend, const ch
         return;
     }
     bmf_fmt_buf(out_stem, (i32)sizeof out_stem, "%s/out/test/golden/%s", golden_root_dir, name);
-    b32 ok = golden_compare_image(golden_path, rgba, width, height, out_stem, message, (i32)sizeof message);
+    b32 ok = golden_compare_image(golden_path, rgba, width, height, out_stem, message, (i32)sizeof message, 0, 0);
     bmf_check(t, ok, __FILE__, __LINE__, message);
 }
 
@@ -247,6 +277,18 @@ static i32 golden_lint_source(const char* label, const char* text, i32 len, char
         if (starts_word && bmf_str_starts_with(rest, bmf_str_from_cstr("bmf_fast_"))) what = "bmf_fast_* math is not deterministic across targets (D-37 rule 4)";
         else if (bmf_str_starts_with(rest, bmf_str_from_cstr("rdtsc"))) what = "rdtsc reads the clock (D-37 rule 1)";
         else if (starts_word && bmf_str_starts_with(rest, bmf_str_from_cstr("__builtin_fma"))) what = "FMA differs between CPUs (D-37 rule 9)";
+        else if (starts_word && bmf_str_starts_with(rest, bmf_str_from_cstr("_mm"))) {
+            // x86 intrinsics (AVX2 kernels, task 2-50): FMA and the approximate reciprocals are banned.
+            i32 end = i;
+            while (end < len && golden_lint_ident_char(s[end])) end++;
+            bmf_str name = bmf_str_make(s + i, end - i);
+            if (bmf_str_find(name, bmf_str_from_cstr("fmadd"), 0) >= 0 || bmf_str_find(name, bmf_str_from_cstr("fmsub"), 0) >= 0 ||
+                bmf_str_find(name, bmf_str_from_cstr("fnmadd"), 0) >= 0 || bmf_str_find(name, bmf_str_from_cstr("fnmsub"), 0) >= 0)
+                what = "FMA differs between CPUs (D-37 rule 9)";
+            else if (bmf_str_find(name, bmf_str_from_cstr("_rcp"), 0) >= 0 || bmf_str_find(name, bmf_str_from_cstr("_rsqrt"), 0) >= 0)
+                what = "approximate reciprocals differ between CPU vendors (D-37 rule 9)";
+            i = end - 1;   // the rest of the name is not a new word
+        }
         else if (s[i] == '(') {
             for (i32 c = 0; c < (i32)(sizeof casts / sizeof casts[0]) && !what; c++) {
                 if (!bmf_str_starts_with(rest, bmf_str_from_cstr(casts[c]))) continue;
@@ -378,7 +420,7 @@ static i32 golden_list(const char* dir, const char* suffix, b32 dirs, char (*nam
 }
 
 // ---------------------------------------------------------------- results
-static i32 golden_run, golden_passed;
+static i32 golden_run, golden_passed, golden_inexact;
 
 static void golden_result(const char* name, b32 ok, i64 ms, const char* message) {
     char line[8192];
@@ -395,6 +437,29 @@ static void golden_result(const char* name, b32 ok, i64 ms, const char* message)
     test_out(line);
     golden_run++;
     golden_passed += ok ? 1 : 0;
+}
+
+// golden_result for a golden shot: a pass that is not exact (some channel differs, within the
+// tolerance) also reports "max_channel_diff" and "pixels_over_tolerance" and counts as inexact in
+// the summary (task 2-60).
+static void golden_result_image(const char* name, b32 ok, i64 ms, const char* message, i32 max_channel_diff, i64 pixels_over) {
+    if (!ok || max_channel_diff <= 0) { golden_result(name, ok, ms, message); return; }
+    char line[1024];
+    bmf_json_writer w;
+    bmf_json_init(&w, line, (i32)sizeof line - 1);
+    bmf_json_object_begin(&w);
+    bmf_json_key(&w, "test"); bmf_json_string(&w, name);
+    bmf_json_key(&w, "ok"); bmf_json_i64(&w, 1);
+    bmf_json_key(&w, "ms"); bmf_json_i64(&w, ms);
+    bmf_json_key(&w, "max_channel_diff"); bmf_json_i64(&w, max_channel_diff);
+    bmf_json_key(&w, "pixels_over_tolerance"); bmf_json_i64(&w, pixels_over);
+    bmf_json_object_end(&w);
+    line[w.len] = '\n';
+    line[w.len + 1] = 0;
+    test_out(line);
+    golden_run++;
+    golden_passed++;
+    golden_inexact++;
 }
 
 // The last `count` lines of golden_output (for failure messages).
@@ -439,6 +504,9 @@ static b32 golden_record(const char* game, const char* exe, const char* tests_di
     // The protocol input: the script with scaled tick counts and golden shots into out/test/golden.
     u64 seed = 0;
     i32 width = 320, height = 180;
+    char flags[1400];          // `flags` lines (task 2-04): extra game flags for the recording run
+    i32 flags_used = 0;
+    flags[0] = 0;
     char labels[64][64];
     i32 label_count = 0;
     i32 used = bmf_fmt_buf(golden_input, (i32)sizeof golden_input, "record start %s\n", record_path);
@@ -458,6 +526,45 @@ static b32 golden_record(const char* game, const char* exe, const char* tests_di
         }
         if (count == 0 || tokens[0].ptr[0] == '#') continue;
         i64 value = 0;
+        // `flags --utc-day YYYYMMDD --save FILE --jobs N` (task 2-04): passed to the recording run only;
+        // the date and the save enter the state in init, so the replays carry them. A relative --save
+        // FILE is in the game's folder and is copied first (the run may write its save: the copy
+        // takes that, the file in the folder stays as committed).
+        if (bmf_str_eq_cstr(tokens[0], "flags")) {
+            if (count < 3 || count % 2 == 0) {
+                bmf_fmt_buf(error, error_capacity, "%s.script: '%S': flags takes pairs: --utc-day YYYYMMDD, --save FILE, --jobs N", stem, line);
+                return 0;
+            }
+            for (i32 k = 1; k + 1 < count; k += 2) {
+                b32 save = bmf_str_eq_cstr(tokens[k], "--save");
+                if (!save && !bmf_str_eq_cstr(tokens[k], "--utc-day") && !bmf_str_eq_cstr(tokens[k], "--jobs")) {
+                    bmf_fmt_buf(error, error_capacity, "%s.script: '%S': flag '%S' is not allowed in a script (allowed: --utc-day, --save, --jobs; "
+                                "the runner sets --headless --control --tick-rate --seed --size: use the seed and size lines)", stem, line, tokens[k]);
+                    return 0;
+                }
+                bmf_str flag_value = tokens[k + 1];
+                char save_copy[1200];
+                if (save) {
+                    char source[1200];
+                    b32 absolute = flag_value.len > 1 && (flag_value.ptr[0] == '/' || flag_value.ptr[1] == ':');
+                    i32 tests_len = bmf_cstr_len(tests_dir);   // <game folder>/tests: the game folder is its parent
+                    if (absolute) bmf_fmt_buf(source, (i32)sizeof source, "%S", flag_value);
+                    else bmf_fmt_buf(source, (i32)sizeof source, "%S/%S", bmf_str_make(tests_dir, tests_len > 6 ? tests_len - 6 : tests_len), flag_value);
+                    bmf_fmt_buf(save_copy, (i32)sizeof save_copy, "%s/%s.%s.%ihz.sav", out_dir, game, stem, rate);
+                    i64 mark = bmf_arena_mark(&golden_arena);
+                    bmf_str save_file;
+                    if (golden_read(source, &save_file)) {
+                        bmf_platform_file_write_atomic(save_copy, save_file.ptr, save_file.len);
+                    } else {
+                        bmf_platform_file_delete(save_copy);   // no save yet: the game starts without one
+                    }
+                    bmf_arena_pop_to(&golden_arena, mark);
+                    flag_value = bmf_str_from_cstr(save_copy);
+                }
+                flags_used += bmf_fmt_buf(flags + flags_used, (i32)sizeof flags - flags_used, " %S %S", tokens[k], flag_value);
+            }
+            continue;
+        }
         if (bmf_str_eq_cstr(tokens[0], "seed") && count == 2 && bmf_parse_i64(tokens[1], &value) == BMF_OK) { seed = (u64)value; continue; }
         if (bmf_str_eq_cstr(tokens[0], "size") && count == 2) {
             i32 x = bmf_str_find(tokens[1], bmf_str_from_cstr("x"), 0);
@@ -496,8 +603,8 @@ static b32 golden_record(const char* game, const char* exe, const char* tests_di
     }
     used += bmf_fmt_buf(golden_input + used, (i32)sizeof golden_input - used, "record stop\nquit\n");
 
-    char args[256];
-    bmf_fmt_buf(args, (i32)sizeof args, "--headless --control --tick-rate %i --seed %lu --size %ix%i", rate, seed, width, height);
+    char args[1700];
+    bmf_fmt_buf(args, (i32)sizeof args, "--headless --control --tick-rate %i --seed %lu --size %ix%i%s", rate, seed, width, height, flags);
     u32 code = golden_spawn(exe, args, golden_input, used);
     if (code != 0 || bmf_str_find(bmf_str_from_cstr(golden_output), bmf_str_from_cstr("{\"ok\":0"), 0) >= 0) {
         i32 at = bmf_str_find(bmf_str_from_cstr(golden_output), bmf_str_from_cstr("{\"ok\":0"), 0);
@@ -523,7 +630,13 @@ static b32 golden_record(const char* game, const char* exe, const char* tests_di
         bmf_fmt_buf(shot_path, (i32)sizeof shot_path, "%s/%s.%s.%ihz.%s.png", out_dir, game, stem, rate, labels[l]);
         bmf_fmt_buf(png_path, (i32)sizeof png_path, "%s/golden/d3d11/%s.%ihz.%s.png", tests_dir, stem, rate, labels[l]);
         if (!golden_read(shot_path, &file)) { bmf_fmt_buf(error, error_capacity, "no shot at '%s'", shot_path); return 0; }
-        golden_write(png_path, file.ptr, file.len, 0, 0);
+        // The game's shot is fast-compressed (bmf_png_write_fast); goldens keep bmf_png_write's
+        // smaller bytes (task 2-06), so the same pixels give the same golden file as before.
+        bmf_png_image image;
+        if (bmf_png_decode(file.ptr, file.len, &golden_arena, &image) != BMF_OK) { bmf_fmt_buf(error, error_capacity, "the shot '%s' is not a readable PNG", shot_path); return 0; }
+        i64 capacity = bmf_png_write_size(image.width, image.height);
+        u8* png = (u8*)bmf_arena_push_aligned(&golden_arena, capacity, 16);
+        golden_write(png_path, png, bmf_png_write(image.rgba, image.width, image.height, png, capacity), 0, 0);
         bmf_arena_pop_to(&golden_arena, mark);
         i32 length = bmf_fmt_buf(sidecar, (i32)sizeof sidecar, "replay %s.%ihz.bmfr\ntick %li\nsize %ix%i\n", stem, rate, tick, width, height);
         bmf_fmt_buf(png_path, (i32)sizeof png_path, "%s/golden/d3d11/%s.%ihz.%s.shot", tests_dir, stem, rate, labels[l]);
@@ -588,15 +701,17 @@ static void golden_check_shot(const char* game, const char* exe, const char* tes
     }
     i64 bytes = width * height * 4;
     u8* actual = (u8*)bmf_arena_push_aligned(&golden_arena, bytes, 64);
-    b32 ok = bmf_png_read_stored(png.ptr, png.len, actual, bytes, &w, &hgt) == BMF_OK && w == width && hgt == height;
+    b32 ok = golden_png_read(png.ptr, png.len, actual, bytes, &w, &hgt) && w == width && hgt == height;
     char golden_png[1200], out_stem[1200];
     bmf_fmt_buf(golden_png, (i32)sizeof golden_png, "%s/golden/d3d11/%S.png", tests_dir, bmf_str_make(shot_name, stem_length));
     bmf_fmt_buf(out_stem, (i32)sizeof out_stem, "%s/out/test/golden/%s", golden_root_dir, name);
-    if (ok) ok = golden_compare_image(golden_png, actual, w, hgt, out_stem, message, (i32)sizeof message);
-    else bmf_fmt_buf(message, (i32)sizeof message, "the shot '%s' is not a %lix%li stored-deflate PNG", shot_path, width, height);
+    i32 max_channel_diff = -1;
+    i64 pixels_over = 0;
+    if (ok) ok = golden_compare_image(golden_png, actual, w, hgt, out_stem, message, (i32)sizeof message, &max_channel_diff, &pixels_over);
+    else bmf_fmt_buf(message, (i32)sizeof message, "the shot '%s' is not a readable %lix%li PNG", shot_path, width, height);
     bmf_platform_file_delete(shot_path);
     bmf_arena_pop_to(&golden_arena, mark);
-    golden_result(name, ok, (bmf_platform_time_ns() - start) / 1000000, message);
+    golden_result_image(name, ok, (bmf_platform_time_ns() - start) / 1000000, message, max_channel_diff, pixels_over);
 }
 
 // Updates (when selected) and checks the goldens of one game (`parent` "games") or bench scene
@@ -664,6 +779,30 @@ static void golden_game(const char* parent, const char* game, const char* filter
         while (at > 0 && golden_output[at - 1] != '\n') at--;
         bmf_fmt_buf(message, (i32)sizeof message, "--replay --verify exit %u: %s", code, at >= 0 ? golden_output + at : golden_output_tail(3));
         golden_result(name, code == 0, (bmf_platform_time_ns() - start) / 1000000, message);
+
+        // The same replay played through the protocol with a 517 x 293 view (an odd size no
+        // script uses; bmf_ctx.view_size differs from the recording's) and every dispatched kernel
+        // on its baseline path (--simd baseline, task 2-50): the checkpoints must match.
+        bmf_fmt_buf(name, (i32)sizeof name, "golden.%s.%S.resized", game, bmf_str_make(names[i], bmf_cstr_len(names[i]) - 5));
+        start = bmf_platform_time_ns();
+        char replay_path[1200];
+        bmf_fmt_buf(replay_path, (i32)sizeof replay_path, "%s/%s", tests_dir, names[i]);
+        bmf_replay_header header;
+        char error[256];
+        if (bmf_replay_peek(replay_path, &header, error, (i32)sizeof error) != BMF_OK) {
+            golden_result(name, 0, 0, error);
+            continue;
+        }
+        char requests[1400];
+        i32 requests_length = bmf_fmt_buf(requests, (i32)sizeof requests, "replay %s\nstep %li\nquit\n", replay_path, header.end_tick - header.start_tick);
+        char resized_args[128];
+        bmf_fmt_buf(resized_args, (i32)sizeof resized_args, "--headless --control --size 517x293 --tick-rate %i --simd baseline", header.tick_rate);
+        code = golden_spawn(exe, resized_args, requests, requests_length);
+        b32 verified = bmf_str_find(bmf_str_from_cstr(golden_output), bmf_str_from_cstr("\"verify\":\"ok\""), 0) >= 0;
+        at = bmf_str_find(bmf_str_from_cstr(golden_output), bmf_str_from_cstr("\"verify\":\"mismatch\""), 0);
+        while (at > 0 && golden_output[at - 1] != '\n') at--;
+        bmf_fmt_buf(message, (i32)sizeof message, "replay at 517x293 with --simd baseline, exit %u: %s", code, at >= 0 ? golden_output + at : golden_output_tail(3));
+        golden_result(name, code == 0 && verified, (bmf_platform_time_ns() - start) / 1000000, message);
     }
 
     // Images.
@@ -764,11 +903,89 @@ static void golden_fixtures(const char* filter) {
     }
 }
 
+// `test.exe --reencode-goldens` (2-12): rewrites every golden PNG (tests/golden/<backend>/,
+// games/*/tests/golden/d3d11/, tests/bench/*/tests/golden/d3d11/) with the compressing writer. A
+// lossless re-encode, not a golden update: each file is decoded, encoded again, the new bytes are
+// decoded and must give exactly the same pixels, and only then is the file replaced. One line per
+// file ({"reencoded":F,"before":B,"after":A}, or "failed"), then the totals. Returns 0 when every
+// file passed.
+static i32 golden_reencode_dir(const char* dir, i64* before, i64* after, i32* files) {
+    static char names[GOLDEN_MAX_NAMES][128];
+    i32 count = golden_list(dir, ".png", 0, names, GOLDEN_MAX_NAMES);
+    i32 failed = 0;
+    for (i32 i = 0; i < count; i++) {
+        char path[1200], line[1600];
+        bmf_fmt_buf(path, (i32)sizeof path, "%s/%s", dir, names[i]);
+        i64 mark = bmf_arena_mark(&golden_arena);
+        bmf_str file;
+        bmf_png_image image, check;
+        b32 ok = golden_read(path, &file) && bmf_png_decode(file.ptr, file.len, &golden_arena, &image) == BMF_OK;
+        i64 new_size = 0;
+        if (ok) {
+            i64 capacity = bmf_png_write_size(image.width, image.height);
+            u8* png = (u8*)bmf_arena_push_aligned(&golden_arena, capacity, 16);
+            new_size = bmf_png_write(image.rgba, image.width, image.height, png, capacity);
+            ok = bmf_png_decode(png, new_size, &golden_arena, &check) == BMF_OK && check.width == image.width && check.height == image.height &&
+                 bmf_memcmp(check.rgba, image.rgba, (i64)image.width * image.height * 4) == 0;
+            if (ok && new_size < file.len) ok = bmf_platform_file_write_atomic(path, png, new_size) == BMF_OK;
+            if (ok && new_size >= file.len) new_size = file.len;   // already as small: left as it is
+        }
+        if (ok) {
+            *before += file.len;
+            *after += new_size;
+            (*files)++;
+            bmf_fmt_buf(line, (i32)sizeof line, "{\"reencoded\":\"%s\",\"before\":%li,\"after\":%li}\n", path, file.len, new_size);
+        } else {
+            failed++;
+            bmf_fmt_buf(line, (i32)sizeof line, "{\"reencoded\":\"%s\",\"failed\":1}\n", path);
+        }
+        test_out(line);
+        bmf_arena_pop_to(&golden_arena, mark);
+    }
+    return failed;
+}
+
+static i32 golden_reencode_main(void) {
+    golden_init();
+    i64 before = 0, after = 0;
+    i32 files = 0, failed = 0;
+    char dir[1200];
+    static char subdirs[GOLDEN_MAX_NAMES][128];
+    bmf_fmt_buf(dir, (i32)sizeof dir, "%s/tests/golden", golden_root_dir);
+    i32 backends = golden_list(dir, "", 1, subdirs, GOLDEN_MAX_NAMES);
+    for (i32 b = 0; b < backends; b++) {
+        bmf_fmt_buf(dir, (i32)sizeof dir, "%s/tests/golden/%s", golden_root_dir, subdirs[b]);
+        failed += golden_reencode_dir(dir, &before, &after, &files);
+    }
+    const char* parents[2] = { "games", "tests/bench" };
+    for (i32 p = 0; p < 2; p++) {
+        bmf_fmt_buf(dir, (i32)sizeof dir, "%s/%s", golden_root_dir, parents[p]);
+        i32 game_count = golden_list(dir, "", 1, subdirs, GOLDEN_MAX_NAMES);
+        for (i32 g = 0; g < game_count; g++) {
+            bmf_fmt_buf(dir, (i32)sizeof dir, "%s/%s/%s/tests/golden/d3d11", golden_root_dir, parents[p], subdirs[g]);
+            failed += golden_reencode_dir(dir, &before, &after, &files);
+        }
+    }
+    char summary[256];
+    bmf_fmt_buf(summary, (i32)sizeof summary, "{\"reencode\":%i,\"failed\":%i,\"bytes_before\":%li,\"bytes_after\":%li}\n", files, failed, before, after);
+    test_out(summary);
+    return failed ? 1 : 0;
+}
+
 static i32 golden_main(const char* filter) {
     golden_init();
     i64 start = bmf_platform_time_ns();
-    golden_lint(filter);
-    golden_fixtures(filter);
+    // --update-golden <g>[.<scenario>] records only that game (2-10 friction: it re-ran every game's
+    // goldens); the lint and the fixtures run without an update name only.
+    char update_game[128] = { 0 };
+    if (golden_update_name) {
+        i32 dot = bmf_str_find_byte(bmf_str_from_cstr(golden_update_name), '.', 0);
+        bmf_fmt_buf(update_game, (i32)sizeof update_game, "%S", bmf_str_make(golden_update_name, dot < 0 ? bmf_cstr_len(golden_update_name) : dot));
+    }
+    if (!golden_update_name) {
+        golden_lint(filter);
+        golden_fixtures(filter);
+    }
     char dir[1200];
     static char games[GOLDEN_MAX_NAMES][128];
     const char* parents[2] = { "games", "tests/bench" };
@@ -780,12 +997,13 @@ static i32 golden_main(const char* filter) {
             bmf_fmt_buf(tests_dir, (i32)sizeof tests_dir, "%s/%s/%s/tests", golden_root_dir, parents[p], games[g]);
             bmf_file_info info;
             if (bmf_platform_file_info(tests_dir, &info) != BMF_OK) continue;
+            if (golden_update_name && !bmf_cstr_eq(games[g], update_game)) continue;
             golden_game(parents[p], games[g], filter);
         }
     }
     char summary[256];
-    bmf_fmt_buf(summary, (i32)sizeof summary, "{\"goldens\":%i,\"passed\":%i,\"failed\":%i,\"ms\":%li}\n",
-                golden_run, golden_passed, golden_run - golden_passed, (bmf_platform_time_ns() - start) / 1000000);
+    bmf_fmt_buf(summary, (i32)sizeof summary, "{\"goldens\":%i,\"passed\":%i,\"failed\":%i,\"inexact\":%i,\"ms\":%li}\n",
+                golden_run, golden_passed, golden_run - golden_passed, golden_inexact, (bmf_platform_time_ns() - start) / 1000000);
     test_out(summary);
     return golden_run == golden_passed ? 0 : 1;
 }

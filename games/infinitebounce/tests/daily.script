@@ -1,0 +1,33 @@
+# Today's course (save.ts dailySeed). init takes the UTC day from bmf_utc_day, which headless runs
+# get as 0 (the course is closed then), so the recording runs with --utc-day 20261201 (task 2-04).
+# The run seed is fnv1a("infinite-bounce:2026-12-01") = 1836208280, as the original computes it;
+# daily runs are never the tutorial. The autopilot falls on step 199 at 11.26 m, as in the
+# TypeScript original with that seed; commitRun keeps the daily best, and Play again on the
+# results starts the same course. Task 1B-51 stages B and D.
+seed 5
+flags --utc-day 20261201
+step 1
+press ui_down 1
+step 2
+press confirm 1
+step 1
+expect run_kind 1
+expect daily_day 20261201
+expect seed 1836208280
+expect tutorial false
+expect chunk_module[*] [5,4,5]
+set autopilot 1
+step 200
+expect alive false
+expect steps 199
+expect distance 11.260766
+step 100
+expect screen 2
+expect meta.daily_day 20261201
+expect meta.daily_distance 11.260766
+press dash 1
+step 1
+expect run_kind 1
+expect seed 1836208280
+expect chunk_module[*] [5,4,5]
+expect alive true

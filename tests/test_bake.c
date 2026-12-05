@@ -144,7 +144,7 @@ static void bake_test_write_fixture(const char* game) {
         const bake_test_image* im = &BAKE_TEST_IMAGES[i];
         i64 size = 0;
         if (i % 2 == 0) {
-            size = bmf_png_write(bake_test_pixels[i], im->width, im->height, png, (i64)sizeof png);
+            size = bmf_png_write_stored(bake_test_pixels[i], im->width, im->height, png, (i64)sizeof png);
         } else {
             ref_png_desc d;
             bmf_memset(&d, 0, sizeof d);
@@ -181,7 +181,7 @@ static void bake_test_write_fixture(const char* game) {
 
 static bmf_err bake_test_run(const char* game, const char* out_dir, b32 force, i32 page_size, bmf_bake_result* result, char* error) {
     bake_test_mkdirs(out_dir);
-    bmf_bake_options options = { game, out_dir, page_size, force };
+    bmf_bake_options options = { game, out_dir, page_size, force, 0 };
     bmf_arena* arena = decode_test_arena();
     bmf_err err = bmf_bake(&options, arena, result, error, 512);
     BMF_ASSERT(arena->used == 0 && "bmf_bake: the arena must be popped back");
@@ -280,18 +280,26 @@ static void test_bake_fixture(bmf_test* t) {
     // Tallest first, then by name: TILES_GRASS (32 high, before TILES_WATER) takes the first corner.
     bmf_check(t, e[5].params.texture.page == 0 && e[5].params.texture.x == 2 && e[5].params.texture.y == 2, __FILE__, __LINE__,
               "the tallest image (first by name) is placed first, at the page's corner");
-    // Sounds: what bmf_wav_decode makes of the files.
+    // Sounds: what bmf_wav_decode makes of the files; music: that, ADPCM-encoded (task 2-30).
     static const char* const sound_files[3] = { "out/test/bake/fixture/assets/sfx/Coin.wav", "out/test/bake/fixture/assets/sfx/jump.wav", "out/test/bake/fixture/assets/music/theme.wav" };
-    b32 sounds_ok = 1;
+    b32 sounds_ok = 1, music_ok = 1;
+    static u8 encoded[4 * 2 * BMF_ADPCM_CHANNEL_BYTES];
     for (i32 i = 0; i < 3; i++) {
         bmf_str wav = bake_test_read(sound_files[i]);
         bmf_wav_sound sound;
-        sounds_ok &= wav.len > 0 && bmf_wav_decode(wav.ptr, wav.len, decode_test_arena(), &sound) == BMF_OK &&
-                     e[i].params.sound.frame_count == (u32)sound.frame_count && e[i].params.sound.channel_count == (u32)sound.channel_count &&
-                     e[i].params.sound.sample_rate == 48000 && e[i].offset % 64 == 0 && e[i].size == (u64)sound.frame_count * (u64)sound.channel_count * 2 &&
-                     bmf_memcmp(pak + e[i].offset, sound.samples, (i64)e[i].size) == 0;
+        b32 decoded = wav.len > 0 && bmf_wav_decode(wav.ptr, wav.len, decode_test_arena(), &sound) == BMF_OK &&
+                      e[i].params.sound.frame_count == (u32)sound.frame_count && e[i].params.sound.channel_count == (u32)sound.channel_count &&
+                      e[i].params.sound.sample_rate == 48000 && e[i].offset % 64 == 0;
+        if (i < 2) {
+            sounds_ok &= decoded && e[i].size == (u64)sound.frame_count * (u64)sound.channel_count * 2 && bmf_memcmp(pak + e[i].offset, sound.samples, (i64)e[i].size) == 0;
+        } else {
+            music_ok &= decoded && e[i].size == (u64)bmf_adpcm_size(sound.frame_count, sound.channel_count) && e[i].size <= sizeof encoded;
+            if (music_ok) bmf_adpcm_encode(sound.samples, sound.frame_count, sound.channel_count, encoded);
+            music_ok &= bmf_memcmp(pak + e[i].offset, encoded, (i64)e[i].size) == 0;
+        }
     }
     bmf_check(t, sounds_ok && aligned, __FILE__, __LINE__, "sounds: decoded PCM16 at 48 kHz, 64-byte aligned blobs");
+    bmf_check(t, music_ok, __FILE__, __LINE__, "music: the decoded WAV as ADPCM blocks (500 frames stereo: 2 blocks of 264 bytes)");
 
     // assets.h
     bmf_str header = bake_test_read("out/test/bake/fixture_out/assets.h");
@@ -327,7 +335,7 @@ static void test_bake_fixture(bmf_test* t) {
               __FILE__, __LINE__, "assets.h missing: baked again even with the same inputs");
     bake_test_pixels[0][0] ^= 0xFF;
     static u8 png[1 << 16];
-    i64 size = bmf_png_write(bake_test_pixels[0], 16, 24, png, (i64)sizeof png);
+    i64 size = bmf_png_write_stored(bake_test_pixels[0], 16, 24, png, (i64)sizeof png);
     bake_test_write("out/test/bake/fixture/assets/img/player.png", png, size);
     err = bake_test_run(game, "out/test/bake/fixture_out", 0, 256, &result, error);
     bmf_file_info after;
@@ -339,8 +347,8 @@ static void test_bake_fixture(bmf_test* t) {
 static void test_bake_errors(bmf_test* t) {
     static u8 png[4096];
     static u8 pixels[64 * 16 * 4];
-    i64 png_size = bmf_png_write(pixels, 4, 4, png, (i64)sizeof png);
-    i64 wide_size = bmf_png_write(pixels, 61, 4, png + 2048, 2048);
+    i64 png_size = bmf_png_write_stored(pixels, 4, 4, png, (i64)sizeof png);
+    i64 wide_size = bmf_png_write_stored(pixels, 61, 4, png + 2048, 2048);
     static const struct { const char* name; const char* files[2]; i32 page_size; bmf_err expected; const char* detail; } cases[] = {
         { "collision", { "img/a-b.png", "img/a_b.png" }, 0, BMF_ERR_INVALID, "both are BMF_ASSET_TEX_A_B" },
         { "unsupported", { "img/a.png", "img/b.jpg" }, 0, BMF_ERR_INVALID, "unsupported file" },

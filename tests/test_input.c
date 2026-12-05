@@ -4,11 +4,11 @@
 
 static const bmf_action INPUT_TEST_ACTIONS[] = {
     { "jump",  BMF_ACTION_BUTTON, { BMF_KEY_SPACE, BMF_PAD_A } },
-    { "move",  BMF_ACTION_AXIS2,  { BMF_KEYS_WASD, BMF_PAD_LSTICK } },
+    { "move",  BMF_ACTION_AXIS2,  { BMF_KEYS_WASD, BMF_PAD_LEFT_STICK } },
     { "fire",  BMF_ACTION_BUTTON, { BMF_MOUSE_RIGHT, BMF_PAD_RIGHT_TRIGGER, BMF_KEY_F } },
     { "aim",   BMF_ACTION_POINTER, { 0 } },
     { "look",  BMF_ACTION_AXIS2,  { BMF_KEY_I | BMF_AXIS_UP, BMF_KEY_K | BMF_AXIS_DOWN, BMF_KEY_J | BMF_AXIS_LEFT,
-                                    BMF_KEY_L | BMF_AXIS_RIGHT, BMF_PAD_RSTICK } },
+                                    BMF_KEY_L | BMF_AXIS_RIGHT, BMF_PAD_RIGHT_STICK } },
     { "pause", BMF_ACTION_BUTTON, { BMF_KEY_ESCAPE, BMF_PAD_START } },
 };
 enum { INPUT_TEST_JUMP = 0, INPUT_TEST_FIRE = 1, INPUT_TEST_PAUSE = 2 };   // bits
@@ -102,13 +102,15 @@ static void test_input_validation(bmf_test* t) {
         { { { "ok", BMF_ACTION_BUTTON, { 0 } }, { 0, BMF_ACTION_BUTTON, { 0 } } }, "action 1 \"(null)\": name" },
         { { { "a_name_that_is_32_bytes_long_xyz", BMF_ACTION_BUTTON, { 0 } }, { "ok", BMF_ACTION_BUTTON, { 0 } } }, "action 0 \"a_name_that_is_32_bytes_long_xyz\": name" },
         { { { "ok", (bmf_action_type)7, { 0 } }, { "ok2", BMF_ACTION_BUTTON, { 0 } } }, "action 0 \"ok\": unknown type 7" },
-        { { { "ok", BMF_ACTION_BUTTON, { BMF_KEY_A, BMF_PAD_LSTICK } }, { "ok2", BMF_ACTION_BUTTON, { 0 } } }, "action 0 \"ok\": binding 1 (0x302) is not valid for a BUTTON action" },
+        { { { "ok", BMF_ACTION_BUTTON, { BMF_KEY_A, BMF_PAD_LEFT_STICK } }, { "ok2", BMF_ACTION_BUTTON, { 0 } } }, "action 0 \"ok\": binding 1 (0x302) is not valid for a BUTTON action" },
         { { { "ok", BMF_ACTION_BUTTON, { BMF_KEY_A | BMF_AXIS_UP } }, { "ok2", BMF_ACTION_BUTTON, { 0 } } }, "binding 0 (0x1001) is not valid for a BUTTON" },
         { { { "ok", BMF_ACTION_AXIS2, { BMF_KEYS_WASD, BMF_KEY_A } }, { "ok2", BMF_ACTION_BUTTON, { 0 } } }, "binding 1 (0x1) is not valid for a AXIS2" },
-        { { { "ok", BMF_ACTION_AXIS2, { BMF_PAD_LSTICK | BMF_AXIS_LEFT } }, { "ok2", BMF_ACTION_BUTTON, { 0 } } }, "binding 0 (0x3302) is not valid for a AXIS2" },
+        { { { "ok", BMF_ACTION_AXIS2, { BMF_PAD_LEFT_STICK | BMF_AXIS_LEFT } }, { "ok2", BMF_ACTION_BUTTON, { 0 } } }, "binding 0 (0x3302) is not valid for a AXIS2" },
         { { { "ok", BMF_ACTION_AXIS2, { BMF_KEY_A | 0x5000 } }, { "ok2", BMF_ACTION_BUTTON, { 0 } } }, "binding 0 (0x5001)" },
         { { { "ok", BMF_ACTION_BUTTON, { BMF_KEY_COUNT } }, { "ok2", BMF_ACTION_BUTTON, { 0 } } }, "binding 0" },
-        { { { "ok", BMF_ACTION_BUTTON, { BMF_MOUSE_X2 + 1 } }, { "ok2", BMF_ACTION_BUTTON, { 0 } } }, "binding 0 (0x105)" },
+        { { { "ok", BMF_ACTION_BUTTON, { BMF_MOUSE_WHEEL_RIGHT + 1 } }, { "ok2", BMF_ACTION_BUTTON, { 0 } } }, "binding 0 (0x109)" },   // past the wheel (2-12)
+        { { { "ok", BMF_ACTION_AXIS2, { BMF_MOUSE_WHEEL_UP | BMF_AXIS_UP } }, { "ok2", BMF_ACTION_BUTTON, { 0 } } }, "binding 0 (0x1105) is not valid for a AXIS2" },   // the wheel: BUTTON only
+        { { { "ok", BMF_ACTION_BUTTON, { BMF_MOUSE_WHEEL_UP | BMF_AXIS_UP } }, { "ok2", BMF_ACTION_BUTTON, { 0 } } }, "binding 0 (0x1105) is not valid for a BUTTON" },
         { { { "ok", BMF_ACTION_POINTER, { BMF_MOUSE_LEFT } }, { "ok2", BMF_ACTION_BUTTON, { 0 } } }, "not valid for a POINTER action" },
         { { { "p1", BMF_ACTION_POINTER, { 0 } }, { "p2", BMF_ACTION_POINTER, { 0 } } }, "action 1 \"p2\": more than 1 POINTER action" },
     };
@@ -419,7 +421,7 @@ static void test_input_bindings(bmf_test* t) {
     bmf_input_sample_tick(&in);
 
     // Errors leave the binding alone.
-    bmf_check_eq_i64(t, bmf_input_bind(0, 0, BMF_PAD_LSTICK), BMF_ERR_INVALID, __FILE__, __LINE__, "stick on a button");
+    bmf_check_eq_i64(t, bmf_input_bind(0, 0, BMF_PAD_LEFT_STICK), BMF_ERR_INVALID, __FILE__, __LINE__, "stick on a button");
     bmf_check_eq_i64(t, bmf_input_bind(1, 0, BMF_KEY_A), BMF_ERR_INVALID, __FILE__, __LINE__, "plain key on an axis");
     bmf_check_eq_i64(t, bmf_input_bind(3, 0, BMF_MOUSE_LEFT), BMF_ERR_INVALID, __FILE__, __LINE__, "binding on a pointer");
     bmf_check_eq_i64(t, bmf_input_bind(6, 0, BMF_KEY_A), BMF_ERR_RANGE, __FILE__, __LINE__, "action out of range");
@@ -735,4 +737,101 @@ static void test_input_text(bmf_test* t) {
         if (in.text_len) last = in.text[in.text_len - 1];
     }
     bmf_check(t, total == BMF_INPUT_TEXT_QUEUE && last == 0x1F600 + BMF_INPUT_TEXT_QUEUE - 1, __FILE__, __LINE__, "64 codepoints in order");
+}
+
+// ---------------------------------------------------------------- task 2-03
+// The view size in the input: logical pixels (physical / DPI, rounded), saturated to 65535, 0 x 0
+// without a view; sampled every tick, with or without a POINTER action.
+static void test_input_view_size(bmf_test* t) {
+    input_test_init(t);
+    bmf_input in;
+    bmf_input_sample_tick(&in);
+    bmf_check(t, in.view_width == 0 && in.view_height == 0, __FILE__, __LINE__, "no view yet: 0 x 0");
+    bmf_draw2d_view view = { 641, 360, 2.0f };
+    bmf_input_set_view(view);
+    bmf_input_sample_tick(&in);
+    bmf_check(t, in.view_width == 321 && in.view_height == 180, __FILE__, __LINE__, "641 x 360 physical at DPI 2: 321 x 180 logical (rounded)");
+    bmf_draw2d_view huge = { 200000, 70000, 1.0f };
+    bmf_input_set_view(huge);
+    bmf_input_sample_tick(&in);
+    bmf_check(t, in.view_width == 65535 && in.view_height == 65535, __FILE__, __LINE__, "saturated to 65535");
+    bmf_check_eq_i64(t, (i64)sizeof(bmf_input), 224, __FILE__, __LINE__, "bmf_input stays 224 bytes (replays keep their layout)");
+    bmf_check_eq_i64(t, (i64)__builtin_offsetof(bmf_input, view_width), 220, __FILE__, __LINE__, "view_width replaced the last reserved word");
+}
+
+// A pointer slot of a hand-made input: down this tick (pressed when `pressed`), at `world`.
+static void input_test_finger(bmf_input* in, i32 slot, u32 id, bmf_v2 world, b32 pressed) {
+    in->pointer[slot] = (bmf_pointer){ world, world, id, 1, (u8)(pressed != 0), 0, 0 };
+}
+
+// Two fingers: a stick (control 1) and a button (control 2) held at once; the button's finger
+// slides onto the stick and stays the button's; a finger already on the stick does not move to
+// the button; a released pointer stays owned on its release tick; a new contact in the slot is
+// free again.
+static void test_input_touch_ownership(bmf_test* t) {
+    enum { STICK = 1, BUTTON = 2 };
+    bmf_v2 stick = bmf_v2_make(50.0f, 130.0f), button = bmf_v2_make(270.0f, 130.0f);
+    f32 stick_radius = 40.0f, button_radius = 30.0f;
+    bmf_touch_owners owners;
+    bmf_memset(&owners, 0, sizeof owners);
+    bmf_input in;
+    bmf_memset(&in, 0, sizeof in);
+
+    // Tick 1: finger A (slot 0) down on the stick, 20 px right of its center; finger B (slot 1)
+    // down on the button.
+    input_test_finger(&in, 0, 2, bmf_v2_make(70.0f, 130.0f), 1);
+    input_test_finger(&in, 1, 3, bmf_v2_make(275.0f, 125.0f), 1);
+    bmf_touch_owners_update(&owners, &in);
+    b32 stick_owns = bmf_touch_claim(&owners, &in, STICK, stick, stick_radius * 1.5f);
+    b32 button_owns = bmf_touch_claim(&owners, &in, BUTTON, button, button_radius);
+    bmf_v2 value = bmf_touch_stick_owned(&owners, &in, STICK, stick, stick_radius);
+    bmf_touch_button_state state = bmf_touch_button_owned(&owners, &in, BUTTON);
+    bmf_check(t, stick_owns && button_owns && owners.control[0] == STICK && owners.control[1] == BUTTON, __FILE__, __LINE__,
+              "each control claims the finger that went down on it");
+    bmf_check(t, value.x == 0.5f && value.y == 0.0f, __FILE__, __LINE__, "the stick reads its own finger only");
+    bmf_check(t, state.down && state.pressed && !state.released, __FILE__, __LINE__, "the button is pressed at the same time");
+
+    // Tick 2: B slides over the stick (and onto A's spot); A moves to 40 px right (full).
+    in.pointer[0].pressed = 0;
+    in.pointer[1].pressed = 0;
+    in.pointer[0].world = bmf_v2_make(90.0f, 130.0f);
+    in.pointer[1].world = bmf_v2_make(55.0f, 130.0f);
+    bmf_touch_owners_update(&owners, &in);
+    bmf_touch_claim(&owners, &in, STICK, stick, stick_radius * 1.5f);
+    bmf_touch_claim(&owners, &in, BUTTON, button, button_radius);
+    value = bmf_touch_stick_owned(&owners, &in, STICK, stick, stick_radius);
+    state = bmf_touch_button_owned(&owners, &in, BUTTON);
+    bmf_check(t, owners.control[1] == BUTTON && state.down && !state.pressed, __FILE__, __LINE__, "the button keeps the finger that slid off it");
+    bmf_check(t, value.x == 1.0f && value.y == 0.0f, __FILE__, __LINE__, "the stick ignores the button's finger over it");
+
+    // Tick 3: B is released over the stick: still the button's on this tick (it sees the release).
+    in.pointer[1].down = 0;
+    in.pointer[1].released = 1;
+    bmf_touch_owners_update(&owners, &in);
+    bmf_touch_claim(&owners, &in, STICK, stick, stick_radius * 1.5f);
+    state = bmf_touch_button_owned(&owners, &in, BUTTON);
+    bmf_check(t, owners.control[1] == BUTTON && state.released && !state.down, __FILE__, __LINE__, "released on the stick: the button sees the release");
+
+    // Tick 4: slot 1 is empty: freed. Tick 5: a new contact in slot 1 goes down on the stick while
+    // A still holds it: it becomes the stick's too (the stick reads its first owned finger, A).
+    in.pointer[1] = (bmf_pointer){ { 0, 0 }, { 0, 0 }, 0, 0, 0, 0, 0 };
+    bmf_touch_owners_update(&owners, &in);
+    bmf_check(t, owners.control[1] == 0 && owners.pointer_id[1] == 0, __FILE__, __LINE__, "a finished pointer frees its slot");
+    input_test_finger(&in, 1, 4, bmf_v2_make(45.0f, 130.0f), 1);
+    bmf_touch_owners_update(&owners, &in);
+    bmf_touch_claim(&owners, &in, BUTTON, button, button_radius);
+    bmf_touch_claim(&owners, &in, STICK, stick, stick_radius * 1.5f);
+    value = bmf_touch_stick_owned(&owners, &in, STICK, stick, stick_radius);
+    bmf_check(t, owners.control[1] == STICK && value.x == 1.0f, __FILE__, __LINE__, "a new finger on the stick: owned by it, A still steers");
+
+    // A contact that replaces another in the same slot (new id) is not owned by the old control.
+    owners.control[2] = BUTTON;
+    owners.pointer_id[2] = 7;
+    input_test_finger(&in, 2, 8, bmf_v2_make(160.0f, 20.0f), 0);
+    bmf_touch_owners_update(&owners, &in);
+    bmf_check(t, owners.control[2] == 0, __FILE__, __LINE__, "another id in the slot: freed");
+    // A finger that went down elsewhere and slides onto a control is not claimed (only presses are).
+    in.pointer[2].world = button;
+    bmf_check(t, !bmf_touch_claim(&owners, &in, BUTTON, button, button_radius) && owners.control[2] == 0, __FILE__, __LINE__,
+              "sliding onto a button does not press it");
 }

@@ -15,6 +15,7 @@
 enum {
     FONT_STROKE_EM = 64,              // grid units per font size
     FONT_STROKE_BASELINE = 48,        // grid units from the line top down to the baseline
+    FONT_STROKE_CAPS = 44,            // cap height above the baseline (BMF_TEXT_ALIGN_MIDDLE)
     FONT_STROKE_GLYPH_COUNT = 96,     // ASCII 32..126, then the replacement glyph
     FONT_STROKE_REPLACEMENT = 95,
     FONT_STROKE_MAX_SEGMENTS = 1024,
@@ -237,8 +238,9 @@ void bmf_draw_text(i32 layer, bmf_v2 position, f32 size, f32 stroke_width, bmf_c
     BMF_ASSERT(layer >= 0 && layer < BMF_DRAW2D_MAX_LAYERS && "bmf_draw_text: layer must be 0..255");
     BMF_ASSERT(size > 0.0f && "bmf_draw_text: size must be > 0");
     BMF_ASSERT(stroke_width >= 0.0f && "bmf_draw_text: stroke_width must be >= 0");
-    BMF_ASSERT((align == BMF_TEXT_ALIGN_LEFT || align == BMF_TEXT_ALIGN_CENTER || align == BMF_TEXT_ALIGN_RIGHT) &&
-               "bmf_draw_text: unknown align");
+    u32 horizontal = (u32)align & ~(u32)BMF_TEXT_ALIGN_MIDDLE;
+    BMF_ASSERT((horizontal == BMF_TEXT_ALIGN_LEFT || horizontal == BMF_TEXT_ALIGN_CENTER || horizontal == BMF_TEXT_ALIGN_RIGHT) &&
+               "bmf_draw_text: unknown align (LEFT, CENTER or RIGHT, optionally | MIDDLE)");
     if (!font_stroke.built) font_stroke_build();
 
     // Text space: x right, y down the screen, in grid units from `position`. Its axes in target
@@ -254,17 +256,25 @@ void bmf_draw_text(i32 layer, bmf_v2 position, f32 size, f32 stroke_width, bmf_c
     bmf_v2 origin = bmf_m3x2_apply_point(m, position);
     f32 thickness = (stroke_width > 0.0f ? stroke_width : size * BMF_TEXT_DEFAULT_STROKE) * t->scale;
     u32 white = draw2d.white.id;
+    // MIDDLE (task 2-10 friction): `position` is the middle between the first line's cap top and
+    // the last line's baseline, in grid units below the box top (one line: 26 = 0.40625 em).
+    f32 lift = 0.0f;
+    if ((u32)align & (u32)BMF_TEXT_ALIGN_MIDDLE) {
+        i32 line_count = 1;
+        for (i32 i = 0; i < text.len; i++) line_count += text.ptr[i] == '\n';
+        lift = (f32)((line_count - 1) * FONT_STROKE_EM + FONT_STROKE_BASELINE + (FONT_STROKE_BASELINE - FONT_STROKE_CAPS)) * 0.5f;
+    }
 
     i32 line = 0;
     for (i32 at = 0;;) {
         i32 end = bmf_str_find_byte(text, '\n', at);
         bmf_str line_text = bmf_str_slice(text, at, end < 0 ? text.len : end);
         f32 start = 0.0f;
-        if (align != BMF_TEXT_ALIGN_LEFT) {
+        if (horizontal != BMF_TEXT_ALIGN_LEFT) {
             i32 width = font_stroke_line_units(line_text);
-            start = align == BMF_TEXT_ALIGN_CENTER ? (f32)width * -0.5f : -(f32)width;
+            start = horizontal == BMF_TEXT_ALIGN_CENTER ? (f32)width * -0.5f : -(f32)width;
         }
-        f32 baseline = (f32)(line * FONT_STROKE_EM + FONT_STROKE_BASELINE);
+        f32 baseline = (f32)(line * FONT_STROKE_EM + FONT_STROKE_BASELINE) - lift;
         i32 pen = 0;
         for (i32 i = 0; i < line_text.len;) {
             u32 codepoint;
@@ -293,3 +303,83 @@ void bmf_draw_text(i32 layer, bmf_v2 position, f32 size, f32 stroke_width, bmf_c
         line++;
     }
 }
+
+// ---------------------------------------------------------------- wrapped text (bmf.h, 2-12 friction)
+// The next line of `text` from *at, wrapped to max_units (0 = no wrap): [*line_start, *line_end).
+// A line breaks at a space before the word that would cross max_units (a longer word stays whole
+// on its line); "\n" breaks; the spaces at a wrap are skipped. Returns 0 when the text is done.
+static b32 font_stroke_next_line(bmf_str text, i32* at, i32 max_units, i32* line_start, i32* line_end, i32* line_units) {
+    if (*at > text.len) return 0;
+    i32 start = *at;
+    i32 paragraph_end = bmf_str_find_byte(text, '\n', start);
+    if (paragraph_end < 0) paragraph_end = text.len;
+    i32 end = paragraph_end;
+    if (max_units > 0) {
+        i32 units = 0, fit_end = -1;
+        for (i32 i = start; i < paragraph_end;) {
+            u32 codepoint;
+            i32 n = bmf_utf8_decode(text, i, &codepoint);
+            if (codepoint == ' ' && i > start && units <= max_units) fit_end = i;   // the line could end before this space
+            if (codepoint != '\r') units += FONT_STROKE_GLYPHS[font_stroke_glyph(codepoint)].advance;
+            i += n;
+            if (units > max_units && codepoint != ' ') {
+                if (fit_end > start) { end = fit_end; break; }
+                i32 space = bmf_str_find_byte(text, ' ', i);   // one word wider than the line: it stays whole
+                end = space >= 0 && space < paragraph_end ? space : paragraph_end;
+                break;
+            }
+        }
+    }
+    *line_start = start;
+    *line_end = end;
+    *line_units = font_stroke_line_units(bmf_str_slice(text, start, end));
+    i32 next = end;
+    while (next < paragraph_end && text.ptr[next] == ' ' && end < paragraph_end) next++;   // the spaces at a wrap
+    *at = next >= paragraph_end ? paragraph_end + 1 : next;
+    return 1;
+}
+
+static i32 font_stroke_max_units(f32 size, f32 max_width) {
+    BMF_ASSERT(max_width > 0.0f && "bmf_draw_text_box: max_width must be > 0");
+    i32 units = bmf_f32_to_i32(bmf_floorf(max_width * (f32)FONT_STROKE_EM / size));
+    return units > 0 ? units : 1;
+}
+
+bmf_v2 bmf_text_measure_box(f32 size, f32 max_width, f32 line_height, bmf_str text) {
+    BMF_ASSERT(size > 0.0f && line_height >= 0.0f && "bmf_text_measure_box: size > 0, line_height >= 0");
+    i32 max_units = font_stroke_max_units(size, max_width);
+    f32 step = (line_height > 0.0f ? line_height : 1.0f) * size;
+    i32 widest = 0, lines = 0, at = 0, line_start, line_end, units;
+    while (font_stroke_next_line(text, &at, max_units, &line_start, &line_end, &units)) {
+        if (units > widest) widest = units;
+        lines++;
+    }
+    return bmf_v2_make((f32)widest * size * (1.0f / (f32)FONT_STROKE_EM), (f32)(lines - 1) * step + size);
+}
+
+bmf_v2 bmf_draw_text_box(i32 layer, bmf_v2 position, f32 size, f32 stroke_width, bmf_color color, bmf_text_align align, f32 max_width,
+                         f32 line_height, bmf_str text) {
+    BMF_ASSERT(draw2d.frame && "bmf_draw_text_box: outside a frame (bmf_draw2d_begin_frame)");
+    BMF_ASSERT(layer >= 0 && layer < BMF_DRAW2D_MAX_LAYERS && "bmf_draw_text_box: layer must be 0..255");
+    bmf_v2 box = bmf_text_measure_box(size, max_width, line_height, text);
+    // "Down the screen" in the layer's camera space: +y for a SCREEN camera, -y for a WORLD one
+    // (the sign of the camera transform's determinant, as bmf_draw_text lays lines out).
+    f32 down = bmf_m3x2_determinant(draw2d.layer_transforms[layer].to_pixels) > 0.0f ? 1.0f : -1.0f;
+    f32 step = (line_height > 0.0f ? line_height : 1.0f) * size;
+    b32 middle = ((u32)align & (u32)BMF_TEXT_ALIGN_MIDDLE) != 0;
+    bmf_text_align horizontal = (bmf_text_align)((u32)align & ~(u32)BMF_TEXT_ALIGN_MIDDLE);
+    if (middle) {   // the block's middle from the first cap top to the last baseline
+        f32 cap_top = (f32)(FONT_STROKE_BASELINE - FONT_STROKE_CAPS) * size / (f32)FONT_STROKE_EM;
+        f32 last_baseline = box.y - size + (f32)FONT_STROKE_BASELINE * size / (f32)FONT_STROKE_EM;
+        position.y -= down * (cap_top + last_baseline) * 0.5f;
+    }
+    i32 at = 0, line = 0, line_start, line_end, units;
+    i32 max_units = font_stroke_max_units(size, max_width);
+    while (font_stroke_next_line(text, &at, max_units, &line_start, &line_end, &units)) {
+        bmf_v2 at_line = bmf_v2_make(position.x, position.y + down * (f32)line * step);
+        bmf_draw_text(layer, at_line, size, stroke_width, color, horizontal, bmf_str_slice(text, line_start, line_end));
+        line++;
+    }
+    return box;
+}
+

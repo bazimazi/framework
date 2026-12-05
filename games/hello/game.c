@@ -9,8 +9,8 @@
 //   1. One state struct holds the whole simulation: fixed-capacity arrays plus a live count, no
 //      pointers (D-21, D-23). The engine allocates it, zeroes it, snapshots and hashes it.
 //   2. A field table describes the state for the agent tools (get/set/dump/watch, replays'
-//      field diffs). state_layout_hash must equal bmf_fields_hash(fields): the debug runtime
-//      says which value to put there when they differ.
+//      field diffs). state_layout_hash must match the field table: put 0, run the debug build
+//      once, and it refuses to start and prints the value to declare.
 //   3. An action table names the inputs; tick reads them through bmf_input, never from devices.
 //   4. init and tick are deterministic (D-37): only the state, the seed and the input, the RNG
 //      kept in the state, constants per second scaled by cx->dt (rule 15), no float-to-int casts.
@@ -58,14 +58,14 @@ typedef struct hello_state {
 } hello_state;
 
 static const bmf_field hello_fields[] = {
-    { "rng", BMF_T_RNG, offsetof(hello_state, rng), 1, 0 },
-    { "circle_count", BMF_T_I32, offsetof(hello_state, circle_count), 1, 0 },
-    { "position", BMF_T_V2, offsetof(hello_state, position), HELLO_MAX_CIRCLES, "circle_count" },
-    { "previous_position", BMF_T_V2, offsetof(hello_state, previous_position), HELLO_MAX_CIRCLES, "circle_count" },
-    { "velocity", BMF_T_V2, offsetof(hello_state, velocity), HELLO_MAX_CIRCLES, "circle_count" },
-    { "score", BMF_T_I32, offsetof(hello_state, score), 1, 0 },
-    { "jumps", BMF_T_I32, offsetof(hello_state, jumps), 1, 0 },
-    { "spawns", BMF_T_I32, offsetof(hello_state, spawns), 1, 0 },
+    { "rng", BMF_FIELD_RNG, offsetof(hello_state, rng), 1, 0 },
+    { "circle_count", BMF_FIELD_I32, offsetof(hello_state, circle_count), 1, 0 },
+    { "position", BMF_FIELD_V2, offsetof(hello_state, position), HELLO_MAX_CIRCLES, "circle_count" },
+    { "previous_position", BMF_FIELD_V2, offsetof(hello_state, previous_position), HELLO_MAX_CIRCLES, "circle_count" },
+    { "velocity", BMF_FIELD_V2, offsetof(hello_state, velocity), HELLO_MAX_CIRCLES, "circle_count" },
+    { "score", BMF_FIELD_I32, offsetof(hello_state, score), 1, 0 },
+    { "jumps", BMF_FIELD_I32, offsetof(hello_state, jumps), 1, 0 },
+    { "spawns", BMF_FIELD_I32, offsetof(hello_state, spawns), 1, 0 },
 };
 
 // ---------------------------------------------------------------- input
@@ -183,7 +183,7 @@ static const bmf_game_desc hello_game = {
     .api_version = BMF_API_VERSION,
     .name = "hello",
     .state_size = (i32)sizeof(hello_state),
-    .state_layout_hash = 0x9ff849e59a4d873aull,   // bmf_fields_hash(hello_fields); a debug run with a stale value prints the right one
+    .state_layout_hash = 0x9ff849e59a4d873aull,   // of hello_fields; a debug run with a stale value prints the right one
     .tick_rate = 60,
     .fields = hello_fields,
     .field_count = (i32)(sizeof hello_fields / sizeof hello_fields[0]),

@@ -6,6 +6,7 @@ typedef struct snap_slot {
     char label[BMF_SNAP_NAME_MAX + 8];   // "snap.<name>" (the `mem` report)
     i64 tick;
     i32 state_size;
+    i32 present_size;               // the presentation block after the state (2-01), 0 = none
     u64 state_layout_hash;
     b32 reserved;
     bmf_arena arena;                // the copy of the state block, at arena.base
@@ -47,7 +48,7 @@ bmf_snap_status bmf_snap_save(bmf_str name, char* detail, i32 detail_capacity) {
     }
     snap_slot* slot = &snap_slots[index];
     if (!slot->reserved) {
-        i64 size = ((i64)BMF_CORE_MAX_STATE_SIZE + BMF_PAGE_GRANULE - 1) / BMF_PAGE_GRANULE * BMF_PAGE_GRANULE;
+        i64 size = ((i64)BMF_CORE_MAX_STATE_SIZE * 2 + 64 + BMF_PAGE_GRANULE - 1) / BMF_PAGE_GRANULE * BMF_PAGE_GRANULE;   // state and presentation block
         u8* base = (u8*)bmf_platform_reserve(size + BMF_PAGE_GRANULE);   // plus a guard granule
         if (!base) {
             bmf_fmt_buf(detail, detail_capacity, "address space reservation failed");
@@ -60,8 +61,10 @@ bmf_snap_status bmf_snap_save(bmf_str name, char* detail, i32 detail_capacity) {
     bmf_arena_reset(&slot->arena);
     u8* copy = (u8*)bmf_arena_push_aligned(&slot->arena, game->state_size, 64);
     bmf_memcpy(copy, bmf_core_state(), game->state_size);
+    if (game->present_size) bmf_memcpy(bmf_arena_push_aligned(&slot->arena, game->present_size, 64), bmf_core_present(), game->present_size);
     slot->tick = bmf_core_ctx()->tick;
     slot->state_size = game->state_size;
+    slot->present_size = game->present_size;
     slot->state_layout_hash = game->state_layout_hash;
     bmf_memcpy(slot->name, name.ptr, name.len);
     slot->name[name.len] = 0;
@@ -78,12 +81,13 @@ bmf_snap_status bmf_snap_load(bmf_str name, i64* out_tick, char* detail, i32 det
     }
     snap_slot* slot = &snap_slots[index];
     const bmf_game_desc* game = bmf_core_game();
-    if (slot->state_size != game->state_size || slot->state_layout_hash != game->state_layout_hash) {
+    if (slot->state_size != game->state_size || slot->state_layout_hash != game->state_layout_hash || slot->present_size != game->present_size) {
         slot->name[0] = 0;   // saved before a reload changed the layout: it can never load again
         bmf_fmt_buf(detail, detail_capacity, "snapshot '%S' was saved with another state layout (a reload reset the game); it is dropped", name);
         return BMF_SNAP_UNKNOWN;
     }
     bmf_core_load_state(slot->arena.base, slot->tick);
+    if (slot->present_size) bmf_memcpy(bmf_core_present(), slot->arena.base + ((slot->state_size + 63) & ~63), slot->present_size);
     bmf_replay_on_state_replaced("snap load", "a snapshot was loaded during the recording");
     *out_tick = slot->tick;
     return BMF_SNAP_OK;

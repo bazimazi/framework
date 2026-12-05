@@ -1,0 +1,33 @@
+# The practice yard (generator.ts buildPractice; the title's Practice, or F7): seed 7, one chunk
+# with the basic lessons and a loop pickup at the end. Its platforms are exactly the TypeScript
+# original's. Falls do not end the run: the ball returns to the start (respawn). Practice never
+# pays (no commitRun); F7 again goes back to the title. Task 1B-51 stages B and D.
+seed 1
+size 960x540
+press practice 1
+step 1
+expect run_kind 2
+expect practice true
+expect seed 7
+expect tutorial false
+expect chunk_module[*] [37]
+expect platform_x[*] [0,403.19998,683.99994,947.99994,1277.9999,1618.7998,2050.7998,2271.9998,2314.7998,2587.1997,2853.5996,3148.7996,3457.6797]
+expect platform_y[*] [0,-70,0,0,0,0,0,-200,0,0,-60,0,0]
+expect world_rng 1703683426
+step 120
+golden yard
+axis steer -1 0 300
+step 300
+expect respawns 1
+expect alive true
+expect mode 0
+expect ball.position [-1196.8419,400.8834]
+step 200
+expect respawns 2
+expect alive true
+press practice 1
+step 1
+expect run_kind 3
+expect mode 2
+expect screen 0
+expect meta.runs 0

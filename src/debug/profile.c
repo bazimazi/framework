@@ -1,8 +1,10 @@
-// profile.c: the profiler and the memory report (task 1A-36). Contracts in profile.h and bmf.h
-// ("Profiling and logging"), invariants in src/debug/README.md.
+// profile.c: the profiler and the memory report (task 1A-36), GPU pass times (task 2-40).
+// Contracts in profile.h and bmf.h ("Profiling and logging"), invariants in src/debug/README.md.
 
 static const char* const PROFILE_ENGINE_ZONE_NAMES[BMF_ZONE_ENGINE_COUNT] = {
     "tick", "draw", "draw2d_flush", "gpu_end_frame", "debug_hooks",
+    "phys_step", "phys_broadphase", "phys_narrowphase", "phys_islands", "phys_solver", "phys_toi", "phys_sleep",   // task 2-06
+    "draw2d_sort", "draw2d_gather", "draw2d_upload", "draw2d_batch",
 };
 
 static struct {
@@ -17,9 +19,27 @@ static struct {
     i32 sample_next[BMF_ZONE_COUNT];
     i64 frames;                               // in the window
     i32 frame_next;
+    i32 instances_max;                        // most draw2d instances in one frame of the window
     i64 nesting_errors;
 } profile;
 
+// GPU pass times of the window (task 2-40), from bmf_gpu_timing_pop: per distinct pass label.
+static struct {
+    u64 first_frame;                          // GPU frames numbered > first_frame and <= last_frame
+    u64 last_frame;                           // are in the window (~0 while it is open)
+    i64 frames;                               // frames of the window whose result came back valid
+    i64 invalid;                              // frames of the window whose result came back invalid
+    u64 dropped_start;                        // the GPU's dropped count when the window started and
+    u64 dropped_end;                          // when it was closed (a frame is dropped as it begins)
+    i32 pass_count;                           // distinct labels so far
+    const char* names[BMF_PROFILE_GPU_PASSES];
+    i64 calls[BMF_PROFILE_GPU_PASSES];
+    u64 total_ns[BMF_PROFILE_GPU_PASSES];
+    u64 max_ns[BMF_PROFILE_GPU_PASSES];
+    i32 sample_next[BMF_PROFILE_GPU_PASSES];
+} profile_gpu;
+
+static u64 profile_gpu_samples[BMF_PROFILE_GPU_PASSES][BMF_PROFILE_SAMPLES];   // ns per pass (ring)
 static u64 profile_samples[BMF_ZONE_COUNT][BMF_PROFILE_SAMPLES];   // counter ticks per call (ring)
 static u64 profile_frame_ns[BMF_PROFILE_SAMPLES];                  // ns per frame (ring)
 static u64 profile_sort_keys[BMF_PROFILE_SAMPLES], profile_sort_tmp[BMF_PROFILE_SAMPLES];
@@ -63,6 +83,70 @@ void bmf_profile_window_reset(void) {
     }
     profile.frames = 0;
     profile.frame_next = 0;
+    profile.instances_max = 0;
+    // The GPU window starts after the last frame that has ended; results of earlier frames that
+    // come back later are not part of it.
+    bmf_memset(&profile_gpu, 0, sizeof profile_gpu);
+    profile_gpu.last_frame = ~0ull;
+    if (bmf_core_display_is_open()) {
+        profile_gpu.first_frame = bmf_gpu_get_stats().frames;
+        profile_gpu.dropped_start = bmf_gpu_timing_get_info().dropped;
+    }
+}
+
+// Takes every GPU result that is back (bmf_gpu_timing_pop, in frame order) and adds the frames of
+// the window to the per-pass stats. Never waits.
+static void profile_gpu_collect(void) {
+    if (!bmf_core_display_is_open()) return;
+    bmf_gpu_timing_frame result;
+    while (bmf_gpu_timing_pop(&result)) {
+        if (result.frame <= profile_gpu.first_frame || result.frame > profile_gpu.last_frame) continue;
+        if (result.invalid) {
+            profile_gpu.invalid++;
+            continue;
+        }
+        profile_gpu.frames++;
+        for (i32 p = 0; p < result.pass_count; p++) {
+            const char* name = result.labels[p] ? result.labels[p] : "unnamed";
+            i32 index = 0;
+            while (index < profile_gpu.pass_count && !bmf_cstr_eq(profile_gpu.names[index], name)) index++;
+            if (index == profile_gpu.pass_count) {
+                if (profile_gpu.pass_count == BMF_PROFILE_GPU_PASSES) {   // more labels than slots: the last one collects the rest
+                    index = BMF_PROFILE_GPU_PASSES - 1;
+                    profile_gpu.names[index] = "other";
+                } else {
+                    profile_gpu.names[index] = name;
+                    profile_gpu.pass_count++;
+                }
+            }
+            u64 ns = result.pass_ns[p];
+            profile_gpu.calls[index]++;
+            profile_gpu.total_ns[index] += ns;
+            if (ns > profile_gpu.max_ns[index]) profile_gpu.max_ns[index] = ns;
+            profile_gpu_samples[index][profile_gpu.sample_next[index]] = ns;
+            profile_gpu.sample_next[index] = (profile_gpu.sample_next[index] + 1) % BMF_PROFILE_SAMPLES;
+        }
+    }
+}
+
+i32 bmf_profile_gpu_end_window(void) {
+    if (!bmf_core_display_is_open()) return 0;
+    u64 now = bmf_gpu_get_stats().frames;
+    if (profile_gpu.last_frame > now) {
+        profile_gpu.last_frame = now;
+        profile_gpu.dropped_end = bmf_gpu_timing_get_info().dropped;
+    }
+    // Outside the frame loop: natively this waits (up to 1 s) for the window's last frames; the
+    // web cannot wait here (its results come back between animation frames).
+    i32 pending = bmf_gpu_timing_finish(profile_gpu.last_frame, 1000000000ll);
+    profile_gpu_collect();
+    return pending;
+}
+
+i32 bmf_profile_gpu_pending(void) {
+    if (!bmf_core_display_is_open()) return 0;
+    profile_gpu_collect();
+    return bmf_gpu_timing_pending(profile_gpu.last_frame);
 }
 
 // A nesting error: debug builds stop with both names; agent release builds count it.
@@ -110,7 +194,10 @@ void bmf_profile_zone_end(i32 zone) {
 }
 
 void bmf_profile_frame(i64 ns) {
+    profile_gpu_collect();   // GPU results of earlier frames that are back (task 2-40)
     profile.frames++;
+    i32 instances = bmf_draw2d_get_stats().frame_instances;   // the frame's draw2d instances (sizing max_draw_instances)
+    if (instances > profile.instances_max) profile.instances_max = instances;
     profile_frame_ns[profile.frame_next] = (u64)(ns > 0 ? ns : 0);
     profile.frame_next = (profile.frame_next + 1) % BMF_PROFILE_SAMPLES;
 }
@@ -182,8 +269,56 @@ void bmf_profile_write_report(bmf_json_writer* w) {
     bmf_draw2d_stats stats = bmf_draw2d_get_stats();
     bmf_json_key(w, "draw_calls"); bmf_json_i64(w, stats.batches);
     bmf_json_key(w, "instances"); bmf_json_i64(w, stats.instances);
+    bmf_json_key(w, "instances_max"); bmf_json_i64(w, profile.instances_max);   // most in one frame of the window (2-05)
     bmf_json_key(w, "nesting_errors"); bmf_json_i64(w, profile.nesting_errors);
     bmf_json_key(w, "counter_hz"); bmf_json_i64(w, (i64)hz);
+    bmf_json_key(w, "simd"); bmf_json_string(w, bmf_cpu_path_name());   // the dispatched kernels' path (task 2-50, --simd)
+}
+
+void bmf_profile_write_gpu(bmf_json_writer* w) {
+    bmf_json_key(w, "gpu");
+    bmf_json_object_begin(w);
+    if (!bmf_core_display_is_open()) {
+        bmf_json_key(w, "status"); bmf_json_string(w, "unavailable");
+        bmf_json_key(w, "reason"); bmf_json_string(w, "no display: the GPU is not running");
+        bmf_json_object_end(w);
+        return;
+    }
+    profile_gpu_collect();
+    bmf_gpu_backend backend = bmf_gpu_backend_active();
+    bmf_gpu_timing_info info = bmf_gpu_timing_get_info();
+    bmf_json_key(w, "status"); bmf_json_string(w, info.available ? "ok" : "unavailable");
+    bmf_json_key(w, "backend"); bmf_json_string(w, backend == BMF_GPU_BACKEND_D3D11 ? "d3d11" : backend == BMF_GPU_BACKEND_WEBGPU ? "webgpu" : "null");
+    if (!info.available) {
+        bmf_json_key(w, "reason"); bmf_json_string(w, info.reason);
+        bmf_json_object_end(w);
+        return;
+    }
+    bmf_json_key(w, "adapter"); bmf_json_string(w, info.adapter);
+    bmf_json_key(w, "software"); bmf_json_i64(w, info.software ? 1 : 0);
+    bmf_json_key(w, "frames"); bmf_json_i64(w, profile_gpu.frames);
+    u64 dropped_end = profile_gpu.last_frame == ~0ull ? info.dropped : profile_gpu.dropped_end;
+    bmf_json_key(w, "dropped"); bmf_json_u64(w, dropped_end - profile_gpu.dropped_start);
+    bmf_json_key(w, "invalid"); bmf_json_i64(w, profile_gpu.invalid);
+    bmf_json_key(w, "pending"); bmf_json_i64(w, bmf_gpu_timing_pending(profile_gpu.last_frame));
+    bmf_json_key(w, "passes");
+    bmf_json_object_begin(w);
+    for (i32 i = 0; i < profile_gpu.pass_count; i++) {
+        i32 n = profile_gpu.calls[i] < BMF_PROFILE_SAMPLES ? (i32)profile_gpu.calls[i] : BMF_PROFILE_SAMPLES;
+        for (i32 k = 0; k < n; k++) profile_sort_keys[k] = profile_gpu_samples[i][k];
+        u64 p50, p99;
+        profile_percentiles(n, &p50, &p99);
+        bmf_json_key(w, profile_gpu.names[i]);
+        bmf_json_object_begin(w);
+        bmf_json_key(w, "calls"); bmf_json_i64(w, profile_gpu.calls[i]);
+        bmf_json_key(w, "mean_us"); bmf_json_f32(w, (f32)((f64)profile_gpu.total_ns[i] / (f64)profile_gpu.calls[i] / 1000.0));
+        bmf_json_key(w, "p50_us"); bmf_json_f32(w, (f32)((f64)p50 / 1000.0));
+        bmf_json_key(w, "p99_us"); bmf_json_f32(w, (f32)((f64)p99 / 1000.0));
+        bmf_json_key(w, "max_us"); bmf_json_f32(w, (f32)((f64)profile_gpu.max_ns[i] / 1000.0));
+        bmf_json_object_end(w);
+    }
+    bmf_json_object_end(w);
+    bmf_json_object_end(w);
 }
 
 static void profile_write_arena(bmf_json_writer* w, const char* name, const bmf_arena* a) {
@@ -212,4 +347,11 @@ void bmf_profile_write_mem(bmf_json_writer* w) {
     count += bmf_snap_arenas(arenas + count, names + count, 32 - count);
     for (i32 i = 0; i < count; i++) profile_write_arena(w, names[i], arenas[i]);
     bmf_json_array_end(w);
+    bmf_core_stats c = bmf_core_get_stats();   // bmf_save_write outcomes (the game never sees them)
+    bmf_json_key(w, "saves");
+    bmf_json_object_begin(w);
+    bmf_json_key(w, "written"); bmf_json_i64(w, c.saves_written);
+    bmf_json_key(w, "skipped"); bmf_json_i64(w, c.saves_skipped);
+    bmf_json_key(w, "failed"); bmf_json_i64(w, c.saves_failed);
+    bmf_json_object_end(w);
 }

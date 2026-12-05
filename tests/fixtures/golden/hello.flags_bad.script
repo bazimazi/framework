@@ -1,0 +1,6 @@
+# A failing golden script (task 2-04): a flags line may not set the runner's own flags (here
+# --tick-rate, which the runner sets per recorded rate); the recording must fail with the text below.
+# fails: flag '--tick-rate' is not allowed in a script
+seed 7
+flags --tick-rate 30
+step 30

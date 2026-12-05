@@ -5,16 +5,21 @@
 // One pak per process. bmf_core_run opens <exe folder>/game.pak when it exists (memory-mapped;
 // the web build will hand over a fetched buffer with bmf_asset_open_memory), creates one GPU
 // texture per atlas page and binds every sound to its id (bmf_core_sound_set), so
-// bmf_sfx_play(cx, BMF_ASSET_SFX_X, ...) plays the baked sound. Nothing is decoded: blobs are
-// used in place. A pak that fails validation is not opened and the run stops with the error.
+// bmf_sfx_play(cx, BMF_ASSET_SFX_X, ...) plays the baked sound. Nothing is decoded here: blobs
+// are used in place (music stays ADPCM in the pak; the mixer decodes it block by block while it
+// plays, task 2-30). A pak that fails validation is not opened and the run stops with the error.
 //
 // Validation (bmf_asset_validate), in this order, each failure a one-line message naming the
 // entry and the rule: size and header (magic, version, file size, entry and page counts),
 // every entry (type; ids 1..n for assets in order, then pages BMF_PAK_PAGE_ID_BASE + i; blob
 // offset 64-byte aligned, after the table and inside the file; sizes matching the parameters;
-// page sizes 1..BMF_GPU_MAX_TEXTURE_SIZE; texture rects inside their page; sounds mono or stereo
-// at 48 kHz with ids below BMF_CORE_MAX_SOUNDS), then the content hash. Never reads outside
-// data[0..size).
+// page sizes 1..BMF_GPU_MAX_TEXTURE_SIZE; texture rects inside their page; sounds and music mono
+// or stereo at 48 kHz with ids below BMF_CORE_MAX_SOUNDS, sounds 2 bytes a sample, music
+// bmf_adpcm_size bytes (any block byte decodes safely, so blocks are not inspected); fonts: the blob size from the glyph and pair
+// counts, finite metrics, a positive atlas scale and range), then every font's glyphs (code points
+// ascending with the replacement glyph last, finite metrics, cells inside their pages) and kerning
+// pairs (ascending, naming glyphs of the font, finite values), then the content hash. Never reads
+// outside data[0..size).
 #ifndef BMF_ASSET_ASSET_H
 #define BMF_ASSET_ASSET_H
 
@@ -63,8 +68,26 @@ typedef struct bmf_asset_sprite_info {
 // texture of the open pak. O(1).
 b32 bmf_asset_sprite(u32 id, bmf_asset_sprite_info* out);
 
-// The PCM16 48 kHz samples of sound or music asset `id`, pointing into the pak. Returns 0 when
-// `id` is not a sound or music of the open pak. O(1).
+// A font asset (task 2-20): its tables, pointing into the pak (pak.h), and the page textures.
+typedef struct bmf_asset_font_info {
+    const bmf_pak_glyph* glyphs;        // glyph_count, sorted by codepoint, the replacement last
+    i32 glyph_count;
+    const bmf_pak_kerning* kerning;     // kerning_count, sorted by pair
+    i32 kerning_count;
+    f32 pixels_per_em, distance_range;          // atlas scale and distance range (atlas pixels)
+    f32 ascent, descent, line_gap, cap_height;  // em
+    const bmf_gpu_texture* pages;       // the page textures by page index (when `textures`)
+    const bmf_pak_entry* page_entries;  // the page entries by page index (their sizes)
+    b32 textures;                       // the pak was opened with textures
+} bmf_asset_font_info;
+
+// The tables of font asset `id`. Returns 0 (and leaves *out unchanged) when `id` is not a font
+// of the open pak. O(1).
+b32 bmf_asset_font(u32 id, bmf_asset_font_info* out);
+
+// Sound or music asset `id` as a mixer source pointing into the pak: a sound's PCM16 samples, or
+// music's ADPCM blocks (`adpcm`, task 2-30; `samples` 0), both 48 kHz. Returns 0 when `id` is not
+// a sound or music of the open pak. O(1).
 b32 bmf_asset_sound(u32 id, bmf_mixer_sound* out);
 
 #endif // BMF_ASSET_ASSET_H

@@ -128,6 +128,7 @@ typedef struct bmf_gpu_desc {
     b32 software;              // D3D11: force the WARP software device (headless goldens, SPEC §9.1)
     b32 vsync;
     b32 debug_layer;           // backend validation messages (D3D11 debug layer)
+    b32 timing;                // GPU timestamp queries per pass (task 2-40; see "timing" below)
 } bmf_gpu_desc;
 
 // Starts the GPU layer with one backend. Must not be running already.
@@ -294,6 +295,13 @@ typedef struct bmf_gpu_pass_desc {
 void bmf_gpu_begin_pass(const bmf_gpu_pass_desc* desc);
 void bmf_gpu_end_pass(void);
 
+// Scissor rectangle in pixels of the pass's color target (x right, y down from the top-left):
+// only pixels with x <= px < x + w and y <= py < y + h are written. w = 0 means off (the whole
+// target); then x, y and h must be 0 too. On: w and h > 0, x and y >= 0, inside the target.
+typedef struct bmf_gpu_scissor {
+    i32 x, y, w, h;
+} bmf_gpu_scissor;
+
 typedef struct bmf_gpu_draw_desc {
     bmf_gpu_pipeline pipeline;   // color/depth formats must match the current pass
     bmf_gpu_bindset bindset;     // made for the pipeline's shader, or {0} if the shader binds nothing;
@@ -304,11 +312,14 @@ typedef struct bmf_gpu_draw_desc {
     i32 instance_count;
     i32 first_vertex;
     i32 first_instance;
+    bmf_gpu_scissor scissor;     // {0} = off (task 2-02)
 } bmf_gpu_draw_desc;
 
 // Draws `instance_count` instances of `vertex_count` vertices. Inside a pass. Every element a
-// vertex buffer is read for must lie inside it. A draw with a zero count is skipped.
-// O(1); backends skip redundant state changes between consecutive draws.
+// vertex buffer is read for must lie inside it. A draw with a zero count is skipped. The
+// scissor is per draw: a pass starts with it off, and backends set it only when it differs
+// from the previous draw's (off = the whole target, so off and a whole-target rectangle are the
+// same state). O(1); backends skip redundant state changes between consecutive draws.
 void bmf_gpu_draw(const bmf_gpu_draw_desc* desc);
 
 // ---------------------------------------------------------------- readback (screenshots)
@@ -331,7 +342,9 @@ typedef struct bmf_gpu_stats {
     i32 draws;               // non-skipped bmf_gpu_draw calls
     i32 pipeline_changes;    // draws whose pipeline differs from the previous draw in the pass
     i32 bindset_changes;     // same for the bind set
-    i64 instances;           // sum of instance_count
+    i32 scissor_changes;     // draws whose scissor (off = the whole target) differs from the
+                             // previous draw's in the pass; a pass starts with it off
+    i64 instances;          // sum of instance_count
     i64 vertices;            // sum of vertex_count * instance_count
     i64 bytes_written;       // bmf_gpu_buffer_write bytes
     // Live objects now:
@@ -340,5 +353,88 @@ typedef struct bmf_gpu_stats {
 
 // Counters for the `profile` command and draw-call budgets (SPEC §12.3). O(1).
 bmf_gpu_stats bmf_gpu_get_stats(void);
+
+// ---------------------------------------------------------------- timing (task 2-40)
+// GPU time per render pass, measured with timestamp queries: D3D11 timestamp queries inside a
+// TIMESTAMP_DISJOINT query per frame; WebGPU `timestamp-query` (the pass descriptor's
+// timestampWrites), when the adapter has the feature. On with bmf_gpu_desc.timing (the engine sets
+// it in debug and BMF_AGENT builds: the `profile` command reports it); the null backend has none.
+//
+// A "pass" is one bmf_gpu_begin_pass .. bmf_gpu_end_pass, named by its label. The first
+// BMF_GPU_TIMING_PASSES passes of a frame are timed (later ones are counted as untimed). A frame
+// is begin_frame .. end_frame; its number is bmf_gpu_stats.frames after its end_frame (1, 2, ...).
+//
+// Never a stall in a frame: each frame's queries go into one slot of a ring of
+// BMF_GPU_TIMING_FRAMES slots (slot = frame number % BMF_GPU_TIMING_FRAMES). end_frame polls the
+// frames in flight, oldest first, without waiting (D3D11 GetData with DONOTFLUSH; WebGPU: the map
+// of the resolved timestamps resolves between animation frames), so a result is usually 1 to 3
+// frames late. When a frame begins while its slot's previous frame is still in flight, the new
+// frame is not timed (dropped, counted): the older result, about to come back, is kept, and the
+// queries of a slot are never reused before they are read. Results must be popped (the profiler
+// does it every frame): a slot is free again only then. A
+// D3D11 frame whose disjoint query reports Disjoint (the clock changed frequency or was
+// interrupted), or a pass whose end stamp precedes its begin, is invalid (counted). Results come
+// out in frame order (bmf_gpu_timing_pop), invalid ones marked; a dropped frame has none.
+enum {
+    BMF_GPU_TIMING_FRAMES = 64,     // frames in flight: the ring of query slots
+    BMF_GPU_TIMING_PASSES = 4,      // timed passes per frame (2 timestamps each)
+};
+
+typedef struct bmf_gpu_timing_info {
+    b32 available;           // the running backend measures pass times (timing requested and supported)
+    const char* reason;      // why not, when !available (static text)
+    const char* adapter;     // the adapter's name (UTF-8; "" when the backend does not say)
+    b32 software;            // a software adapter: WARP, SwiftShader or a WebGPU fallback adapter
+    u64 frames_timed;        // frames whose result came back valid, since init
+    u64 dropped;             // frames not timed because their ring slot was still in flight or not popped
+    u64 invalid;             // frames whose result was invalid: disjoint (D3D11), or an end stamp before its begin
+    u64 untimed_passes;      // passes beyond BMF_GPU_TIMING_PASSES in a frame
+} bmf_gpu_timing_info;
+
+// The timing state. Valid when not running (available 0). O(1).
+bmf_gpu_timing_info bmf_gpu_timing_get_info(void);
+
+typedef struct bmf_gpu_timing_frame {
+    u64 frame;                                    // the frame's number (bmf_gpu_stats.frames after it)
+    b32 invalid;                                  // disjoint or inconsistent stamps: no pass times (pass_count 0)
+    i32 pass_count;                               // timed passes, in submission order
+    const char* labels[BMF_GPU_TIMING_PASSES];    // the passes' labels (bmf_gpu_pass_desc.label; may be 0)
+    u64 pass_ns[BMF_GPU_TIMING_PASSES];           // GPU time from the pass's begin stamp to its end stamp
+} bmf_gpu_timing_frame;
+
+// Takes the oldest frame whose result is back, in frame order: returns 1 and fills `out` (valid,
+// or marked invalid), or 0 when the next frame is still in flight or nothing is left. A frame with
+// no timed pass, or not timed at all (dropped), gives no result. Never waits. O(frames since
+// the last call).
+b32 bmf_gpu_timing_pop(bmf_gpu_timing_frame* out);
+
+// Frames numbered <= `through_frame` whose result is still in flight. O(BMF_GPU_TIMING_FRAMES).
+i32 bmf_gpu_timing_pending(u64 through_frame);
+
+// Waits until no frame numbered <= `through_frame` is in flight, or `timeout_ns` passed. Outside a
+// frame only: it is for reports (the `profile` command), after the measured frames are done, never
+// in the frame loop. D3D11 flushes and polls; WebGPU cannot wait (the map resolves between
+// animation frames: the protocol defers the report instead). Returns the frames still in flight.
+i32 bmf_gpu_timing_finish(u64 through_frame, i64 timeout_ns);
+
+// Backend contract (gpu.c and the backends, which are included before it): what a backend's
+// timing read answers for one frame.
+enum { GPU_TIMING_READ_PENDING = 0, GPU_TIMING_READ_OK = 1, GPU_TIMING_READ_INVALID = 2 };
+
+#if defined(BMF_BUILD_TESTS)
+// Tests only: a fake GPU clock for the null backend, so the ring logic is tested without a GPU.
+// With it set before bmf_gpu_init (and bmf_gpu_desc.timing), the null backend measures passes:
+// pass p of frame f lasts (f * 16 + p + 1) * 1000 ticks of `frequency`, with 7 ticks between
+// passes; a frame's result is back once `latency_frames` more frames have ended (at once with
+// bmf_gpu_timing_finish); frames with f % disjoint_every == disjoint_phase are disjoint.
+typedef struct bmf_gpu_test_timing {
+    b32 on;
+    u64 frequency;
+    i32 latency_frames;
+    u64 disjoint_every;      // 0 = never
+    u64 disjoint_phase;
+} bmf_gpu_test_timing;
+void bmf_gpu_test_timing_fake(const bmf_gpu_test_timing* fake);
+#endif
 
 #endif // BMF_GPU_H

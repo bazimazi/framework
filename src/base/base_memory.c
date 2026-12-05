@@ -24,7 +24,12 @@ void* bmf_arena_push_aligned(bmf_arena* a, i64 size, i64 align) {
     BMF_ASSERT(align >= 1 && align <= 4096 && (align & (align - 1)) == 0);
     i64 start = (a->used + align - 1) & ~(align - 1);
     i64 end = start + size;
-    if (end > a->reserved) bmf_panic("arena reserve exhausted: raise this arena's size in bmf_game_desc.memory (D-39)");
+    if (end > a->reserved) {
+        static char message[256];   // the panic does not return
+        bmf_fmt_buf(message, (i32)sizeof message, "arena \"%s\" reserve exhausted: %li bytes asked, %li of %li used (raise this arena's size in bmf_game_desc.memory, D-39)",
+                    a->name ? a->name : "?", size, a->used, a->reserved);
+        bmf_panic(message);
+    }
     if (end > a->committed) {
         i64 new_committed = memory_round_up(end, BMF_PAGE_GRANULE);
         if (!bmf_platform_commit(a->base + a->committed, new_committed - a->committed)) bmf_panic("arena commit failed: out of memory");
@@ -83,12 +88,12 @@ void bmf_scratch_end(bmf_scratch s) { bmf_arena_pop_to(s.arena, s.mark); }
 // ---------------------------------------------------------------- process memory layout
 b32 bmf_memory_init(bmf_memory* m, const bmf_memory_desc* desc, i64 state_size) {
     i64 sizes[6] = {
-        desc && desc->permanent ? desc->permanent : 64ll << 20,
+        desc && desc->permanent ? desc->permanent : 8ll << 20,     // defaults: bmf_memory_desc (D-39, amended 2026-12-01)
         state_size > 0 ? state_size : 1,
-        desc && desc->level ? desc->level : 64ll << 20,
-        desc && desc->frame ? desc->frame : 32ll << 20,
-        desc && desc->scratch ? desc->scratch : 16ll << 20,
-        desc && desc->scratch ? desc->scratch : 16ll << 20,
+        desc && desc->level ? desc->level : 16ll << 20,
+        desc && desc->frame ? desc->frame : 12ll << 20,
+        desc && desc->scratch ? desc->scratch : 4ll << 20,
+        desc && desc->scratch ? desc->scratch : 4ll << 20,
     };
     i64 total = 0;
     for (i32 i = 0; i < 6; i++) {

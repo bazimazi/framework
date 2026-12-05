@@ -1,0 +1,35 @@
+# Pointer drag steering (input.ts "drag" mode): a pointer that goes down outside the touch buttons
+# leans by (x - origin) / 44 touch-field units (the original's 88 CSS px at 1280 x 720), clamped to
+# +-1, and replaces the keys' x when it leans further. Positions are touch-field units (640 x 360,
+# fitted into the window), the pointer camera. The first `step` draws a frame so the pointer camera
+# is set before the first pointer line. Task 1B-51 stage B.
+seed 5
+size 960x540
+# The game opens on the title: Space plays (the first Play uses the seed).
+press dash 1
+step 1
+step 2
+pointer 0 300 150 down
+step 1
+expect steer_slot 0
+expect steer_origin [300,150]
+expect steer_value 0
+pointer 0 322 150 move
+step 1
+expect steer_value 0.5
+expect ball.velocity [214.25388,116]
+pointer 0 400 150 move
+step 120
+expect steer_value 1
+expect ball.velocity [1040,556.00006]
+expect stats.steered true
+golden drag
+pointer 0 260 150 move
+step 60
+expect steer_value -0.90909094
+expect ball.velocity [133.062,-116]
+pointer 0 260 150 up
+step 1
+expect steer_slot -1
+expect steer_value 0
+expect pointer_owner[*] [0,0,0,0]

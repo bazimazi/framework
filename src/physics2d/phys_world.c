@@ -18,7 +18,7 @@ enum { SHAPE_SENSOR = 1u << 0 };
 
 typedef struct phys_mass { f32 mass, inv_mass, inertia, inv_inertia; } phys_mass;
 typedef struct phys_body_params { f32 gravity_scale, linear_damping, angular_damping, sleep_time; } phys_body_params;
-typedef struct phys_material { f32 density, friction, restitution, unused; } phys_material;
+typedef struct phys_material { f32 density, friction, restitution, rolling_resistance; } phys_material;
 // Per joint, persistent (warm start): the relative angle at creation and the accumulated impulses.
 typedef struct phys_joint_state {
     f32 reference_angle;      // angle of body_b relative to body_a at creation (revolute, weld)
@@ -131,8 +131,8 @@ static inline i32 phys_body_slot(const bmf_phys_world* w, bmf_handle body) {
 static inline b32 phys_body_active(const bmf_phys_world* w, i32 b) {
     u32 flags = phys_body_flags(w)[b];
     u32 type = flags & BODY_TYPE_MASK;
-    if (type == BMF_PHYS_DYNAMIC) return !(flags & BODY_ASLEEP);
-    if (type == BMF_PHYS_KINEMATIC) {
+    if (type == BMF_PHYS_BODY_DYNAMIC) return !(flags & BODY_ASLEEP);
+    if (type == BMF_PHYS_BODY_KINEMATIC) {
         bmf_v2 v = phys_velocities(w)[b];
         return v.x != 0.0f || v.y != 0.0f || phys_angular_velocities(w)[b] != 0.0f;
     }
@@ -141,7 +141,7 @@ static inline b32 phys_body_active(const bmf_phys_world* w, i32 b) {
 
 // Wakes a dynamic body (its sleep timer restarts); others are unaffected.
 static inline void phys_wake(bmf_phys_world* w, i32 b) {
-    if ((phys_body_flags(w)[b] & BODY_TYPE_MASK) != BMF_PHYS_DYNAMIC) return;
+    if ((phys_body_flags(w)[b] & BODY_TYPE_MASK) != BMF_PHYS_BODY_DYNAMIC) return;
     phys_body_flags(w)[b] &= ~(u32)BODY_ASLEEP;
     phys_params(w)[b].sleep_time = 0.0f;
 }
@@ -243,7 +243,7 @@ static void phys_update_mass(bmf_phys_world* w, i32 body) {
     u32 flags = phys_body_flags(w)[body];
     phys_mass* m = &phys_masses(w)[body];
     bmf_v2 old_center = phys_centers(w)[body];
-    if ((flags & BODY_TYPE_MASK) != BMF_PHYS_DYNAMIC) {
+    if ((flags & BODY_TYPE_MASK) != BMF_PHYS_BODY_DYNAMIC) {
         m->mass = m->inv_mass = m->inertia = m->inv_inertia = 0.0f;
         phys_local_centers(w)[body] = bmf_v2_make(0.0f, 0.0f);
     } else if (!(flags & BODY_MASS_OVERRIDE)) {
@@ -268,7 +268,7 @@ static void phys_update_mass(bmf_phys_world* w, i32 body) {
             phys_local_centers(w)[body] = bmf_v2_make(0.0f, 0.0f);
         }
     }
-    if ((flags & BODY_TYPE_MASK) == BMF_PHYS_DYNAMIC) {
+    if ((flags & BODY_TYPE_MASK) == BMF_PHYS_BODY_DYNAMIC) {
         m->inv_mass = 1.0f / m->mass;
         if ((flags & BODY_FIXED_ROTATION) || m->inertia <= 0.0f) { m->inertia = 0.0f; m->inv_inertia = 0.0f; }
         else m->inv_inertia = 1.0f / m->inertia;
@@ -285,18 +285,21 @@ void bmf_phys_step(bmf_phys_world* world, f32 dt) {
     phys_check(world);
     BMF_ASSERT(dt > 0.0f && phys_finite(dt) && "bmf_phys_step: dt must be > 0");
     bmf_phys_world* w = world;
-    // Contacts at the current positions, then the solver; derived data on a scratch arena.
+    // Contacts at the current positions, then the solver; derived data on a scratch arena. The
+    // phys_* zones (task 2-06) time the parts for `profile`; they never touch the world.
+    bmf_zone_begin(BMF_ZONE_PHYS_STEP);
     bmf_scratch scratch = bmf_scratch_begin(0);
     phys_update_contacts(w, dt, scratch.arena);
     phys_solve(w, dt, scratch.arena);
     bmf_scratch_end(scratch);
     w->step_count++;
+    bmf_zone_end(BMF_ZONE_PHYS_STEP);
 }
 
 // ---------------------------------------------------------------- bodies
 bmf_handle bmf_phys_body_create(bmf_phys_world* world, const bmf_phys_body_desc* desc) {
     phys_check(world);
-    BMF_ASSERT(desc && (u32)desc->type <= BMF_PHYS_DYNAMIC && phys_finite_v2(desc->position) && phys_finite(desc->angle) &&
+    BMF_ASSERT(desc && (u32)desc->type <= BMF_PHYS_BODY_DYNAMIC && phys_finite_v2(desc->position) && phys_finite(desc->angle) &&
                phys_finite_v2(desc->velocity) && phys_finite(desc->angular_velocity) && phys_finite(desc->gravity_scale) &&
                desc->linear_damping >= 0.0f && desc->angular_damping >= 0.0f && phys_finite(desc->linear_damping) && phys_finite(desc->angular_damping) &&
                "bmf_phys_body_create: type 0..2, finite values, damping >= 0");
@@ -306,7 +309,7 @@ bmf_handle bmf_phys_body_create(bmf_phys_world* world, const bmf_phys_body_desc*
     phys_transforms(world)[b] = bmf_phys_transform_make(desc->position, desc->angle);
     phys_centers(world)[b] = desc->position;
     phys_local_centers(world)[b] = bmf_v2_make(0.0f, 0.0f);
-    b32 moves = desc->type != BMF_PHYS_STATIC;
+    b32 moves = desc->type != BMF_PHYS_BODY_STATIC;
     phys_velocities(world)[b] = moves ? desc->velocity : bmf_v2_make(0.0f, 0.0f);
     phys_angular_velocities(world)[b] = moves ? desc->angular_velocity : 0.0f;
     phys_forces(world)[b] = bmf_v2_make(0.0f, 0.0f);
@@ -371,6 +374,7 @@ bmf_v2 bmf_phys_body_world_center(const bmf_phys_world* world, bmf_handle body) 
 bmf_v2 bmf_phys_body_velocity(const bmf_phys_world* world, bmf_handle body) { return phys_velocities(world)[phys_body_slot(world, body)]; }
 f32 bmf_phys_body_angular_velocity(const bmf_phys_world* world, bmf_handle body) { return phys_angular_velocities(world)[phys_body_slot(world, body)]; }
 u32 bmf_phys_body_user_data(const bmf_phys_world* world, bmf_handle body) { return phys_body_users(world)[phys_body_slot(world, body)]; }
+u32 bmf_phys_shape_user_data(const bmf_phys_world* world, bmf_handle shape) { return phys_shape_users(world)[phys_shape_slot(world, shape)]; }
 
 bmf_phys_mass_data bmf_phys_body_mass(const bmf_phys_world* world, bmf_handle body) {
     i32 b = phys_body_slot(world, body);
@@ -391,20 +395,20 @@ void bmf_phys_body_set_transform(bmf_phys_world* world, bmf_handle body, bmf_v2 
 void bmf_phys_body_set_velocity(bmf_phys_world* world, bmf_handle body, bmf_v2 velocity) {
     i32 b = phys_body_slot(world, body);
     BMF_ASSERT(phys_finite_v2(velocity) && "bmf_phys_body_set_velocity: finite values");
-    if ((phys_body_flags(world)[b] & BODY_TYPE_MASK) != BMF_PHYS_STATIC) phys_velocities(world)[b] = velocity;
+    if ((phys_body_flags(world)[b] & BODY_TYPE_MASK) != BMF_PHYS_BODY_STATIC) phys_velocities(world)[b] = velocity;
     phys_wake(world, b);
 }
 
 void bmf_phys_body_set_angular_velocity(bmf_phys_world* world, bmf_handle body, f32 angular_velocity) {
     i32 b = phys_body_slot(world, body);
     BMF_ASSERT(phys_finite(angular_velocity) && "bmf_phys_body_set_angular_velocity: finite value");
-    if ((phys_body_flags(world)[b] & BODY_TYPE_MASK) != BMF_PHYS_STATIC) phys_angular_velocities(world)[b] = angular_velocity;
+    if ((phys_body_flags(world)[b] & BODY_TYPE_MASK) != BMF_PHYS_BODY_STATIC) phys_angular_velocities(world)[b] = angular_velocity;
     phys_wake(world, b);
 }
 
 void bmf_phys_body_set_mass(bmf_phys_world* world, bmf_handle body, bmf_phys_mass_data mass) {
     i32 b = phys_body_slot(world, body);
-    BMF_ASSERT((phys_body_flags(world)[b] & BODY_TYPE_MASK) == BMF_PHYS_DYNAMIC && "bmf_phys_body_set_mass: dynamic bodies only");
+    BMF_ASSERT((phys_body_flags(world)[b] & BODY_TYPE_MASK) == BMF_PHYS_BODY_DYNAMIC && "bmf_phys_body_set_mass: dynamic bodies only");
     BMF_ASSERT(mass.mass > 0.0f && phys_finite(mass.mass) && mass.rotational_inertia >= 0.0f && phys_finite(mass.rotational_inertia) &&
                phys_finite_v2(mass.center) && "bmf_phys_body_set_mass: mass > 0, inertia >= 0, finite center");
     phys_body_flags(world)[b] |= BODY_MASS_OVERRIDE;
@@ -441,21 +445,21 @@ void bmf_phys_body_set_user_data(bmf_phys_world* world, bmf_handle body, u32 use
 void bmf_phys_body_apply_force(bmf_phys_world* world, bmf_handle body, bmf_v2 force) {
     i32 b = phys_body_slot(world, body);
     BMF_ASSERT(phys_finite_v2(force) && "bmf_phys_body_apply_force: finite value");
-    if ((phys_body_flags(world)[b] & BODY_TYPE_MASK) == BMF_PHYS_DYNAMIC) phys_forces(world)[b] = bmf_v2_add(phys_forces(world)[b], force);
+    if ((phys_body_flags(world)[b] & BODY_TYPE_MASK) == BMF_PHYS_BODY_DYNAMIC) phys_forces(world)[b] = bmf_v2_add(phys_forces(world)[b], force);
     phys_wake(world, b);
 }
 
 void bmf_phys_body_apply_torque(bmf_phys_world* world, bmf_handle body, f32 torque) {
     i32 b = phys_body_slot(world, body);
     BMF_ASSERT(phys_finite(torque) && "bmf_phys_body_apply_torque: finite value");
-    if ((phys_body_flags(world)[b] & BODY_TYPE_MASK) == BMF_PHYS_DYNAMIC) phys_torques(world)[b] += torque;
+    if ((phys_body_flags(world)[b] & BODY_TYPE_MASK) == BMF_PHYS_BODY_DYNAMIC) phys_torques(world)[b] += torque;
     phys_wake(world, b);
 }
 
 void bmf_phys_body_apply_impulse(bmf_phys_world* world, bmf_handle body, bmf_v2 impulse, bmf_v2 world_point) {
     i32 b = phys_body_slot(world, body);
     BMF_ASSERT(phys_finite_v2(impulse) && phys_finite_v2(world_point) && "bmf_phys_body_apply_impulse: finite values");
-    if ((phys_body_flags(world)[b] & BODY_TYPE_MASK) != BMF_PHYS_DYNAMIC) return;
+    if ((phys_body_flags(world)[b] & BODY_TYPE_MASK) != BMF_PHYS_BODY_DYNAMIC) return;
     const phys_mass* m = &phys_masses(world)[b];
     phys_velocities(world)[b] = bmf_v2_add(phys_velocities(world)[b], bmf_v2_scale(impulse, m->inv_mass));
     bmf_v2 r = bmf_v2_sub(world_point, phys_centers(world)[b]);
@@ -463,16 +467,16 @@ void bmf_phys_body_apply_impulse(bmf_phys_world* world, bmf_handle body, bmf_v2 
     phys_wake(world, b);
 }
 
-b32 bmf_phys_body_is_awake(const bmf_phys_world* world, bmf_handle body) {
+b32 bmf_phys_body_awake(const bmf_phys_world* world, bmf_handle body) {
     i32 b = phys_body_slot(world, body);
-    return (phys_body_flags(world)[b] & BODY_TYPE_MASK) == BMF_PHYS_DYNAMIC && !(phys_body_flags(world)[b] & BODY_ASLEEP);
+    return (phys_body_flags(world)[b] & BODY_TYPE_MASK) == BMF_PHYS_BODY_DYNAMIC && !(phys_body_flags(world)[b] & BODY_ASLEEP);
 }
 
 void bmf_phys_body_set_awake(bmf_phys_world* world, bmf_handle body, b32 awake) {
     i32 b = phys_body_slot(world, body);
     if (awake) {
         phys_wake(world, b);
-    } else if ((phys_body_flags(world)[b] & BODY_TYPE_MASK) == BMF_PHYS_DYNAMIC) {
+    } else if ((phys_body_flags(world)[b] & BODY_TYPE_MASK) == BMF_PHYS_BODY_DYNAMIC) {
         phys_body_flags(world)[b] |= BODY_ASLEEP;
         phys_velocities(world)[b] = bmf_v2_make(0.0f, 0.0f);
         phys_angular_velocities(world)[b] = 0.0f;
@@ -484,7 +488,7 @@ i32 bmf_phys_awake_body_count(const bmf_phys_world* world) {
     i32 awake = 0;
     for (i32 i = 0; i < world->bodies.live_count; i++) {
         u32 flags = phys_body_flags(world)[bmf_pool_dense_slot(phys_body_slots(world), i)];
-        awake += (flags & BODY_TYPE_MASK) == BMF_PHYS_DYNAMIC && !(flags & BODY_ASLEEP);
+        awake += (flags & BODY_TYPE_MASK) == BMF_PHYS_BODY_DYNAMIC && !(flags & BODY_ASLEEP);
     }
     return awake;
 }
@@ -492,7 +496,8 @@ i32 bmf_phys_awake_body_count(const bmf_phys_world* world) {
 // ---------------------------------------------------------------- shapes
 static void phys_check_shape_desc(const bmf_phys_shape_desc* d) {
     BMF_ASSERT(d && d->density >= 0.0f && phys_finite(d->density) && d->friction >= 0.0f && phys_finite(d->friction) &&
-               d->restitution >= 0.0f && d->restitution <= 1.0f && "physics shape: density >= 0, friction >= 0, restitution 0..1");
+               d->restitution >= 0.0f && d->restitution <= 1.0f && d->rolling_resistance >= 0.0f && phys_finite(d->rolling_resistance) &&
+               "physics shape: density >= 0, friction >= 0, restitution 0..1, rolling_resistance >= 0");
     (void)d;
 }
 
@@ -506,7 +511,7 @@ static bmf_handle phys_shape_add(bmf_phys_world* w, i32 body, const bmf_phys_geo
     phys_shape_next(w)[s] = phys_first_shapes(w)[body];
     phys_first_shapes(w)[body] = s;
     phys_shape_counts(w)[body]++;
-    phys_materials(w)[s] = (phys_material){ d->density, d->friction, d->restitution, 0.0f };
+    phys_materials(w)[s] = (phys_material){ d->density, d->friction, d->restitution, d->rolling_resistance };
     phys_filters(w)[s] = d->filter;
     phys_shape_flags(w)[s] = d->sensor ? SHAPE_SENSOR : 0u;
     phys_shape_users(w)[s] = d->user_data;
@@ -520,7 +525,7 @@ bmf_handle bmf_phys_shape_create(bmf_phys_world* world, bmf_handle body, const b
     const bmf_phys_geometry* g = &desc->geometry;
     BMF_ASSERT((u32)g->type < BMF_PHYS_SHAPE_TYPE_COUNT && "bmf_phys_shape_create: unknown geometry type (use bmf_phys_geometry_*)");
     BMF_ASSERT((g->type != BMF_PHYS_SHAPE_SEGMENT && g->type != BMF_PHYS_SHAPE_CHAIN_SEGMENT) ||
-               (phys_body_flags(world)[b] & BODY_TYPE_MASK) == BMF_PHYS_STATIC);
+               (phys_body_flags(world)[b] & BODY_TYPE_MASK) == BMF_PHYS_BODY_STATIC);
     BMF_ASSERT((g->type != BMF_PHYS_SHAPE_CIRCLE || (g->circle.radius > 0.0f && phys_finite_v2(g->circle.center))) &&
                (g->type != BMF_PHYS_SHAPE_CAPSULE || g->capsule.radius > 0.0f) &&
                (g->type != BMF_PHYS_SHAPE_POLYGON || (g->polygon.count >= 3 && g->polygon.count <= BMF_PHYS_MAX_POLYGON_VERTICES)) &&
@@ -534,7 +539,7 @@ bmf_handle bmf_phys_shape_create(bmf_phys_world* world, bmf_handle body, const b
 i32 bmf_phys_chain_create(bmf_phys_world* world, bmf_handle body, const bmf_v2* points, i32 count, b32 loop, const bmf_phys_shape_desc* desc) {
     i32 b = phys_body_slot(world, body);
     phys_check_shape_desc(desc);
-    BMF_ASSERT(points && (phys_body_flags(world)[b] & BODY_TYPE_MASK) == BMF_PHYS_STATIC && "bmf_phys_chain_create: static bodies only");
+    BMF_ASSERT(points && (phys_body_flags(world)[b] & BODY_TYPE_MASK) == BMF_PHYS_BODY_STATIC && "bmf_phys_chain_create: static bodies only");
     BMF_ASSERT((loop ? count >= 3 : count >= 2) && "bmf_phys_chain_create: count >= 2 (open) or >= 3 (loop)");
     i32 segments = loop ? count : count - 1;
     if (world->shapes.capacity - world->shapes.live_count < segments) return 0;
@@ -586,6 +591,7 @@ bmf_phys_shape_desc bmf_phys_shape_get(const bmf_phys_world* world, bmf_handle s
     d.density = phys_materials(world)[s].density;
     d.friction = phys_materials(world)[s].friction;
     d.restitution = phys_materials(world)[s].restitution;
+    d.rolling_resistance = phys_materials(world)[s].rolling_resistance;
     d.filter = phys_filters(world)[s];
     d.sensor = (phys_shape_flags(world)[s] & SHAPE_SENSOR) != 0;
     d.user_data = phys_shape_users(world)[s];
@@ -595,7 +601,7 @@ bmf_phys_shape_desc bmf_phys_shape_get(const bmf_phys_world* world, bmf_handle s
 void bmf_phys_shape_set(bmf_phys_world* world, bmf_handle shape, const bmf_phys_shape_desc* desc) {
     i32 s = phys_shape_slot(world, shape);
     phys_check_shape_desc(desc);
-    phys_materials(world)[s] = (phys_material){ desc->density, desc->friction, desc->restitution, 0.0f };
+    phys_materials(world)[s] = (phys_material){ desc->density, desc->friction, desc->restitution, desc->rolling_resistance };
     phys_filters(world)[s] = desc->filter;
     phys_shape_flags(world)[s] = desc->sensor ? SHAPE_SENSOR : 0u;
     phys_shape_users(world)[s] = desc->user_data;
@@ -652,6 +658,21 @@ b32 bmf_phys_joint_valid(const bmf_phys_world* world, bmf_handle joint) {
 
 bmf_phys_joint_desc bmf_phys_joint_get(const bmf_phys_world* world, bmf_handle joint) { return phys_joint_descs(world)[phys_joint_slot(world, joint)]; }
 
+// World anchors of joint slot j: body_a's anchor (a mouse joint without body_a: its target) and
+// body_b's, at the bodies' current transforms.
+static void phys_joint_anchors(const bmf_phys_world* w, i32 j, bmf_v2* anchor_a, bmf_v2* anchor_b) {
+    const bmf_phys_joint_desc* d = &phys_joint_descs(w)[j];
+    i32 a = d->body_a ? bmf_pool_index(&w->bodies, phys_body_slots(w), d->body_a) : -1;
+    i32 b = bmf_pool_index(&w->bodies, phys_body_slots(w), d->body_b);
+    *anchor_a = a >= 0 ? bmf_phys_transform_point(phys_transforms(w)[a], d->local_anchor_a) : d->target;
+    *anchor_b = bmf_phys_transform_point(phys_transforms(w)[b], d->local_anchor_b);
+}
+
+void bmf_phys_joint_world_anchors(const bmf_phys_world* world, bmf_handle joint, bmf_v2* anchor_a, bmf_v2* anchor_b) {
+    BMF_ASSERT(anchor_a && anchor_b && "bmf_phys_joint_world_anchors: anchor_a and anchor_b");
+    phys_joint_anchors(world, phys_joint_slot(world, joint), anchor_a, anchor_b);
+}
+
 void bmf_phys_joint_set_target(bmf_phys_world* world, bmf_handle joint, bmf_v2 target) {
     i32 j = phys_joint_slot(world, joint);
     BMF_ASSERT(phys_joint_descs(world)[j].type == BMF_PHYS_JOINT_MOUSE && phys_finite_v2(target) && "bmf_phys_joint_set_target: mouse joints, finite target");
@@ -659,14 +680,14 @@ void bmf_phys_joint_set_target(bmf_phys_world* world, bmf_handle joint, bmf_v2 t
     phys_wake(world, phys_body_slot(world, phys_joint_descs(world)[j].body_b));
 }
 
-// ---------------------------------------------------------------- reflection (paths below a BMF_T_PHYS field)
+// ---------------------------------------------------------------- reflection (paths below a BMF_FIELD_PHYS field)
 static const char* const PHYS_BODY_TYPE_NAMES[3] = { "static", "kinematic", "dynamic" };
 static const char* const PHYS_SHAPE_TYPE_NAMES[BMF_PHYS_SHAPE_TYPE_COUNT] = { "circle", "capsule", "polygon", "segment", "chain_segment" };
 static const char* const PHYS_BODY_PROPS[] = { "handle", "type", "position", "angle", "velocity", "angular_velocity", "mass", "shape_count", "user_data", "awake" };
-static const char* const PHYS_SHAPE_PROPS[] = { "handle", "body", "type", "aabb", "friction", "restitution", "sensor", "user_data" };
+static const char* const PHYS_SHAPE_PROPS[] = { "handle", "body", "type", "aabb", "friction", "restitution", "sensor", "user_data", "rolling_resistance" };
 static const char* const PHYS_JOINT_TYPE_NAMES[4] = { "distance", "revolute", "weld", "mouse" };
 static const char* const PHYS_JOINT_PROPS[] = { "handle", "type", "body_a", "body_b", "anchor_a", "anchor_b", "gap", "angle", "user_data" };
-enum { PHYS_BODY_PROP_COUNT = 10, PHYS_SHAPE_PROP_COUNT = 8, PHYS_JOINT_PROP_COUNT = 9 };
+enum { PHYS_BODY_PROP_COUNT = 10, PHYS_SHAPE_PROP_COUNT = 9, PHYS_JOINT_PROP_COUNT = 9 };
 // Element kinds of the reflected paths: body[i], shape[i], joint[i].
 enum { PHYS_KIND_BODY_PATH = 0, PHYS_KIND_SHAPE_PATH = 1, PHYS_KIND_JOINT_PATH = 2 };
 static const char* const PHYS_PATH_NAMES[3] = { "body", "shape", "joint" };
@@ -689,7 +710,7 @@ static void phys_write_body_prop(const bmf_phys_world* w, i32 b, i32 prop, bmf_j
     case 6: bmf_json_f32(j, phys_masses(w)[b].mass); break;
     case 7: bmf_json_i64(j, phys_shape_counts(w)[b]); break;
     case 8: bmf_json_u64(j, phys_body_users(w)[b]); break;
-    default: bmf_json_bool(j, (phys_body_flags(w)[b] & (BODY_TYPE_MASK | BODY_ASLEEP)) == BMF_PHYS_DYNAMIC); break;
+    default: bmf_json_bool(j, (phys_body_flags(w)[b] & (BODY_TYPE_MASK | BODY_ASLEEP)) == BMF_PHYS_BODY_DYNAMIC); break;
     }
 }
 
@@ -711,7 +732,8 @@ static void phys_write_shape_prop(const bmf_phys_world* w, i32 s, i32 prop, bmf_
     case 4: bmf_json_f32(j, phys_materials(w)[s].friction); break;
     case 5: bmf_json_f32(j, phys_materials(w)[s].restitution); break;
     case 6: bmf_json_bool(j, (phys_shape_flags(w)[s] & SHAPE_SENSOR) != 0); break;
-    default: bmf_json_u64(j, phys_shape_users(w)[s]); break;
+    case 7: bmf_json_u64(j, phys_shape_users(w)[s]); break;
+    default: bmf_json_f32(j, phys_materials(w)[s].rolling_resistance); break;
     }
 }
 
@@ -721,8 +743,8 @@ static void phys_write_joint_prop(const bmf_phys_world* w, i32 joint, i32 prop, 
     const bmf_phys_joint_desc* d = &phys_joint_descs(w)[joint];
     i32 a = d->body_a ? bmf_pool_index(&w->bodies, phys_body_slots(w), d->body_a) : -1;
     i32 b = bmf_pool_index(&w->bodies, phys_body_slots(w), d->body_b);
-    bmf_v2 anchor_a = a >= 0 ? bmf_phys_transform_point(phys_transforms(w)[a], d->local_anchor_a) : d->target;
-    bmf_v2 anchor_b = bmf_phys_transform_point(phys_transforms(w)[b], d->local_anchor_b);
+    bmf_v2 anchor_a, anchor_b;
+    phys_joint_anchors(w, joint, &anchor_a, &anchor_b);
     switch (prop) {
     case 0: bmf_json_u64(j, bmf_pool_handle_of(phys_joint_slots(w), joint)); break;
     case 1: bmf_json_string(j, PHYS_JOINT_TYPE_NAMES[d->type]); break;
@@ -870,7 +892,7 @@ bmf_reflect_status phys_reflect_get(const bmf_phys_world* w, bmf_str rest, bmf_j
         if (prop < 0) {
             static const char* const lists[3] = {
                 "handle, type, position, angle, velocity, angular_velocity, mass, shape_count, user_data, awake",
-                "handle, body, type, aabb, friction, restitution, sensor, user_data",
+                "handle, body, type, aabb, friction, restitution, sensor, user_data, rolling_resistance",
                 "handle, type, body_a, body_b, anchor_a, anchor_b, gap, angle, user_data",
             };
             bmf_fmt_buf(detail, detail_capacity, "no %s property '%S' (%s)", kind_name, name, lists[kind]);

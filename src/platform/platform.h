@@ -127,6 +127,18 @@ bmf_err bmf_platform_file_write_atomic_parts(const char* path, const void* const
 // BMF_ERR_NOT_FOUND (parent missing), BMF_ERR_RANGE, BMF_ERR_IO. Uses only stack memory. O(1).
 bmf_err bmf_platform_dir_create(const char* path);
 
+// Makes committed pages [base, base + size) inaccessible (`accessible` 0) or read-write again
+// (1). base and size are page-granule aligned. Debug aid (task 2-01: the presentation block during
+// tick); on the web it does nothing. O(pages).
+void bmf_platform_protect(void* base, i64 size, b32 accessible);
+
+// The per-game persistent store behind bmf_save_read/write (task 1B-51): one blob per `key` (the
+// game name). Natively <exe folder>/save/<key>.sav, replaced atomically; on the web localStorage
+// "bmf-save:<key>" (base64). Read returns the size copied into out[0..capacity), 0 when there is
+// none, -1 when it is larger than capacity. Write returns 1 on success. Main thread. O(size).
+i32 bmf_platform_store_read(const char* key, void* out, i32 capacity);
+b32 bmf_platform_store_write(const char* key, const void* data, i32 size);
+
 typedef struct bmf_dir_entry {
     const char* name;   // UTF-8, NUL-terminated, without the folder
     b32 is_dir;

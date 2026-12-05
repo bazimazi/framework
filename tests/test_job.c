@@ -51,9 +51,9 @@ static void job_test_physics(i32 workers, u64* hashes, i32* largest_pairs) {
     bmf_job_init(workers);
     phys_narrow_parallel_min = 32;
     bmf_phys_world* w = solver_test_init();
-    solver_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, -1.0f), 0.0f, 8.0f, 1.0f, 0.6f, 0.0f);
-    solver_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(-8.0f, 8.0f), 0.0f, 1.0f, 9.0f, 0.6f, 0.0f);
-    solver_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(8.0f, 8.0f), 0.0f, 1.0f, 9.0f, 0.6f, 0.0f);
+    solver_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), 0.0f, 8.0f, 1.0f, 0.6f, 0.0f);
+    solver_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(-8.0f, 8.0f), 0.0f, 1.0f, 9.0f, 0.6f, 0.0f);
+    solver_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(8.0f, 8.0f), 0.0f, 1.0f, 9.0f, 0.6f, 0.0f);
     bmf_phys_body_desc bd = bmf_phys_body_desc_default();
     bmf_phys_shape_desc sd = bmf_phys_shape_desc_default();
     sd.geometry = bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.25f);
@@ -62,7 +62,7 @@ static void job_test_physics(i32 workers, u64* hashes, i32* largest_pairs) {
         bd.position = bmf_v2_make(-6.5f + (f32)(i % 20) * 0.65f, 0.5f + (f32)(i / 20) * 0.6f);
         bmf_phys_shape_create(w, bmf_phys_body_create(w, &bd), &sd);
     }
-    for (i32 i = 0; i < 16; i++) solver_test_box(w, BMF_PHYS_DYNAMIC, bmf_v2_make(-6.0f + (f32)(i % 8) * 1.5f, 4.0f + (f32)(i / 8) * 0.8f), 0.2f * (f32)i, 0.3f, 0.2f, 0.5f, 0.1f);
+    for (i32 i = 0; i < 16; i++) solver_test_box(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(-6.0f + (f32)(i % 8) * 1.5f, 4.0f + (f32)(i / 8) * 0.8f), 0.2f * (f32)i, 0.3f, 0.2f, 0.5f, 0.1f);
     for (i32 tick = 0; tick < 10000; tick++) {
         if (tick % 500 == 250) {
             bmf_handle b = bmf_phys_body_at(w, 3 + (tick / 500) % 96);

@@ -1,0 +1,28 @@
+# The personal-best ghost (step.ts ghost samples, save.ts bestGhost, draw.ts ghost path). Today's
+# course twice: the first run (autopilot) falls at 11.26 m on step 199, a new best, so commitRun
+# keeps its samples (one per 0.1 s of run time) and seed. The second run of the same course,
+# left idle, shows the best run's dashed path and the BEST ghost ball ahead of the ball.
+# Task 1B-51 stage F follow-up.
+seed 5
+size 960x540
+flags --utc-day 20261201
+step 1
+press ui_down 1
+step 2
+press confirm 1
+step 1
+set autopilot 1
+step 300
+expect screen 2
+expect meta.ghost_seed 1836208280
+expect meta.ghost_count 16
+expect meta.best_distance 11.260766
+set autopilot 0
+step 1
+press dash 1
+step 1
+expect run_kind 1
+expect seed 1836208280
+step 90
+expect ghost_count 7
+golden ghost

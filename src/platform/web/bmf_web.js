@@ -203,7 +203,8 @@ registerProcessor("bmf-output", BmfOutput);`;
         if (!navigator.gpu) { unsupported("navigator.gpu is missing"); return; }
         const adapter = await navigator.gpu.requestAdapter();
         if (!adapter) { unsupported("no WebGPU adapter"); return; }
-        const device = await adapter.requestDevice();
+        // timestamp-query (task 2-40) is requested when the adapter has it: GPU pass times for `profile`.
+        const device = await adapter.requestDevice({ requiredFeatures: adapter.features.has("timestamp-query") ? ["timestamp-query"] : [] });
         device.lost.then(info => {
             if (bmf.state !== "running") return;
             output(1, JSON.stringify({ event: "error", error: "gpu_device_lost", detail: String(info.message || info.reason) }));
@@ -261,7 +262,7 @@ registerProcessor("bmf-output", BmfOutput);`;
         const BLEND_PREMULTIPLIED = { color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
                                       alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" } };
         const BLEND_ADDITIVE = { color: { srcFactor: "one", dstFactor: "one", operation: "add" }, alpha: { srcFactor: "one", dstFactor: "one", operation: "add" } };
-        const gpu = { context: null, shaders: [], buffers: [], textures: [], samplers: [], pipelines: [], bindsets: [], read: null };
+        const gpu = { context: null, shaders: [], buffers: [], textures: [], samplers: [], pipelines: [], bindsets: [], read: null, timing: null };
         const pending_file = new Map();   // path -> parts of a file written in parts
         function wgslLayout(code) {
             const entries = [];
@@ -346,10 +347,46 @@ registerProcessor("bmf-output", BmfOutput);`;
                 for (let i = 0; i < 4; i++) if (w[21 + i] >= 0) entries.push({ binding: 16 + i, resource: gpu.samplers[w[21 + i]] });
                 gpu.bindsets[slot] = device.createBindGroup({ layout: shader.layout, entries });
             },
+            // GPU pass times (task 2-40): one query set of frames x passes x 2 timestamps; ring slot s
+            // resolves its stamps to offset s * 256 of the resolve buffer (resolveQuerySet needs
+            // 256-byte offsets) and copies them to its own map buffer, mapped after the submit.
+            // Returns bit 0: timestamp-query is on; bit 1: a fallback (software) adapter. Writes
+            // the adapter's name (vendor/architecture/description) as a NUL-terminated string.
+            bmf_wgpu_timing_init(frames, passes, adapterPtr, capacity) {
+                const info = adapter.info || {};
+                const name = encoder.encode([info.vendor, info.architecture, info.description].filter(Boolean).join("/")).subarray(0, Math.max(0, capacity - 1));
+                bytes(adapterPtr, capacity).fill(0);
+                bytes(adapterPtr, name.length).set(name);
+                const flags = info.isFallbackAdapter || adapter.isFallbackAdapter ? 2 : 0;
+                if (!device.features.has("timestamp-query")) return flags;
+                gpu.timing = {
+                    passes,
+                    set: device.createQuerySet({ type: "timestamp", count: frames * passes * 2 }),
+                    resolve: device.createBuffer({ size: frames * 256, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }),
+                    slots: Array.from({ length: frames }, () => ({ buffer: null, state: "free" })),
+                };
+                return flags | 1;
+            },
+            // 1 with `count` u64 stamps (ns) at `out` as u32 pairs, 0 while the map is not back, -1 when it failed.
+            bmf_wgpu_timing_read(slot, count, out) {
+                const entry = gpu.timing ? gpu.timing.slots[slot] : null;
+                if (!entry || entry.state === "failed" || entry.state === "free") return -1;
+                if (entry.state !== "ready") return 0;
+                new Uint32Array(memory.buffer, out, count * 2).set(new Uint32Array(entry.buffer.getMappedRange(0, count * 8)));
+                entry.buffer.unmap();
+                entry.state = "free";
+                return 1;
+            },
             bmf_wgpu_destroy(kind, slot) {
                 if (kind < 0) {
                     for (const b of gpu.buffers) if (b) b.destroy();
                     for (const t of gpu.textures) if (t) t.texture.destroy();
+                    if (gpu.timing) {
+                        gpu.timing.set.destroy();
+                        gpu.timing.resolve.destroy();
+                        for (const entry of gpu.timing.slots) if (entry.buffer) entry.buffer.destroy();
+                        gpu.timing = null;
+                    }
                     gpu.buffers = []; gpu.textures = []; gpu.samplers = []; gpu.pipelines = []; gpu.bindsets = [];
                     return;
                 }
@@ -364,6 +401,7 @@ registerProcessor("bmf-output", BmfOutput);`;
                 const f = new Float32Array(memory.buffer, ptr, count);
                 const encoder = device.createCommandEncoder();
                 let pass = null, surfaceView = null, lastPipeline = -1, lastBindset = -2, read = null;
+                const timed = [];   // timing slots resolved in this submit: mapped after it
                 for (let n = 0; n < count;) {
                     const op = w[n];
                     if (op === 1) {   // pass
@@ -375,9 +413,11 @@ registerProcessor("bmf-output", BmfOutput);`;
                                                             clearValue: { r: f[n + 5], g: f[n + 6], b: f[n + 7], a: f[n + 8] } }] };
                         if (depth >= 0) desc.depthStencilAttachment = { view: gpu.textures[depth].view, depthLoadOp: w[n + 4] ? "load" : "clear",
                                                                        depthStoreOp: "store", depthClearValue: f[n + 9], stencilLoadOp: "clear", stencilStoreOp: "store" };
+                        const query = w[n + 11] | 0;   // the pass's begin stamp (end = query + 1), -1 = untimed
+                        if (query >= 0 && gpu.timing) desc.timestampWrites = { querySet: gpu.timing.set, beginningOfPassWriteIndex: query, endOfPassWriteIndex: query + 1 };
                         pass = encoder.beginRenderPass(desc);
                         lastPipeline = -1; lastBindset = -2;
-                        n += 11;
+                        n += 12;
                     } else if (op === 2) {   // draw
                         const pipeline = w[n + 1] | 0, bindset = w[n + 2] | 0;
                         if (pipeline !== lastPipeline) { pass.setPipeline(gpu.pipelines[pipeline]); lastPipeline = pipeline; }
@@ -397,11 +437,30 @@ registerProcessor("bmf-output", BmfOutput);`;
                         encoder.copyTextureToBuffer({ texture: gpu.textures[slot].texture }, { buffer, bytesPerRow, rowsPerImage: height }, { width, height });
                         read = { buffer, width, height, bytesPerRow, bgra: format === 3, state: "pending" };
                         n += 5;
+                    } else if (op === 6) {   // scissor (off arrives as the whole target)
+                        pass.setScissorRect(w[n + 1], w[n + 2], w[n + 3], w[n + 4]);
+                        n += 5;
+                    } else if (op === 7) {   // timing: resolve a ring slot's stamps, copy them to its map buffer
+                        const slot = w[n + 1], count = w[n + 2], timing = gpu.timing, entry = timing.slots[slot];
+                        encoder.resolveQuerySet(timing.set, slot * timing.passes * 2, count, timing.resolve, slot * 256);
+                        // The C side reuses a slot whose result never came back: a busy buffer is replaced.
+                        if (entry.state === "ready") entry.buffer.unmap();
+                        else if (entry.state !== "free") { if (entry.buffer) entry.buffer.destroy(); entry.buffer = null; }
+                        if (!entry.buffer) entry.buffer = device.createBuffer({ size: timing.passes * 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+                        encoder.copyBufferToBuffer(timing.resolve, slot * 256, entry.buffer, 0, count * 8);
+                        entry.state = "pending";
+                        timed.push(entry);
+                        n += 3;
                     } else {   // 5: present (the browser shows the canvas texture after this task)
                         n += 1;
                     }
                 }
                 device.queue.submit([encoder.finish()]);
+                for (const entry of timed) {
+                    const buffer = entry.buffer;
+                    buffer.mapAsync(GPUMapMode.READ).then(() => { if (entry.buffer === buffer) entry.state = "ready"; },
+                                                          () => { if (entry.buffer === buffer) entry.state = "failed"; });
+                }
                 if (read) {
                     gpu.read = read;
                     read.buffer.mapAsync(GPUMapMode.READ).then(() => { read.state = "ready"; }, () => { read.state = "failed"; });
@@ -451,6 +510,24 @@ registerProcessor("bmf-output", BmfOutput);`;
                 return n;
             },
             bmf_js_fullscreen() { fullscreenWanted = true; tryFullscreen(); },
+            bmf_js_vibrate(ms) { try { if (navigator.vibrate) navigator.vibrate(ms); } catch (e) { /* not allowed: ignored */ } },
+            // The save store (task 1B-51): localStorage "bmf-save:<game>", base64 of the bytes.
+            bmf_js_store_read(key_ptr, key_len, out, capacity) {
+                let encoded = null;
+                try { encoded = localStorage.getItem("bmf-save:" + text(key_ptr, key_len)); } catch (e) { return 0; }
+                if (!encoded) return 0;
+                const raw = atob(encoded);
+                if (raw.length > capacity) return -1;
+                const target = bytes(out, raw.length);
+                for (let i = 0; i < raw.length; i++) target[i] = raw.charCodeAt(i);
+                return raw.length;
+            },
+            bmf_js_store_write(key_ptr, key_len, data, size) {
+                const source = bytes(data, size);
+                let raw = "";
+                for (let i = 0; i < size; i += 8192) raw += String.fromCharCode.apply(null, source.subarray(i, Math.min(size, i + 8192)));
+                try { localStorage.setItem("bmf-save:" + text(key_ptr, key_len), btoa(raw)); return 1; } catch (e) { return 0; }
+            },
             bmf_js_file_write(path_ptr, path_len, data, size, flags) {
                 if (!socket) return -1;
                 const path = text(path_ptr, path_len);
@@ -663,7 +740,8 @@ registerProcessor("bmf-output", BmfOutput);`;
             } else if (t[1] === "gpu" && t.length === 2) {
                 const info = adapter.info || {};
                 output(0, JSON.stringify({ ok: 1, adapter: [info.vendor || "", info.architecture || "", info.description || ""].join("/"),
-                                           fallback: !!(info.isFallbackAdapter || adapter.isFallbackAdapter), read: gpu.read ? gpu.read.state : null, buffers: gpu.buffers.filter(Boolean).length,
+                                           fallback: !!(info.isFallbackAdapter || adapter.isFallbackAdapter), timestamp_query: adapter.features.has("timestamp-query"),
+                                           timestamp_device: device.features.has("timestamp-query"), read: gpu.read ? gpu.read.state : null, buffers: gpu.buffers.filter(Boolean).length,
                                            textures: gpu.textures.filter(Boolean).length, pipelines: gpu.pipelines.filter(Boolean).length }));
             } else if (t[1] === "audio" && t.length === 2) {
                 output(0, JSON.stringify({ ok: 1, context: audio ? audio.context.state : null, rate: audio ? audio.context.sampleRate : 0,

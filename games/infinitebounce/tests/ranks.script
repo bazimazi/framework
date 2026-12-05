@@ -1,0 +1,42 @@
+# Pilot rank (progress.ts rankOf, grantRanks; progress.test.ts "pays each rank once, including
+# milestone trails"). With 331 XP set (140 + 191: rank 3) and nothing claimed, the next commitRun
+# pays ranks 2 and 3 once: their purses (6 + 7 echoes) and the Aurora trail (bit 6). The next run,
+# ended from the pause menu (End run: "Left the road", death -1), pays no rank again.
+# Task 1B-51 stage D.
+seed 9
+size 960x540
+set meta.xp 331
+step 1
+expect meta.rank_claimed 1
+press dash 1
+step 1
+set autopilot 1
+step 1940
+expect screen 2
+expect summary.rank_before 3
+expect summary.rank_after 3
+expect summary.rank_count 2
+expect summary.echo_parts[*] [1,0,13,0,10,0,13]
+expect meta.rank_claimed 3
+expect meta.trails 71
+expect meta.echoes 37
+expect meta.xp 409
+golden ranks
+press dash 1
+step 120
+press pause 1
+step 2
+expect screen 1
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press confirm 1
+step 2
+expect screen 2
+expect summary.death -1
+expect summary.rank_count 0
+expect meta.rank_claimed 3
+expect meta.runs 2

@@ -760,6 +760,100 @@ static void test_gpu_d3d11_blend_depth(bmf_test* t) {
     bmf_gpu_shutdown();
 }
 
+// Scissor rectangles (task 2-02) through pixels: whole-target quads drawn with a scissor fill
+// exactly its pixels; a whole-target scissor equals off (no state change); a new pass starts
+// with the scissor off although the previous pass ended clipped.
+static void test_gpu_d3d11_scissor_pixels(bmf_test* t) {
+    gpu_d3d11_test_init(t, 0, 0, 0, 1);
+    gpu_d3d11_test_shaders(t);
+    i32 live_baseline = gpu_d3d11_live_object_count();
+    static const f32 whole[8] = { 0.0f, 0.0f, 64.0f, 0.0f, 0.0f, 64.0f, 64.0f, 64.0f };
+    static const u8 colors[12] = { 255, 0, 0, 255,   0, 255, 0, 255,   0, 0, 255, 255 };   // red, green, blue
+    bmf_gpu_buffer_desc vertex_desc = { BMF_GPU_BUFFER_VERTEX, (i32)sizeof whole, 0, whole, "whole" };
+    bmf_gpu_buffer_desc instance_desc = { BMF_GPU_BUFFER_VERTEX, (i32)sizeof colors, 0, colors, "colors" };
+    bmf_gpu_buffer vertices = bmf_gpu_buffer_create(&vertex_desc);
+    bmf_gpu_buffer instances = bmf_gpu_buffer_create(&instance_desc);
+    static const f32 params[64] = { 64.0f, 64.0f };   // target size; the buffer is 256 bytes
+    bmf_gpu_buffer_desc uniform_desc = { BMF_GPU_BUFFER_UNIFORM, 256, 0, params, "params" };
+    bmf_gpu_buffer uniforms = bmf_gpu_buffer_create(&uniform_desc);
+    bmf_gpu_bindset_desc bindset_desc;
+    bmf_memset(&bindset_desc, 0, sizeof bindset_desc);
+    bindset_desc.shader = GPU_TEST_SHADER_COLOR;
+    bindset_desc.uniforms[0] = (bmf_gpu_uniform_binding){ uniforms, 0, 16 };
+    bmf_gpu_bindset bindset = bmf_gpu_bindset_create(&bindset_desc);
+    bmf_gpu_pipeline_desc pipeline_desc;
+    bmf_memset(&pipeline_desc, 0, sizeof pipeline_desc);
+    pipeline_desc.shader = GPU_TEST_SHADER_COLOR;
+    pipeline_desc.vertex_buffer_count = 2;
+    pipeline_desc.vertex_buffers[0] = (bmf_gpu_vertex_layout){ 8, BMF_GPU_STEP_VERTEX, 1, { { BMF_GPU_VERTEX_F32X2, 0, 0 } } };
+    pipeline_desc.vertex_buffers[1] = (bmf_gpu_vertex_layout){ 4, BMF_GPU_STEP_INSTANCE, 1, { { BMF_GPU_VERTEX_U8X4_UNORM, 0, 1 } } };
+    pipeline_desc.topology = BMF_GPU_TOPOLOGY_TRIANGLE_STRIP;
+    pipeline_desc.color_format = BMF_GPU_FORMAT_RGBA8_UNORM;
+    pipeline_desc.blend = BMF_GPU_BLEND_OPAQUE;
+    bmf_gpu_pipeline pipeline = bmf_gpu_pipeline_create(&pipeline_desc);
+    bmf_gpu_texture_desc target_desc = { BMF_GPU_FORMAT_RGBA8_UNORM, BMF_GPU_TEXTURE_RENDER_TARGET | BMF_GPU_TEXTURE_COPY_SRC, 64, 64, 0, "target" };
+    bmf_gpu_texture first_target = bmf_gpu_texture_create(&target_desc);
+    bmf_gpu_texture second_target = bmf_gpu_texture_create(&target_desc);
+
+    bmf_gpu_begin_frame();
+    bmf_gpu_pass_desc pass;
+    bmf_memset(&pass, 0, sizeof pass);
+    pass.color = first_target;
+    pass.color_load = BMF_GPU_LOAD_CLEAR;
+    pass.clear_color = (bmf_v4){ 0.0f, 0.0f, 0.0f, 1.0f };
+    bmf_gpu_begin_pass(&pass);
+    bmf_gpu_draw_desc draw;
+    bmf_memset(&draw, 0, sizeof draw);
+    draw.pipeline = pipeline;
+    draw.bindset = bindset;
+    draw.vertex_buffers[0] = vertices;
+    draw.vertex_buffers[1] = instances;
+    draw.vertex_count = 4;
+    draw.instance_count = 1;
+    draw.first_instance = 0;
+    draw.scissor = (bmf_gpu_scissor){ 4, 8, 20, 30 };    // red [4,24) x [8,38)
+    bmf_gpu_draw(&draw);
+    draw.first_instance = 1;
+    draw.scissor = (bmf_gpu_scissor){ 40, 0, 24, 9 };    // green [40,64) x [0,9), touching the target's edges
+    bmf_gpu_draw(&draw);
+    draw.first_instance = 2;
+    draw.scissor = (bmf_gpu_scissor){ 30, 50, 1, 1 };    // blue, one pixel (30, 50)
+    bmf_gpu_draw(&draw);
+    bmf_gpu_end_pass();
+    pass.color = second_target;
+    bmf_gpu_begin_pass(&pass);
+    draw.first_instance = 0;
+    draw.scissor = (bmf_gpu_scissor){ 0, 0, 0, 0 };      // off: the whole target, although the last pass ended clipped
+    bmf_gpu_draw(&draw);
+    draw.first_instance = 1;
+    draw.scissor = (bmf_gpu_scissor){ 0, 0, 64, 64 };    // the whole target: the same state as off
+    bmf_gpu_draw(&draw);
+    bmf_gpu_end_pass();
+    bmf_gpu_end_frame();
+
+    static u8 expected[64 * 64 * 4];
+    gpu_d3d11_test_fill(expected, 64, 64, 0, 0, 0, 255);
+    for (i32 y = 8; y < 38; y++)
+        for (i32 x = 4; x < 24; x++) expected[(y * 64 + x) * 4 + 0] = 255;
+    for (i32 y = 0; y < 9; y++)
+        for (i32 x = 40; x < 64; x++) expected[(y * 64 + x) * 4 + 1] = 255;
+    expected[(50 * 64 + 30) * 4 + 2] = 255;
+    gpu_d3d11_test_compare(t, gpu_d3d11_test_read(t, first_target), expected, 64, 64, 0, "scissored quads", __LINE__);
+    gpu_d3d11_test_fill(expected, 64, 64, 0, 255, 0, 255);
+    gpu_d3d11_test_compare(t, gpu_d3d11_test_read(t, second_target), expected, 64, 64, 0, "a pass starts unclipped", __LINE__);
+    bmf_check_eq_i64(t, bmf_gpu_get_stats().scissor_changes, 3, __FILE__, __LINE__, "scissor changes: 3 in the first pass, 0 in the second");
+
+    bmf_gpu_bindset_destroy(bindset);
+    bmf_gpu_pipeline_destroy(pipeline);
+    bmf_gpu_texture_destroy(first_target);
+    bmf_gpu_texture_destroy(second_target);
+    bmf_gpu_buffer_destroy(vertices);
+    bmf_gpu_buffer_destroy(instances);
+    bmf_gpu_buffer_destroy(uniforms);
+    bmf_check_eq_i64(t, gpu_d3d11_live_object_count(), live_baseline, __FILE__, __LINE__, "everything released");
+    bmf_gpu_shutdown();
+}
+
 // ---------------------------------------------------------------- 1A-15: generated shader tables
 // The generated tables (out/gen/shaders_d3d11.h, out/gen/test_shaders_d3d11.h) hold DXBC bytecode
 // for every id and the b/t/s registers each shader declares, read from the bytecode by build.c.
@@ -809,4 +903,101 @@ static void test_gpu_d3d11_validation_bindset_slots(bmf_test* t) {
     bindset_desc.textures[0] = texture;
     bmf_gpu_bindset_create(&bindset_desc);
     bmf_gpu_shutdown();
+}
+
+// ---------------------------------------------------------------- 2-40: timestamp queries
+// GPU pass times on WARP (forced) and on the device a hardware request gets (WARP when the machine
+// has no usable GPU; the note says which). Each frame has a light pass (clearing 16 x 16 pixels)
+// and a heavy one (clearing 4096 x 4096 = 64 MiB): every frame must come back timed (64 frames in
+// flight at most, so 40 frames never wrap the ring), labels in order, and the heavy pass must take
+// longer than the light one (median). Then the same device without timing: unavailable, with the reason.
+static void gpu_d3d11_test_timing_run(bmf_test* t, b32 software, char* note, i32 note_capacity) {
+    bmf_gpu_desc desc;
+    bmf_memset(&desc, 0, sizeof desc);
+    desc.backend = BMF_GPU_BACKEND_D3D11;
+    desc.software = software;
+    desc.debug_layer = 1;
+    desc.timing = 1;
+    bmf_check_eq_i64(t, bmf_gpu_init(&desc), BMF_OK, __FILE__, __LINE__, "D3D11 init with timing");
+    char adapter[256];   // the backend's copy goes at shutdown
+    bmf_fmt_buf(adapter, (i32)sizeof adapter, "%s%s", gpu_d3d11.adapter_name, gpu_d3d11.warp ? " (WARP)" : "");
+    bmf_gpu_timing_info info = bmf_gpu_timing_get_info();
+    bmf_check(t, info.available && info.software == gpu_d3d11.warp && bmf_cstr_eq(info.adapter, gpu_d3d11.adapter_name), __FILE__, __LINE__,
+              "timestamp queries available, adapter and software flag from the device");
+    bmf_gpu_texture_desc light_desc = { BMF_GPU_FORMAT_RGBA8_UNORM, BMF_GPU_TEXTURE_RENDER_TARGET, 16, 16, 0, "light" };
+    bmf_gpu_texture_desc heavy_desc = { BMF_GPU_FORMAT_RGBA8_UNORM, BMF_GPU_TEXTURE_RENDER_TARGET, 4096, 4096, 0, "heavy" };
+    bmf_gpu_texture targets[2] = { bmf_gpu_texture_create(&light_desc), bmf_gpu_texture_create(&heavy_desc) };
+    enum { FRAMES = 40 };
+    static u64 light_ns[FRAMES], heavy_ns[FRAMES];
+    i32 results = 0, invalid = 0;
+    b32 labels = 1, in_order = 1;
+    u64 last_frame = 0;
+    for (i32 timing = 1; timing >= 0; timing--) {
+        if (timing == 0) {   // the same frames without queries: restart without timing
+            bmf_gpu_shutdown();
+            desc.timing = 0;
+            bmf_gpu_init(&desc);
+            targets[0] = bmf_gpu_texture_create(&light_desc);
+            targets[1] = bmf_gpu_texture_create(&heavy_desc);
+        }
+        for (i32 f = 0; f < FRAMES; f++) {
+            bmf_gpu_begin_frame();
+            for (i32 p = 0; p < 2; p++) {
+                bmf_gpu_pass_desc pass;
+                bmf_memset(&pass, 0, sizeof pass);
+                pass.color = targets[p];
+                pass.color_load = BMF_GPU_LOAD_CLEAR;
+                pass.clear_color = (bmf_v4){ 0.1f * (f32)p, 0.5f, 0.25f, 1.0f };
+                pass.label = p == 0 ? "light" : "heavy";
+                bmf_gpu_begin_pass(&pass);
+                bmf_gpu_end_pass();
+            }
+            bmf_gpu_end_frame();
+            bmf_gpu_timing_frame r;
+            while (timing && bmf_gpu_timing_pop(&r)) {   // results that are back, as the profiler takes them
+                in_order = in_order && r.frame > last_frame;
+                last_frame = r.frame;
+                if (r.invalid) { invalid++; continue; }
+                labels = labels && r.pass_count == 2 && bmf_cstr_eq(r.labels[0], "light") && bmf_cstr_eq(r.labels[1], "heavy");
+                if (results < FRAMES) { light_ns[results] = r.pass_ns[0]; heavy_ns[results] = r.pass_ns[1]; results++; }
+            }
+        }
+        if (timing) {
+            i32 pending = bmf_gpu_timing_finish(FRAMES, 5000000000ll);
+            bmf_check_eq_i64(t, pending, 0, __FILE__, __LINE__, "finish reads every frame");
+            bmf_gpu_timing_frame r;
+            while (bmf_gpu_timing_pop(&r)) {
+                in_order = in_order && r.frame > last_frame;
+                last_frame = r.frame;
+                if (r.invalid) { invalid++; continue; }
+                labels = labels && r.pass_count == 2 && bmf_cstr_eq(r.labels[0], "light") && bmf_cstr_eq(r.labels[1], "heavy");
+                if (results < FRAMES) { light_ns[results] = r.pass_ns[0]; heavy_ns[results] = r.pass_ns[1]; results++; }
+            }
+            info = bmf_gpu_timing_get_info();
+            bmf_check(t, info.dropped == 0 && results + invalid == FRAMES && last_frame == FRAMES, __FILE__, __LINE__, "every frame came back");
+            bmf_check(t, labels && in_order, __FILE__, __LINE__, "labels and frame order");
+        }
+    }
+    bmf_check(t, bmf_gpu_timing_get_info().available == 0 && bmf_cstr_eq(bmf_gpu_timing_get_info().reason, "not requested (bmf_gpu_desc.timing: debug and BMF_AGENT builds)"),
+              __FILE__, __LINE__, "timing off when not requested");
+    bmf_gpu_shutdown();
+    u64 light_tmp[FRAMES], heavy_tmp[FRAMES];
+    u64 light_p50 = 0, heavy_p50 = 0;
+    if (results > 0) {
+        bmf_sort_u64(light_ns, 0, results, light_tmp, 0);
+        bmf_sort_u64(heavy_ns, 0, results, heavy_tmp, 0);
+        light_p50 = light_ns[results / 2];
+        heavy_p50 = heavy_ns[results / 2];
+    }
+    bmf_check(t, results >= FRAMES - 2 && heavy_p50 > light_p50 && heavy_p50 > 0, __FILE__, __LINE__, "the heavy pass takes longer");
+    bmf_fmt_buf(note, note_capacity, "'%s'%s: %i frames timed, %i invalid; light p50 %lu ns, heavy p50 %lu ns", adapter,
+                software ? " (forced WARP)" : " (hardware request)", results, invalid, light_p50, heavy_p50);
+}
+
+static void test_gpu_d3d11_timing(bmf_test* t) {
+    char warp[400], hardware[400], note[900];
+    gpu_d3d11_test_timing_run(t, 1, warp, (i32)sizeof warp);
+    gpu_d3d11_test_timing_run(t, 0, hardware, (i32)sizeof hardware);
+    bmf_fmt_buf(note, (i32)sizeof note, "%s; %s", warp, hardware);
+    bmf_test_note(t, note);
 }

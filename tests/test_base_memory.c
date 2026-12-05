@@ -90,7 +90,7 @@ static void test_memory_arena_overflow_panics(bmf_test* t) {
 
 static void test_memory_layout_and_scratch(bmf_test* t) {
     bmf_memory m;
-    bmf_memory_desc desc = { 1 << 20, 2 << 20, 1 << 20, 1 << 20 };
+    bmf_memory_desc desc = { 1 << 20, 2 << 20, 1 << 20, 1 << 20, 0 };
     bmf_check(t, bmf_memory_init(&m, &desc, 100000), __FILE__, __LINE__, "memory_init");
     bmf_arena* arenas[6] = { &m.permanent, &m.game_state, &m.level, &m.frame, &m.scratch[0], &m.scratch[1] };
     i32 bad = 0;

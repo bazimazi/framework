@@ -35,7 +35,7 @@ static i32 toi_test_shots(i32 trials, b32 sticks, b32 bullet, b32 kinematic, f32
     for (i32 trial = 0; trial < trials; trial++) {
         bmf_phys_world* w = toi_test_init();
         bmf_phys_body_desc wall_desc = bmf_phys_body_desc_default();
-        wall_desc.type = kinematic ? BMF_PHYS_KINEMATIC : BMF_PHYS_STATIC;
+        wall_desc.type = kinematic ? BMF_PHYS_BODY_KINEMATIC : BMF_PHYS_BODY_STATIC;
         wall_desc.velocity = bmf_v2_make(0.0f, kinematic ? 1.0f : 0.0f);
         wall_desc.angle = sticks ? bmf_rng_range_f32(&rng, -1.0f, 1.0f) : 0.0f;
         bmf_handle wall = bmf_phys_body_create(w, &wall_desc);
@@ -104,7 +104,7 @@ static void test_phys_toi_no_tunnel(bmf_test* t) {
 static f32 toi_test_pivot(void) {
     bmf_phys_world* w = toi_test_init();
     bmf_phys_body_desc wall_desc = bmf_phys_body_desc_default();
-    wall_desc.type = BMF_PHYS_STATIC;
+    wall_desc.type = BMF_PHYS_BODY_STATIC;
     wall_desc.position = bmf_v2_make(0.3f, 0.0f);
     bmf_handle wall = bmf_phys_body_create(w, &wall_desc);
     bmf_phys_shape_desc wall_shape = bmf_phys_shape_desc_default();
@@ -155,7 +155,7 @@ static void test_phys_toi_spinning(bmf_test* t) {
 static f32 toi_test_line(i32 kind, f32 start_y, f32 vy) {   // kind 0 segment, 1 chain, 2 segment the ball's mask excludes
     bmf_phys_world* w = toi_test_init();
     bmf_phys_body_desc ground_desc = bmf_phys_body_desc_default();
-    ground_desc.type = BMF_PHYS_STATIC;
+    ground_desc.type = BMF_PHYS_BODY_STATIC;
     bmf_handle ground = bmf_phys_body_create(w, &ground_desc);
     bmf_phys_shape_desc line_shape = bmf_phys_shape_desc_default();
     line_shape.filter.category = kind == 2 ? 2u : 1u;
@@ -187,14 +187,14 @@ static f32 toi_test_line(i32 kind, f32 start_y, f32 vy) {   // kind 0 segment, 1
 static f32 toi_test_squeeze(void) {
     bmf_phys_world* w = toi_test_init();
     bmf_phys_body_desc wall_desc = bmf_phys_body_desc_default();
-    wall_desc.type = BMF_PHYS_STATIC;
+    wall_desc.type = BMF_PHYS_BODY_STATIC;
     wall_desc.position = bmf_v2_make(0.3f, 0.0f);
     bmf_handle wall = bmf_phys_body_create(w, &wall_desc);
     bmf_phys_shape_desc wall_shape = bmf_phys_shape_desc_default();
     wall_shape.geometry = bmf_phys_geometry_polygon(bmf_phys_polygon_make_box(0.05f, 2.0f));
     bmf_phys_shape_create(w, wall, &wall_shape);
     bmf_phys_body_desc pusher_desc = bmf_phys_body_desc_default();
-    pusher_desc.type = BMF_PHYS_KINEMATIC;
+    pusher_desc.type = BMF_PHYS_BODY_KINEMATIC;
     pusher_desc.position = bmf_v2_make(0.03f, 0.0f);
     pusher_desc.velocity = bmf_v2_make(20.0f, 0.0f);
     bmf_handle pusher = bmf_phys_body_create(w, &pusher_desc);
@@ -223,7 +223,7 @@ static void test_phys_toi_lines_and_rolling(bmf_test* t) {
     f32 filtered = toi_test_line(2, 1.0f, -100.0f);
     bmf_phys_world* w = toi_test_init();
     bmf_phys_body_desc ground_desc = bmf_phys_body_desc_default();
-    ground_desc.type = BMF_PHYS_STATIC;
+    ground_desc.type = BMF_PHYS_BODY_STATIC;
     ground_desc.position = bmf_v2_make(0.0f, -1.0f);
     bmf_handle ground = bmf_phys_body_create(w, &ground_desc);
     bmf_phys_shape_desc ground_shape = bmf_phys_shape_desc_default();

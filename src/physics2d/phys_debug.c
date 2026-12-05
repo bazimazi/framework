@@ -18,8 +18,8 @@ static bmf_color phys_debug_body_color(const bmf_phys_world* w, i32 body, i32 sh
     if (phys_shape_flags(w)[shape] & SHAPE_SENSOR) return 0xFFD24DFFu;
     u32 flags = phys_body_flags(w)[body];
     switch (flags & BODY_TYPE_MASK) {
-    case BMF_PHYS_STATIC: return 0x9A9A9AFFu;
-    case BMF_PHYS_KINEMATIC: return 0x4DA6FFFFu;
+    case BMF_PHYS_BODY_STATIC: return 0x9A9A9AFFu;
+    case BMF_PHYS_BODY_KINEMATIC: return 0x4DA6FFFFu;
     default:
         if (flags & BODY_ASLEEP) return 0x3C7A3CFFu;
         return (flags & BODY_BULLET) ? 0xFF8C1AFFu : 0x66E066FFu;

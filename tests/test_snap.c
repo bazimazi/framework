@@ -17,14 +17,14 @@ typedef struct snap_test_state {
 } snap_test_state;
 
 static const bmf_field SNAP_TEST_FIELDS[] = {
-    { "ticks", BMF_T_I32, offsetof(snap_test_state, ticks), 1, 0 },
-    { "jumps", BMF_T_I32, offsetof(snap_test_state, jumps), 1, 0 },
-    { "rng", BMF_T_RNG, offsetof(snap_test_state, rng), 1, 0 },
-    { "pos_count", BMF_T_I32, offsetof(snap_test_state, pos_count), 1, 0 },
-    { "pos", BMF_T_V2, offsetof(snap_test_state, pos), 8, "pos_count" },
-    { "numerator", BMF_T_F32, offsetof(snap_test_state, numerator), 1, 0 },
-    { "divisor", BMF_T_F32, offsetof(snap_test_state, divisor), 1, 0 },
-    { "ratio", BMF_T_F32, offsetof(snap_test_state, ratio), 1, 0 },
+    { "ticks", BMF_FIELD_I32, offsetof(snap_test_state, ticks), 1, 0 },
+    { "jumps", BMF_FIELD_I32, offsetof(snap_test_state, jumps), 1, 0 },
+    { "rng", BMF_FIELD_RNG, offsetof(snap_test_state, rng), 1, 0 },
+    { "pos_count", BMF_FIELD_I32, offsetof(snap_test_state, pos_count), 1, 0 },
+    { "pos", BMF_FIELD_V2, offsetof(snap_test_state, pos), 8, "pos_count" },
+    { "numerator", BMF_FIELD_F32, offsetof(snap_test_state, numerator), 1, 0 },
+    { "divisor", BMF_FIELD_F32, offsetof(snap_test_state, divisor), 1, 0 },
+    { "ratio", BMF_FIELD_F32, offsetof(snap_test_state, ratio), 1, 0 },
 };
 
 static const bmf_action SNAP_TEST_ACTIONS[] = {

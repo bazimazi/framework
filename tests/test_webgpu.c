@@ -10,7 +10,7 @@ enum {
 };
 static const f64 WEBGPU_TEST_PARITY_MAX_FRACTION = 0.005;
 
-static const char* const webgpu_test_scenes[] = { "hello", "physics_falling", "physics_stack", "physics_joints", "sprites10k" };
+static const char* const webgpu_test_scenes[] = { "hello", "physics_falling", "physics_stack", "physics_joints", "sprites10k", "clip", "text" };
 
 // Reads out/test/webgpu/<name>.<kind>.png into `out` (RGBA). Returns 0 when it is missing or not ours.
 static b32 webgpu_test_load(const char* name, const char* kind, bmf_arena* arena, u8* out, i64 capacity, i32* width, i32* height) {
@@ -18,7 +18,7 @@ static b32 webgpu_test_load(const char* name, const char* kind, bmf_arena* arena
     bmf_fmt_buf(path, (i32)sizeof path, "%s/out/test/webgpu/%s.%s.png", golden_root_dir, name, kind);
     bmf_str file;
     if (bmf_platform_file_read(path, arena, &file) != BMF_OK) return 0;
-    return bmf_png_read_stored(file.ptr, file.len, out, capacity, width, height) == BMF_OK;
+    return golden_png_read(file.ptr, file.len, out, capacity, width, height);
 }
 
 // ---------------------------------------------------------------- webgpu.goldens

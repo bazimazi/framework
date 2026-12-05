@@ -1,8 +1,9 @@
 // shot.c: screenshots and image comparison (task 1A-32). Contracts in shot.h.
 
 // The shot in flight between bmf_shot_begin and the bmf_shot_finish that completes it. Its pixels
-// and PNG buffer stay on the permanent arena until then (nothing else pushes there meanwhile:
-// the protocol runs no other request while a shot is pending).
+// and PNG buffer live on the shot's own arena (never the game's budget, D-39: a game sized for
+// its own use must still take shots), reserved on first use and grown (a new range) when a larger
+// shot needs it; nothing else pushes there.
 static struct {
     b32 pending;
     i64 mark;
@@ -11,6 +12,19 @@ static struct {
     i64 pixel_bytes, png_bytes;
     char path[BMF_PLATFORM_PATH_MAX];
 } shot_pending;
+
+static bmf_arena shot_arena;
+
+// The shot arena with room for `needed` bytes, or 0 when the address space is exhausted.
+static bmf_arena* shot_arena_get(i64 needed) {
+    if (shot_arena.reserved >= needed) return &shot_arena;
+    i64 size = needed > (16ll << 20) ? needed : (16ll << 20);
+    size = (size + BMF_PAGE_GRANULE - 1) / BMF_PAGE_GRANULE * BMF_PAGE_GRANULE;
+    u8* base = (u8*)bmf_platform_reserve(size + BMF_PAGE_GRANULE);   // plus a guard granule; an older, smaller range stays unused
+    if (!base) return 0;
+    bmf_arena_init(&shot_arena, "shot", base, size);
+    return &shot_arena;
+}
 
 bmf_err bmf_shot_begin(const char* path, i32 width, i32 height, char* error, i32 error_capacity) {
     BMF_ASSERT(path && error && error_capacity > 0 && !shot_pending.pending);
@@ -39,11 +53,10 @@ bmf_err bmf_shot_begin(const char* path, i32 width, i32 height, char* error, i32
     }
     i64 pixel_bytes = (i64)width * height * 4;
     i64 png_bytes = bmf_png_write_size(width, height);
-    bmf_arena* arena = &bmf_core_memory()->permanent;
     i64 needed = pixel_bytes + png_bytes + 64;
-    if (arena->reserved - arena->used < needed) {
-        bmf_fmt_buf(error, error_capacity, "a %ix%i shot needs %li MiB, the permanent arena has %li MiB free (raise memory.permanent)",
-                    width, height, (needed + (1 << 20) - 1) >> 20, (arena->reserved - arena->used) >> 20);
+    bmf_arena* arena = shot_arena_get(needed);
+    if (!arena) {
+        bmf_fmt_buf(error, error_capacity, "a %ix%i shot needs %li MiB of address space, which is not available", width, height, (needed + (1 << 20) - 1) >> 20);
         return BMF_ERR_RANGE;
     }
     i64 mark = bmf_arena_mark(arena);
@@ -71,7 +84,7 @@ bmf_err bmf_shot_finish(i32* out_width, i32* out_height, i64* out_bytes, char* e
     error[0] = 0;
     bmf_err err = bmf_core_capture_end(shot_pending.pixels, shot_pending.pixel_bytes);
     if (err == BMF_ERR_PENDING) return err;
-    bmf_arena* arena = &bmf_core_memory()->permanent;
+    bmf_arena* arena = &shot_arena;
     shot_pending.pending = 0;
     if (err != BMF_OK) {
         bmf_arena_pop_to(arena, shot_pending.mark);
@@ -79,7 +92,7 @@ bmf_err bmf_shot_finish(i32* out_width, i32* out_height, i64* out_bytes, char* e
         return err;
     }
     u8* png = (u8*)bmf_arena_push_aligned(arena, shot_pending.png_bytes, 16);
-    i64 written = bmf_png_write(shot_pending.pixels, shot_pending.width, shot_pending.height, png, shot_pending.png_bytes);
+    i64 written = bmf_png_write_fast(shot_pending.pixels, shot_pending.width, shot_pending.height, png, shot_pending.png_bytes);   // golden recordings re-encode with bmf_png_write
     err = bmf_platform_file_write_atomic(shot_pending.path, png, written);
     bmf_arena_pop_to(arena, shot_pending.mark);
     if (err != BMF_OK) {

@@ -27,6 +27,7 @@
 #include "base/base_memory.h"
 #include "base/base_string.h"
 #include "base/base_png.h"
+#include "base/base_cpu.h"
 #include "platform/platform.h"
 #include "job/job.h"
 #include "gpu/gpu.h"
@@ -39,6 +40,7 @@
 #include "debug/snap.h"
 #include "debug/crash.h"
 #include "debug/profile.h"
+#include "audio/adpcm.h"
 #include "audio/mixer.h"
 #include "audio/synth.h"
 #include "asset/pak.h"
@@ -51,6 +53,7 @@
 #include "base/base_memory.c"
 #include "base/base_math.c"
 #include "base/base_hash.c"
+#include "base/base_cpu.c"
 #include "base/base_sort.c"
 #include "base/base_string.c"
 #include "base/base_png_write.c"
@@ -82,6 +85,7 @@
 
 #include "draw2d/draw2d.c"
 #include "draw2d/font_stroke.c"
+#include "draw2d/font_msdf.c"
 
 #include "input/input.c"
 
@@ -100,6 +104,7 @@
 #include "physics2d/phys_island.c"
 #include "physics2d/phys_debug.c"
 
+#include "audio/adpcm.c"
 #include "audio/mixer.c"
 #include "audio/synth.c"
 

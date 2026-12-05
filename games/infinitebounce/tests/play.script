@@ -1,0 +1,39 @@
+# A short manual run (seed 5): steer right through the tutorial, brake, dash, pause and resume, and
+# keep going; the shots show the debug view (platforms by kind, pickups, signs, HUD). Task 1B-51.
+seed 5
+size 960x540
+# The game opens on the title: Space plays (the first Play uses the seed).
+press dash 1
+step 1
+axis steer 1 0 240
+step 240
+expect ball.position [2017.5646,-49.350006]
+expect ball.velocity [1040,668.00006]
+expect stats.steered true
+golden steer
+press brake 90
+step 90
+expect ball.velocity [-1.9543139,416.00003]
+expect stats.braked true
+press dash 1
+axis steer 1 0 1
+step 1
+expect stats.dashes 1
+expect ball.velocity [684.9866,430.00003]
+step 60
+press pause 1
+step 1
+expect mode 2
+step 30
+expect steps 391
+golden paused
+press pause 1
+step 1
+expect mode 0
+axis steer 1 0 360
+step 360
+expect alive true
+expect distance 115.57743
+expect score 1343.052
+expect chain 0.6494648
+golden later

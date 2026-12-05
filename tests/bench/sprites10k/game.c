@@ -36,9 +36,9 @@ typedef struct sprites_state {
 } sprites_state;
 
 static const bmf_field sprites_fields[] = {
-    { "sprite_count", BMF_T_I32, offsetof(sprites_state, sprite_count), 1, 0 },
-    { "time", BMF_T_F32, offsetof(sprites_state, time), 1, 0 },
-    { "previous_time", BMF_T_F32, offsetof(sprites_state, previous_time), 1, 0 },
+    { "sprite_count", BMF_FIELD_I32, offsetof(sprites_state, sprite_count), 1, 0 },
+    { "time", BMF_FIELD_F32, offsetof(sprites_state, time), 1, 0 },
+    { "previous_time", BMF_FIELD_F32, offsetof(sprites_state, previous_time), 1, 0 },
 };
 
 static void sprites_init(bmf_ctx* cx, void* state, u64 seed) {

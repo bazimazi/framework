@@ -52,8 +52,8 @@ phys_joint_constraint* phys_joints_prepare(bmf_phys_world* w, f32 h, bmf_arena* 
         c->inv_mass_b = phys_masses(w)[c->body_b].inv_mass;
         c->inv_inertia_b = phys_masses(w)[c->body_b].inv_inertia;
         if (c->inv_mass_a + c->inv_mass_b + c->inv_inertia_a + c->inv_inertia_b == 0.0f) continue;   // nothing can move
-        b32 awake_a = c->body_a >= 0 && (phys_body_flags(w)[c->body_a] & (BODY_TYPE_MASK | BODY_ASLEEP)) == BMF_PHYS_DYNAMIC;
-        b32 awake_b = (phys_body_flags(w)[c->body_b] & (BODY_TYPE_MASK | BODY_ASLEEP)) == BMF_PHYS_DYNAMIC;
+        b32 awake_a = c->body_a >= 0 && (phys_body_flags(w)[c->body_a] & (BODY_TYPE_MASK | BODY_ASLEEP)) == BMF_PHYS_BODY_DYNAMIC;
+        b32 awake_b = (phys_body_flags(w)[c->body_b] & (BODY_TYPE_MASK | BODY_ASLEEP)) == BMF_PHYS_BODY_DYNAMIC;
         if (!awake_a && !awake_b) continue;   // asleep (1B-10)
         c->rigid = rigid;
         c->spring = phys_make_soft(d->hertz, d->damping_ratio, h);

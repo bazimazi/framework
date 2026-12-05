@@ -1,0 +1,36 @@
+# emberdeck: a run lost (seed 2): every turn ended without playing a card until the foe wins;
+# the summary (one card unlocked), back returns to the title.
+seed 2
+size 640x360
+step 10
+press confirm 1
+step 2
+expect screen 3
+press end_turn 1
+step 2
+press end_turn 1
+step 2
+press end_turn 1
+step 2
+expect run.player_hp 32
+step 6
+press end_turn 1
+step 2
+press end_turn 1
+step 2
+press end_turn 1
+step 2
+press end_turn 1
+step 2
+press end_turn 1
+step 2
+expect screen 5
+expect run.result 2
+expect run.turn 8
+expect profile.runs_lost 1
+expect profile.unlocked 511
+step 30
+golden summary_lost
+press back 1
+step 2
+expect screen 0

@@ -1,0 +1,34 @@
+# Upgrade cards pause the run (choices.ts; Game.ts presentChoice/pick). Seed 1 with the autopilot
+# reaches the first offer (from 560 m, on a bounce) at tick 7879 with the cards dash2, magnet and
+# keeper (IB_UP_* 3, 6, 13), exactly as the TypeScript original with seed 1. The autopilot is
+# turned off just before, so the choice waits for a card: the simulation stops (steps stay), card2
+# picks the second card and play resumes. The autopilot alone picks the first card (dash2), as the
+# original's attract mode and test harness do. Task 1B-51.
+seed 1
+size 960x540
+# The game opens on the title: Space plays (the first Play uses the seed).
+press dash 1
+step 1
+set autopilot 1
+step 7877
+set autopilot 0
+step 1
+expect mode 0
+expect choice_kind 0
+step 1
+expect mode 1
+expect choice_kind 1
+expect choice_cards[*] [3,6,13]
+expect distance 562.3128
+step 60
+expect mode 1
+expect steps 7879
+golden cards
+press card2
+step 1
+expect mode 0
+expect upgrades 64
+expect choice_kind 0
+step 60
+expect steps 7939
+expect mode 0

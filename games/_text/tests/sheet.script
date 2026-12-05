@@ -1,0 +1,6 @@
+# games/_text golden scenario (tasks 2-20, 2-21): the text sheet of baked-font text (three sizes,
+# kerning, Latin-1 composites, the replacement glyph, alignments with MIDDLE, a wrapped box, a
+# rotated camera) on WARP. The webgpu host check renders the same scene on WebGPU (scene "text").
+size 320x180
+step 2
+golden sheet

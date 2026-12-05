@@ -18,13 +18,16 @@ static void test_golden_lint(bmf_test* t) {
         "i32 g = (i32)bmf_rng_range_f32(&r, 0.0f, 1.0f);\n"                // 11: flagged
         "i32 h = (i32)sizeof(x) + (i32)(sizeof a / sizeof b) + (u32)0x10 + (i32)count;\n"   // 12: fine
         "i32 k = bmf_f32_to_i32(1.5f) + (i32)offsetof(s, f) + (i32)(n + 1);\n"            // 13: fine
-        "f32 m = (f32)i * 0.5f; char q = '\"';\n";                         // 14: fine
+        "f32 m = (f32)i * 0.5f; char q = '\"';\n"                          // 14: fine
+        "__m256 n = _mm256_fmadd_ps(a, b, c); __m128 o = _mm_rsqrt_ps(a);\n"   // 15: flagged twice (task 2-50)
+        "__m256 p = _mm256_rcp_ps(a); __m256 q = _mm256_cmp_ps(a, b, _CMP_LE_OQ);\n";   // 16: flagged once
     char report[2048];
     i32 findings = golden_lint_source("x.c", source, bmf_cstr_len(source), report, (i32)sizeof report);
-    bmf_check_eq_i64(t, findings, 7, __FILE__, __LINE__, report);
+    bmf_check_eq_i64(t, findings, 10, __FILE__, __LINE__, report);
     const char* expected[] = {
         "x.c:5: raw float-to-int cast", "x.c:6: raw float-to-int cast", "x.c:7: raw float-to-int cast",
         "x.c:8: bmf_fast_* math", "x.c:9: rdtsc", "x.c:10: FMA", "x.c:11: raw float-to-int cast",
+        "x.c:15: FMA", "x.c:15: approximate reciprocals", "x.c:16: approximate reciprocals",
     };
     for (i32 i = 0; i < (i32)(sizeof expected / sizeof expected[0]); i++)
         bmf_check(t, bmf_str_find(bmf_str_from_cstr(report), bmf_str_from_cstr(expected[i]), 0) >= 0, __FILE__, __LINE__, expected[i]);
@@ -48,23 +51,28 @@ static void test_golden_compare(bmf_test* t) {
     bmf_check_eq_i64(t, bmf_platform_file_write_atomic(path, png, size), BMF_OK, __FILE__, __LINE__, "write the golden");
 
     bmf_memcpy(other, image, sizeof other);
-    bmf_check(t, golden_compare_image(path, other, W, H, stem, message, (i32)sizeof message), __FILE__, __LINE__, "identical");
+    i32 max_diff = -1;
+    i64 over = -1;
+    bmf_check(t, golden_compare_image(path, other, W, H, stem, message, (i32)sizeof message, &max_diff, &over) && max_diff == 0 && over == 0,
+              __FILE__, __LINE__, "identical: exact (max channel difference 0)");
     other[100] = (u8)(other[100] + 2);   // within the tolerance of 2
     other[200] = (u8)(other[200] - 2);
-    bmf_check(t, golden_compare_image(path, other, W, H, stem, message, (i32)sizeof message), __FILE__, __LINE__, "within +-2");
+    bmf_check(t, golden_compare_image(path, other, W, H, stem, message, (i32)sizeof message, &max_diff, &over) && max_diff == 2 && over == 0,
+              __FILE__, __LINE__, "within +-2: passes, and the drift (2) is reported (task 2-60)");
     other[100] = (u8)(other[100] + 1);   // 3 off: one pixel of 256 differs
-    b32 ok = golden_compare_image(path, other, W, H, stem, message, (i32)sizeof message);
-    bmf_check(t, !ok && bmf_str_starts_with(bmf_str_from_cstr(message), bmf_str_from_cstr("1 of 256 pixels differ by more than 2 (0.390625%, at most 0.1%), largest channel difference 3, first at (9, 1)")),
+    b32 ok = golden_compare_image(path, other, W, H, stem, message, (i32)sizeof message, &max_diff, &over);
+    bmf_check(t, !ok && max_diff == 3 && over == 1 &&
+                 bmf_str_starts_with(bmf_str_from_cstr(message), bmf_str_from_cstr("1 of 256 pixels differ by more than 2 (0.390625%, at most 0.1%), largest channel difference 3, first at (9, 1)")),
               __FILE__, __LINE__, message);
     char diff_path[1300];
     bmf_fmt_buf(diff_path, (i32)sizeof diff_path, "%s.diff.png", stem);
     bmf_file_info info;
-    bmf_check(t, bmf_platform_file_info(diff_path, &info) == BMF_OK && info.size == bmf_png_write_size(W, H), __FILE__, __LINE__, "diff image written");
+    bmf_check(t, bmf_platform_file_info(diff_path, &info) == BMF_OK && info.size > 0 && info.size <= bmf_png_write_stored_size(W, H), __FILE__, __LINE__, "diff image written");
     // Wrong size and a missing golden.
-    bmf_check(t, !golden_compare_image(path, other, 8, 8, stem, message, (i32)sizeof message) &&
+    bmf_check(t, !golden_compare_image(path, other, 8, 8, stem, message, (i32)sizeof message, &max_diff, &over) && max_diff == -1 &&
                  bmf_str_find(bmf_str_from_cstr(message), bmf_str_from_cstr("is 16x16, the image is 8x8"), 0) >= 0, __FILE__, __LINE__, message);
     bmf_fmt_buf(path, (i32)sizeof path, "%s/no_such_golden.png", dir);
-    bmf_check(t, !golden_compare_image(path, other, W, H, stem, message, (i32)sizeof message) &&
+    bmf_check(t, !golden_compare_image(path, other, W, H, stem, message, (i32)sizeof message, 0, 0) &&
                  bmf_str_starts_with(bmf_str_from_cstr(message), bmf_str_from_cstr("no golden")), __FILE__, __LINE__, message);
     bmf_fmt_buf(path, (i32)sizeof path, "%s/unit_compare.png", dir);
     bmf_platform_file_delete(path);

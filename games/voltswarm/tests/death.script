@@ -1,0 +1,17 @@
+# voltswarm: the player starts a run and never moves or shoots; wave 1's drifters wear down all
+# five hit points (about 13.5 s at 60 and 120 Hz), then the run ends ("SWARMED", high score),
+# and a press starts a second run.
+seed 5
+size 320x180
+press start 1
+step 1200
+expect phase 2
+expect hp 0
+expect game_overs 1
+expect hurts 5
+golden over
+press start 1
+step 30
+expect phase 1
+expect runs 2
+expect hp 5

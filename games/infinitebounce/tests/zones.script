@@ -1,0 +1,35 @@
+# Pointer zones steering (input.ts "zones" mode, F5 switches): a pointer that went down in the left
+# 42% of the touch field steers left, in the right 42% right, in the middle it leaves the keys'
+# steering alone; moving the pointer changes nothing. Task 1B-51 stage B.
+seed 5
+size 960x540
+# The game opens on the title: Space plays (the first Play uses the seed).
+press dash 1
+step 1
+press pointer_mode 1
+step 2
+expect pointer_mode 1
+pointer 0 100 200 down
+step 1
+expect steer_value -1
+pointer 0 600 200 move
+step 90
+expect steer_value -1
+expect ball.velocity [-908.2483,122.00001]
+pointer 0 600 200 up
+step 1
+pointer 0 320 200 down
+axis steer 1 0 60
+step 60
+expect steer_value 0
+expect ball.velocity [-367.0876,976.00006]
+pointer 0 320 200 up
+step 1
+pointer 0 560 200 down
+step 120
+expect steer_value 1
+expect ball.velocity [107.63161,1606.0001]
+golden zones
+pointer 0 560 200 up
+step 1
+expect steer_slot -1

@@ -1,0 +1,24 @@
+# Sound requests (audio.ts via ib_audio.c): every bounce plays its thump and thud, perfect landings
+# add the chain's scale note and its octave 40 ms later, and the music plays 96 BPM eighths from
+# the tick (eighth k on tick ceil(75 k / 2)): 96 eighths in 3601 ticks. audio.counts are requests
+# per kind (bounce, perfect, chord, wall, dash, near, pickup, death, blip, music). A sfx setting of
+# 0 mutes the sounds and the music's noise kick and hat (as audio.ts), not the music's tones.
+# Plays are presentation (the simulation never reads them); the protocol's `audio` command shows
+# them reaching the mixer (sfx_silent 0). Task 1B-51 stage E.
+seed 1
+press dash 1
+step 1
+set autopilot 1
+step 3600
+expect audio.plays 159
+expect audio.counts[*] [70,22,0,2,0,0,0,0,0,65]
+expect audio.music_step 96
+expect audio.intensity 0.2921174
+expect audio.pending 0
+expect distance 259.6105
+set settings.sfx 0
+step 1
+expect settings.sfx 0
+step 1200
+expect audio.counts[*] [70,22,0,2,0,0,0,0,0,77]
+expect audio.music_step 128

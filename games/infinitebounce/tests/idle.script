@@ -1,0 +1,18 @@
+# An idle ball survives 4 s of the tutorial opening (sim.test.ts "survives standing on the opening
+# platforms": alive, more than 3 bounces). With seed 3 the TypeScript original bounces 5 times and
+# ends at x = 893.423 px, distance 15.488 m; the port matches to f32 precision. Task 1B-51.
+seed 3
+size 960x540
+# The game opens on the title: Space plays (the first Play uses the seed).
+press dash 1
+step 1
+expect ball.position [150,-86]
+step 120
+expect ball.position [353.03442,-108.45002]
+expect stats.bounces 1
+golden opening
+step 360
+expect alive true
+expect stats.bounces 5
+expect ball.position [893.42004,-110.25]
+expect distance 15.487918

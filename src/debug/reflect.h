@@ -9,7 +9,7 @@
 // Paths: `name` (a scalar field, or every live element of an array), `name[i]` (one element,
 // 0 <= i < live count) and `name[*]` (every live element). Names are matched exactly against the
 // table, plus the built-in path `tick` (the engine's tick counter, read-only). A field of type
-// BMF_T_RNG is a bmf_rng embedded in the state, reflected as its two words [state, inc].
+// BMF_FIELD_RNG is a bmf_rng embedded in the state, reflected as its two words [state, inc].
 //
 // Values (JSON, written with bmf_json_writer): I32 I64 U32 U64 U8 HANDLE as integers, F32 as the
 // shortest round-trip float, V2 V3 V4 as float arrays, B32 as true/false (or the integer when it is

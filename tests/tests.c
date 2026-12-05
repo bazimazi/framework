@@ -25,7 +25,10 @@
 #include "test_png_decode.c"
 #include "test_wav.c"
 #include "test_bake.c"
+#include "test_ttf.c"
+#include "test_msdf.c"
 #include "test_asset.c"
+#include "test_font.c"
 #include "test_texgen.c"
 #include "test_serve.c"
 #include "test_webgpu.c"
@@ -47,8 +50,10 @@
 #include "physics/test_phys_query.c"
 #include "physics/test_phys_island.c"
 #include "test_job.c"
+#include "test_profile_zones.c"
 #include "audio/test_mixer.c"
 #include "audio/test_synth.c"
+#include "audio/test_adpcm.c"
 
 static const bmf_test_entry TESTS[] = {
     { "runner.check_records_location", test_runner_check_records_location, 0 },
@@ -75,6 +80,7 @@ static const bmf_test_entry TESTS[] = {
 
     { "base.simd.matches_scalar",             test_simd_matches_scalar,               0 },
     { "base.simd.integer_and_memory",         test_simd_integer_and_memory,           0 },
+    { "base.cpu.dispatch",                    test_cpu_dispatch,                      0 },
 
     { "base.hash.stream_equals_oneshot",      test_hash_stream_equals_oneshot,        0 },
     { "base.hash.avalanche",                  test_hash_avalanche,                    0 },
@@ -82,6 +88,7 @@ static const bmf_test_entry TESTS[] = {
     { "base.rng.pcg32_vectors",               test_rng_pcg32_vectors,                 0 },
     { "base.rng.ranges",                      test_rng_ranges,                        0 },
     { "base.sort.matches_insertion_stable",   test_sort_matches_insertion_and_is_stable, 0 },
+    { "base.sort.varying_digits",             test_sort_varying_digits,               0 },
 
     { "base.math.constants",                  test_math_constants,                    0 },
     { "base.math.exact_ops",                  test_math_exact_ops,                    0 },
@@ -150,6 +157,8 @@ static const bmf_test_entry TESTS[] = {
     { "gpu.validation_write_overlap",         test_gpu_validation_write_overlap,      1 },
     { "gpu.validation_vertex_read_past_end",  test_gpu_validation_vertex_read_past_end, 1 },
     { "gpu.validation_static_uniform_write",  test_gpu_validation_static_uniform_write, 1 },
+    { "gpu.validation_scissor_outside",       test_gpu_validation_scissor_outside,    1 },
+    { "gpu.timing_ring",                      test_gpu_timing_ring,                   0 },
 
     { "gpu.d3d11_headless",                   test_gpu_d3d11_headless,                0 },
     { "gpu.d3d11_surface_present",            test_gpu_d3d11_surface_present,         0 },
@@ -162,6 +171,8 @@ static const bmf_test_entry TESTS[] = {
     { "gpu.d3d11_triangle_pixels",            test_gpu_d3d11_triangle_pixels,         0 },
     { "gpu.d3d11_texture_sampling",           test_gpu_d3d11_texture_sampling,        0 },
     { "gpu.d3d11_blend_depth",                test_gpu_d3d11_blend_depth,             0 },
+    { "gpu.d3d11_scissor_pixels",             test_gpu_d3d11_scissor_pixels,          0 },
+    { "gpu.d3d11_timing",                     test_gpu_d3d11_timing,                  0 },
     { "gpu.d3d11_shader_tables",              test_gpu_d3d11_shader_tables,           0 },
     { "gpu.d3d11_validation_bindset_slots",   test_gpu_d3d11_validation_bindset_slots, 1 },
 
@@ -169,18 +180,24 @@ static const bmf_test_entry TESTS[] = {
     { "draw2d.f16",                           test_draw2d_f16,                        0 },
     { "draw2d.submit_fields",                 test_draw2d_submit_fields,              0 },
     { "draw2d.batches_null",                  test_draw2d_batches_null,               0 },
+    { "draw2d.blend_null",                    test_draw2d_blend_null,                 0 },
     { "draw2d.bindset_retire",                test_draw2d_bindset_retire,             0 },
     { "draw2d.budget",                        test_draw2d_budget,                     0 },
+    { "draw2d.gather_avx2_twin",              test_draw2d_gather_avx2_twin,           0 },
     { "draw2d.d3d11_pixels",                  test_draw2d_d3d11_pixels,               0 },
     { "draw2d.d3d11_sdf_sheet",               test_draw2d_d3d11_sdf_sheet,            0 },
     { "draw2d.camera_math",                   test_draw2d_camera_math,                0 },
     { "draw2d.camera_submit",                 test_draw2d_camera_submit,              0 },
     { "draw2d.camera_pop_empty",              test_draw2d_camera_pop_empty,           1 },
     { "draw2d.d3d11_camera_pixels",           test_draw2d_d3d11_camera_pixels,        0 },
+    { "draw2d.clear_color",                   test_draw2d_clear_color,                0 },
+    { "draw2d.clip_null",                     test_draw2d_clip_null,                  0 },
+    { "draw2d.d3d11_clip",                    test_draw2d_d3d11_clip,                 0 },
     { "draw2d.bench_sprites_10k",             test_draw2d_bench_sprites_10k,          0 },
     { "draw2d.text_glyph_data",               test_draw2d_text_glyph_data,            0 },
     { "draw2d.text_measure",                  test_draw2d_text_measure,               0 },
     { "draw2d.text_submit",                   test_draw2d_text_submit,                0 },
+    { "draw2d.text_box",                      test_draw2d_text_box,                   0 },
     { "draw2d.d3d11_text_sheet",              test_draw2d_d3d11_text_sheet,           0 },
     { "draw2d.bench_text",                    test_draw2d_bench_text,                 0 },
 
@@ -191,6 +208,8 @@ static const bmf_test_entry TESTS[] = {
     { "input.bindings",                       test_input_bindings,                    0 },
     { "input.pointers",                       test_input_pointers,                    0 },
     { "input.touch_controls",                 test_input_touch_controls,              0 },
+    { "input.view_size",                      test_input_view_size,                   0 },
+    { "input.touch_ownership",                test_input_touch_ownership,             0 },
     { "input.injection",                      test_input_injection,                   0 },
     { "input.text",                           test_input_text,                        0 },
 
@@ -201,7 +220,9 @@ static const bmf_test_entry TESTS[] = {
     { "core.tick_input_events",               test_core_tick_input_events,            0 },
     { "core.sfx_to_mixer",                    test_core_sfx_to_mixer,                 0 },
     { "core.sfx_bind",                        test_core_sfx_bind,                     0 },
+    { "core.sfx_play_ex",                     test_core_sfx_play_ex,                  0 },
     { "core.sfx_bind_asset_id",               test_core_sfx_bind_asset_id,            1 },
+    { "core.save",                            test_core_save,                         0 },
     { "core.swap",                            test_core_swap,                         0 },
     { "core.frame_null",                      test_core_frame_null,                   0 },
     { "core.frame_d3d11",                     test_core_frame_d3d11,                  0 },
@@ -215,18 +236,24 @@ static const bmf_test_entry TESTS[] = {
     { "reflect.dump",                         test_reflect_dump,                      0 },
     { "reflect.suggest",                      test_reflect_suggest,                   0 },
     { "reflect.nonfinite",                    test_reflect_nonfinite,                 0 },
+    { "reflect.strided",                      test_reflect_strided,                   0 },
     { "reflect.core",                         test_reflect_core,                      0 },
 
     { "protocol.commands",                    test_protocol_commands,                 0 },
     { "protocol.large_response",              test_protocol_large_response,           0 },
     { "protocol.phys_query",                  test_protocol_phys_query,               0 },
     { "protocol.phys_draw",                   test_protocol_phys_draw,                0 },
+    { "protocol.mouse",                       test_protocol_mouse,                    0 },
     { "protocol.audio",                       test_protocol_audio,                    0 },
+    { "protocol.present",                     test_protocol_present,                  0 },
+    { "protocol.present_read_in_tick",        test_protocol_present_read_in_tick,     1 },
     { "protocol.process",                     test_protocol_process,                  0 },
+    { "protocol.hardware_gpu",                test_protocol_hardware_gpu,             0 },
 
     { "png.roundtrip",                        test_png_roundtrip,                     0 },
     { "png.reference",                        test_png_reference,                     0 },
     { "png.errors",                           test_png_errors,                        0 },
+    { "png.compressed",                       test_png_compressed,                    0 },
     { "inflate.zlib_vectors",                 test_inflate_zlib_vectors,              0 },
     { "inflate.roundtrip",                    test_inflate_roundtrip,                 0 },
     { "inflate.errors",                       test_inflate_errors,                    0 },
@@ -247,11 +274,21 @@ static const bmf_test_entry TESTS[] = {
     { "bake.names",                           test_bake_names,                        0 },
     { "bake.fixture",                         test_bake_fixture,                      0 },
     { "bake.errors",                          test_bake_errors,                       0 },
+    { "ttf.read",                             test_ttf_read,                          0 },
+    { "ttf.errors",                           test_ttf_errors,                        0 },
+    { "ttf.fuzz",                             test_ttf_fuzz,                          0 },
+    { "msdf.distance_error",                  test_msdf_distance_error,               0 },
     { "asset.load",                           test_asset_load,                        0 },
     { "asset.corrupt",                        test_asset_corrupt,                     0 },
     { "asset.fuzz",                           test_asset_fuzz,                        0 },
+    { "bake.font",                            test_bake_font,                         0 },
+    { "asset.font",                           test_asset_font,                        0 },
+    { "draw2d.text_font",                     test_draw2d_text_font,                  0 },
+    { "draw2d.d3d11_text_font",               test_draw2d_d3d11_text_font,            0 },
+    { "draw2d.bench_text_font",               test_draw2d_bench_text_font,            0 },
     { "asset.texgen_noise",                   test_texgen_noise,                      0 },
     { "asset.texgen_shapes",                  test_texgen_shapes,                     0 },
+    { "asset.texgen_clip_falloff",            test_texgen_clip_falloff,               0 },
     { "asset.texgen_atlas",                   test_texgen_atlas,                      0 },
     { "asset.texgen_d3d11",                   test_texgen_d3d11,                      0 },
     { "serve.sha1_base64",                    test_serve_sha1_base64,                 0 },
@@ -274,6 +311,7 @@ static const bmf_test_entry TESTS[] = {
     { "replay.session",                       test_replay_session,                    0 },
     { "replay.expect",                        test_replay_expect,                     0 },
     { "replay.errors",                        test_replay_errors,                     0 },
+    { "replay.restart",                       test_replay_restart,                    0 },
 
     { "crash.null_write",                     test_crash_null_write,                  0 },
     { "crash.assert",                         test_crash_assert,                      0 },
@@ -285,6 +323,8 @@ static const bmf_test_entry TESTS[] = {
 
     { "profile.busy_loop",                    test_profile_busy_loop,                 0 },
     { "profile.report",                       test_profile_report,                    0 },
+    { "profile.gpu_report",                   test_profile_gpu_report,                0 },
+    { "profile.engine_zones",                 test_profile_engine_zones,              0 },
     { "log.ring",                             test_log_ring,                          0 },
     { "log.echo",                             test_log_echo,                          0 },
 
@@ -317,6 +357,8 @@ static const bmf_test_entry TESTS[] = {
     { "physics.broad.reference",              test_phys_broad_reference,              0 },
     { "physics.broad.deterministic",          test_phys_broad_deterministic,          0 },
     { "physics.broad.circles_2k",             test_phys_broad_circles_2k,             0 },
+    { "physics.broad.avx2_twin",              test_phys_broad_avx2_twin,              0 },
+    { "physics.broad.avx2_simulation",        test_phys_broad_avx2_simulation,        0 },
     { "physics.contact.touch_sequence",       test_phys_contact_touch_sequence,       0 },
     { "physics.contact.warm_start",           test_phys_contact_warm_start,           0 },
     { "physics.contact.sensors_and_rules",    test_phys_contact_sensors_and_rules,    0 },
@@ -328,6 +370,7 @@ static const bmf_test_entry TESTS[] = {
     { "physics.solver.push_out",              test_phys_solver_push_out,              0 },
     { "physics.solver.friction_slope",        test_phys_solver_friction_slope,        0 },
     { "physics.solver.deterministic",         test_phys_solver_deterministic,         0 },
+    { "physics.solver.rolling_resistance",    test_phys_solver_rolling_resistance,    0 },
     { "physics.joint.pendulum",               test_phys_joint_pendulum,               0 },
     { "physics.joint.chain",                  test_phys_joint_chain,                  0 },
     { "physics.joint.ragdoll",                test_phys_joint_ragdoll,                0 },
@@ -336,12 +379,14 @@ static const bmf_test_entry TESTS[] = {
     { "physics.joint.weld",                   test_phys_joint_weld,                   0 },
     { "physics.joint.mouse",                  test_phys_joint_mouse,                  0 },
     { "physics.joint.angular_spring",         test_phys_joint_angular_spring,         0 },
+    { "physics.joint.world_anchors",          test_phys_joint_world_anchors,          0 },
     { "physics.toi.no_tunnel",                test_phys_toi_no_tunnel,                0 },
     { "physics.toi.spinning",                 test_phys_toi_spinning,                 0 },
     { "physics.toi.lines_and_rolling",        test_phys_toi_lines_and_rolling,        0 },
     { "physics.query.raycast",                test_phys_query_raycast,                0 },
     { "physics.query.cast_shape",             test_phys_query_cast_shape,             0 },
     { "physics.query.overlap",                test_phys_query_overlap,                0 },
+    { "physics.query.overlap_cast",           test_phys_query_overlap_cast,           0 },
     { "physics.island.pile_sleeps",           test_phys_island_pile_sleeps,           0 },
     { "physics.island.wake",                  test_phys_island_wake,                  0 },
     { "physics.island.wake_more",             test_phys_island_wake_more,             0 },
@@ -359,6 +404,12 @@ static const bmf_test_entry TESTS[] = {
     { "audio.mixer.command_ring",             test_mixer_command_ring,                0 },
     { "audio.mixer.soft_clip",                test_mixer_soft_clip,                   0 },
     { "audio.mixer.cost",                     test_mixer_cost,                        0 },
+    { "audio.mixer.adpcm",                    test_mixer_adpcm,                       0 },
+    { "audio.mixer.music_cost",               test_mixer_music_cost,                  0 },
+    { "audio.adpcm.tables",                   test_adpcm_tables,                      0 },
+    { "audio.adpcm.format",                   test_adpcm_format,                      0 },
+    { "audio.adpcm.snr",                      test_adpcm_snr,                         0 },
+    { "audio.adpcm.hostile",                  test_adpcm_hostile,                     0 },
     { "audio.synth.presets",                  test_synth_presets,                     0 },
     { "audio.synth.oscillators",              test_synth_oscillators,                 0 },
     { "audio.synth.envelope",                 test_synth_envelope,                    0 },

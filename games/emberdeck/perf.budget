@@ -1,0 +1,12 @@
+# games/emberdeck perf budget: checked by `build test perf.emberdeck` on a release BMF_AGENT=1 build
+# that plays each replay headless. Limits are microseconds per call. Measured 2026-12-01 (win64,
+# --no-gpu, 1280x720, --replay --profile), p99: tick 0.5-1.6, draw 12-15, draw2d_flush 16-26
+# (scroll_settings: large text, 3838 instances at the peak).
+replay=tests/run_won.60hz.bmfr
+replay=tests/screens.60hz.bmfr
+replay=tests/scroll_settings.60hz.bmfr
+replay=tests/daily.60hz.bmfr
+size=1280x720
+zone=tick p99_us<=10
+zone=draw p99_us<=60
+zone=draw2d_flush p99_us<=100

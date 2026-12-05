@@ -1,0 +1,81 @@
+# The workshop (save.ts buy, equipCore, toggleModule; progress.ts tuneModule; progress.test.ts
+# "settles ownership challenges outside a run", "gates Mk II behind rank"). With 1000 echoes set:
+# buy and equip Agile, buy Heavy (three cores: Collector I pays 10 echoes and 30 XP at once), buy
+# Emergency Brake, try Mk II (refused below rank 5), set the XP, tune it, slot it. The next Play
+# runs with that loadout: the mods equal the original's computeMods for core agile, module brake
+# at Mk II, Normal pace. Keyboard navigation only. Task 1B-51 stage D.
+seed 1
+size 960x540
+set meta.echoes 1000
+step 1
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press confirm 1
+step 2
+expect screen 3
+expect menu_focus 1
+press ui_down 1
+step 2
+press confirm 1
+step 2
+expect meta.cores 3
+expect meta.echoes 986
+press confirm 1
+step 2
+expect meta.equipped_core 1
+press ui_down 1
+step 2
+press confirm 1
+step 2
+expect meta.cores 7
+expect meta.challenge_tier[15] 1
+expect meta.echoes 980
+expect meta.xp 30
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press confirm 1
+step 2
+expect meta.modules 8
+expect meta.echoes 968
+press ui_down 1
+step 2
+press confirm 1
+step 2
+expect meta.module_levels[3] 0
+set meta.xp 100000
+step 1
+press confirm 1
+step 2
+expect meta.module_levels[3] 2
+expect meta.echoes 944
+press ui_up 1
+step 2
+press confirm 1
+step 2
+expect meta.equipped_modules[*] [3]
+golden workshop
+press back 1
+step 2
+expect screen 0
+press dash 1
+step 2
+expect mods.max_vx 0.84599996
+expect mods.air 1.42
+expect mods.gravity 1.02
+expect mods.dash_charges 1

@@ -1,0 +1,35 @@
+# Level 1 "First Drop": the level select, a tile click, one plank, GO, the win screen.
+# Tick counts are 60 Hz ticks (scaled for the 120 Hz recording); positions are world meters.
+seed 0
+size 640x360
+step 20
+expect screen 0
+golden select
+pointer 0 5 10.8 down
+step 1
+pointer 0 5 10.8 up
+step 1
+expect screen 1
+expect level 0
+pointer 0 5.5 9 down
+step 1
+pointer 0 5.5 9 up
+step 1
+expect piece_count 1
+expect placements 1
+pointer 0 29.6 1 down
+step 1
+pointer 0 29.6 1 up
+step 75
+expect mode 1
+golden rolling
+step 320
+expect won true
+expect wins 1
+expect screen 2
+expect completed 1
+golden win
+press next
+step 5
+expect screen 1
+expect level 1

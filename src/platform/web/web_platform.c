@@ -27,6 +27,20 @@ BMF_WEB_IMPORT(bmf_js_canvas_size) void bmf_js_canvas_size(i32* out_width, i32* 
 // Returns 0 when it was handed to the server, -1 without one (a page not served by tools/serve).
 BMF_WEB_IMPORT(bmf_js_file_write) i32 bmf_js_file_write(const char* path, i32 path_length, const void* data, i32 size, i32 flags);
 BMF_WEB_IMPORT(bmf_js_fullscreen) void bmf_js_fullscreen(void);
+BMF_WEB_IMPORT(bmf_js_store_read) i32 bmf_js_store_read(const char* key, i32 key_length, void* out, i32 capacity);
+BMF_WEB_IMPORT(bmf_js_store_write) i32 bmf_js_store_write(const char* key, i32 key_length, const void* data, i32 size);
+
+// The save store (task 1B-51): localStorage through the page.
+i32 bmf_platform_store_read(const char* key, void* out, i32 capacity) { return bmf_js_store_read(key, bmf_cstr_len(key), out, capacity); }
+b32 bmf_platform_store_write(const char* key, const void* data, i32 size) { return bmf_js_store_write(key, bmf_cstr_len(key), data, size) == 1; }
+
+BMF_WEB_IMPORT(bmf_js_vibrate) void bmf_js_vibrate(i32 ms);
+
+// bmf.h (task 1B-51).
+void bmf_vibrate(i32 ms) {
+    BMF_ASSERT(ms >= 1 && ms <= 1000 && "bmf_vibrate: 1..1000 ms");
+    bmf_js_vibrate(ms);
+}
 
 // bmf.h (task 1B-44): the page tries now and again at the next pointer or key event.
 void bmf_request_fullscreen(void) { bmf_js_fullscreen(); }
@@ -72,6 +86,8 @@ b32 bmf_platform_commit(void* base, i64 size) {
 }
 
 void bmf_platform_decommit(void* base, i64 size) { bmf_memset(base, 0, size); }
+
+void bmf_platform_protect(void* base, i64 size, b32 accessible) { (void)base; (void)size; (void)accessible; }   // no page protection in wasm
 
 // ---------------------------------------------------------------- process
 void bmf_platform_init(void) {

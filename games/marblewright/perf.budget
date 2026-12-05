@@ -1,0 +1,11 @@
+# games/marblewright perf budget: checked by `build test perf.marblewright` on a release
+# BMF_AGENT=1 build that plays each replay headless. Limits are microseconds per call.
+# Measured 2026-12-01 (win64 release agent): tick p99 0.9..2.6, draw p99 7.1..9.9,
+# draw2d_flush p99 11.9..18.1 (first_drop.60hz is the heaviest: menu text, confetti).
+replay=tests/first_drop.60hz.bmfr
+replay=tests/pendulum.60hz.bmfr
+replay=tests/grand_machine.120hz.bmfr
+size=1280x720
+zone=tick p99_us<=15
+zone=draw p99_us<=60
+zone=draw2d_flush p99_us<=100

@@ -1,0 +1,54 @@
+# Death, results and the next run (Game.ts finish, save.ts commitRun). With seed 9 the autopilot
+# lands in a spike pit (death 4 = SPIKES) on step 1828 at 133.5 m, as the TypeScript original does.
+# The results open 0.72 s later and commitRun pays exactly the original's numbers for that run
+# (defaultMeta, same seed): 24 echoes (Road 1, Style 13, Challenges 10 for Critical I) and 78 XP
+# (Distance 17, Landings 24, Lines 3, Flow 4, Challenges 30), plus the first-run Ember trail. Space
+# on "Play again" starts the next run with a seed dealt from the first, no longer the tutorial.
+# Task 1B-51 stage D.
+seed 9
+size 960x540
+press dash 1
+step 1
+set autopilot 1
+step 1834
+golden flash
+step 6
+expect alive false
+expect mode 3
+expect death 4
+expect steps 1828
+expect distance 133.53871
+step 100
+expect mode 2
+expect screen 2
+expect summary.death 4
+expect summary.echoes 24
+expect summary.echo_parts[*] [1,0,13,0,10,0,0]
+expect summary.xp 78
+expect summary.xp_parts[*] [17,24,3,4,0]
+expect summary.challenge_count 1
+expect summary.gift true
+expect summary.record true
+expect meta.echoes 24
+expect meta.xp 78
+expect meta.runs 1
+expect meta.trails 7
+expect meta.challenge_tier[*] [0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0]
+expect meta.tutorial_done true
+expect meta.best_distance 133.53871
+expect meta.core_meters[*] [133,0,0,0,0,0]
+expect meta.record_count 1
+step 120
+golden results
+set autopilot 0
+step 1
+press dash 1
+step 1
+expect mode 0
+expect run_kind 0
+expect seed 853534204
+expect tutorial false
+expect chunk_module[*] [4,5,4]
+step 240
+expect alive true
+expect stats.bounces 2

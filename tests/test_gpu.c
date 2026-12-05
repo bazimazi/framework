@@ -124,7 +124,7 @@ static void test_gpu_null_api_usage(bmf_test* t) {
 
         bmf_gpu_pass_desc offscreen = { target, depth, BMF_GPU_LOAD_CLEAR, { 0, 0, 0, 1 }, BMF_GPU_LOAD_CLEAR, 1.0f, "offscreen" };
         bmf_gpu_begin_pass(&offscreen);
-        bmf_gpu_draw_desc draw = { pipeline_depth, bindset_a, { quad_buffer, instance_buffer }, { 0, 0 }, 4, 100, 0, 0 };
+        bmf_gpu_draw_desc draw = { pipeline_depth, bindset_a, { quad_buffer, instance_buffer }, { 0, 0 }, 4, 100, 0, 0, { 0 } };
         bmf_gpu_draw(&draw);
         bmf_gpu_end_pass();
 
@@ -133,15 +133,15 @@ static void test_gpu_null_api_usage(bmf_test* t) {
 
         bmf_gpu_pass_desc to_surface = { bmf_gpu_surface(), { 0 }, BMF_GPU_LOAD_CLEAR, { 0.1f, 0.2f, 0.3f, 1 }, BMF_GPU_LOAD_CLEAR, 0, "surface" };
         bmf_gpu_begin_pass(&to_surface);
-        bmf_gpu_draw_desc d1 = { pipeline, bindset_a, { quad_buffer, instance_buffer }, { 0, 0 }, 4, 300, 0, 0 };
+        bmf_gpu_draw_desc d1 = { pipeline, bindset_a, { quad_buffer, instance_buffer }, { 0, 0 }, 4, 300, 0, 0, { 0 } };
         bmf_gpu_draw(&d1);
-        bmf_gpu_draw_desc d2 = { pipeline, bindset_b, { quad_buffer, instance_buffer }, { 0, 0 }, 4, 200, 0, 300 };   // bindset change only
+        bmf_gpu_draw_desc d2 = { pipeline, bindset_b, { quad_buffer, instance_buffer }, { 0, 0 }, 4, 200, 0, 300, { 0 } };   // bindset change only
         bmf_gpu_draw(&d2);
-        bmf_gpu_draw_desc d3 = { pipeline_additive, bindset_b, { quad_buffer, instance_buffer }, { 0, 0 }, 4, 99, 0, 500 };   // pipeline change only
+        bmf_gpu_draw_desc d3 = { pipeline_additive, bindset_b, { quad_buffer, instance_buffer }, { 0, 0 }, 4, 99, 0, 500, { 0 } };   // pipeline change only
         bmf_gpu_draw(&d3);
-        bmf_gpu_draw_desc d4 = { pipeline_additive, bindset_target, { quad_buffer, instance_buffer }, { 0, 20 * 999 }, 4, 1, 0, 0 };   // last element exactly fits
+        bmf_gpu_draw_desc d4 = { pipeline_additive, bindset_target, { quad_buffer, instance_buffer }, { 0, 20 * 999 }, 4, 1, 0, 0, { 0 } };   // last element exactly fits
         bmf_gpu_draw(&d4);
-        bmf_gpu_draw_desc skipped = { pipeline, bindset_a, { quad_buffer, instance_buffer }, { 0, 0 }, 4, 0, 0, 0 };
+        bmf_gpu_draw_desc skipped = { pipeline, bindset_a, { quad_buffer, instance_buffer }, { 0, 0 }, 4, 0, 0, 0, { 0 } };
         bmf_gpu_draw(&skipped);
         bmf_gpu_end_pass();
         bmf_gpu_end_frame();
@@ -204,7 +204,7 @@ static void test_gpu_validation_draw_outside_pass(bmf_test* t) {
     gpu_test_init_null(0, 0);
     bmf_gpu_pipeline_desc pd = gpu_test_pipeline_desc(BMF_GPU_FORMAT_BGRA8_UNORM, BMF_GPU_FORMAT_NONE);
     pd.vertex_buffer_count = 0;
-    bmf_gpu_draw_desc draw = { bmf_gpu_pipeline_create(&pd), { 0 }, { { 0 }, { 0 } }, { 0, 0 }, 3, 1, 0, 0 };
+    bmf_gpu_draw_desc draw = { bmf_gpu_pipeline_create(&pd), { 0 }, { { 0 }, { 0 } }, { 0, 0 }, 3, 1, 0, 0, { 0 } };
     bmf_gpu_begin_frame();
     bmf_gpu_draw(&draw);
 }
@@ -215,7 +215,7 @@ static void test_gpu_validation_format_mismatch(bmf_test* t) {
     bmf_gpu_pass_desc pass = { bmf_gpu_texture_create(&td), { 0 }, BMF_GPU_LOAD_CLEAR, { 0, 0, 0, 0 }, BMF_GPU_LOAD_CLEAR, 0, "pass" };
     bmf_gpu_pipeline_desc pd = gpu_test_pipeline_desc(BMF_GPU_FORMAT_BGRA8_UNORM, BMF_GPU_FORMAT_NONE);   // not RGBA8
     pd.vertex_buffer_count = 0;
-    bmf_gpu_draw_desc draw = { bmf_gpu_pipeline_create(&pd), { 0 }, { { 0 }, { 0 } }, { 0, 0 }, 3, 1, 0, 0 };
+    bmf_gpu_draw_desc draw = { bmf_gpu_pipeline_create(&pd), { 0 }, { { 0 }, { 0 } }, { 0, 0 }, 3, 1, 0, 0, { 0 } };
     bmf_gpu_begin_frame();
     bmf_gpu_begin_pass(&pass);
     bmf_gpu_draw(&draw);
@@ -247,8 +247,207 @@ static void test_gpu_validation_vertex_read_past_end(bmf_test* t) {
     bmf_gpu_pipeline_desc pd = gpu_test_pipeline_desc(BMF_GPU_FORMAT_BGRA8_UNORM, BMF_GPU_FORMAT_NONE);
     bmf_gpu_texture_desc td = { BMF_GPU_FORMAT_BGRA8_UNORM, BMF_GPU_TEXTURE_RENDER_TARGET, 8, 8, 0, "target" };
     bmf_gpu_pass_desc pass = { bmf_gpu_texture_create(&td), { 0 }, BMF_GPU_LOAD_CLEAR, { 0, 0, 0, 0 }, BMF_GPU_LOAD_CLEAR, 0, "pass" };
-    bmf_gpu_draw_desc draw = { bmf_gpu_pipeline_create(&pd), { 0 }, { quad, instances }, { 0, 0 }, 4, 11, 0, 0 };   // 11 > 10 instances
+    bmf_gpu_draw_desc draw = { bmf_gpu_pipeline_create(&pd), { 0 }, { quad, instances }, { 0, 0 }, 4, 11, 0, 0, { 0 } };   // 11 > 10 instances
     bmf_gpu_begin_frame();
     bmf_gpu_begin_pass(&pass);
     bmf_gpu_draw(&draw);
+}
+
+// A scissor rectangle must lie inside the pass's color target (WebGPU rule).
+static void test_gpu_validation_scissor_outside(bmf_test* t) {
+    gpu_test_init_null(0, 0);
+    bmf_gpu_texture_desc td = { BMF_GPU_FORMAT_BGRA8_UNORM, BMF_GPU_TEXTURE_RENDER_TARGET, 8, 8, 0, "target" };
+    bmf_gpu_pass_desc pass = { bmf_gpu_texture_create(&td), { 0 }, BMF_GPU_LOAD_CLEAR, { 0, 0, 0, 0 }, BMF_GPU_LOAD_CLEAR, 0, "pass" };
+    bmf_gpu_pipeline_desc pd = gpu_test_pipeline_desc(BMF_GPU_FORMAT_BGRA8_UNORM, BMF_GPU_FORMAT_NONE);
+    pd.vertex_buffer_count = 0;
+    bmf_gpu_draw_desc draw = { bmf_gpu_pipeline_create(&pd), { 0 }, { { 0 }, { 0 } }, { 0, 0 }, 3, 1, 0, 0, { 4, 4, 5, 2 } };   // x + w = 9 > 8
+    bmf_gpu_begin_frame();
+    bmf_gpu_begin_pass(&pass);
+    bmf_gpu_draw(&draw);
+}
+
+// ---------------------------------------------------------------- gpu.timing_ring (task 2-40)
+// The timing ring on the null backend's fake GPU clock (gpu.h bmf_gpu_test_timing): pass p of
+// frame f lasts (f * 16 + p + 1) * 1000 ticks, so every result says which frame and pass it
+// measured, and the expected nanoseconds are computed here independently of gpu.c.
+static const char* const GPU_TEST_TIMING_LABELS[5] = { "pass.a", "pass.b", "pass.c", "pass.d", "pass.e" };
+
+static u64 gpu_test_timing_expected_ns(u64 frame, i32 pass, u64 frequency) {
+    return (frame * 16 + (u64)pass + 1) * 1000 * 1000000000ull / frequency;   // < 2^64 for the frames used here
+}
+
+// Starts the null backend with the fake clock and returns an offscreen target for passes.
+static bmf_gpu_texture gpu_test_timing_start(u64 frequency, i32 latency, u64 disjoint_every, u64 disjoint_phase) {
+    bmf_gpu_test_timing fake = { 1, frequency, latency, disjoint_every, disjoint_phase };
+    bmf_gpu_test_timing_fake(&fake);
+    bmf_gpu_desc desc;
+    bmf_memset(&desc, 0, sizeof desc);
+    desc.backend = BMF_GPU_BACKEND_NULL;
+    desc.timing = 1;
+    if (bmf_gpu_init(&desc) != BMF_OK) bmf_panic("gpu test: null backend init failed");
+    bmf_gpu_texture_desc td = { BMF_GPU_FORMAT_RGBA8_UNORM, BMF_GPU_TEXTURE_RENDER_TARGET, 8, 8, 0, "timing target" };
+    return bmf_gpu_texture_create(&td);
+}
+
+static void gpu_test_timing_stop(void) {
+    bmf_gpu_shutdown();
+    bmf_gpu_test_timing_fake(0);
+}
+
+// One frame of `passes` passes on `target`.
+static void gpu_test_timing_frame(bmf_gpu_texture target, i32 passes) {
+    bmf_gpu_begin_frame();
+    for (i32 p = 0; p < passes; p++) {
+        bmf_gpu_pass_desc pass = { target, { 0 }, BMF_GPU_LOAD_CLEAR, { 0, 0, 0, 0 }, BMF_GPU_LOAD_CLEAR, 0, GPU_TEST_TIMING_LABELS[p] };
+        bmf_gpu_begin_pass(&pass);
+        bmf_gpu_end_pass();
+    }
+    bmf_gpu_end_frame();
+}
+
+// Checks a popped result against the fake clock: `passes` passes (the first 4 timed) with their
+// labels and exact durations. Returns 1 when it matches.
+static b32 gpu_test_timing_result_ok(const bmf_gpu_timing_frame* r, i32 passes, u64 frequency) {
+    i32 timed = passes < BMF_GPU_TIMING_PASSES ? passes : BMF_GPU_TIMING_PASSES;
+    if (r->invalid || r->pass_count != timed) return 0;
+    for (i32 p = 0; p < timed; p++)
+        if (!bmf_cstr_eq(r->labels[p], GPU_TEST_TIMING_LABELS[p]) || r->pass_ns[p] != gpu_test_timing_expected_ns(r->frame, p, frequency)) return 0;
+    return 1;
+}
+
+static void test_gpu_timing_ring(bmf_test* t) {
+    char message[256];
+
+    // Without the fake, the null backend has no timing, and says why.
+    gpu_test_init_null(0, 0);
+    bmf_gpu_timing_info info = bmf_gpu_timing_get_info();
+    bmf_check(t, !info.available && info.reason[0] != 0, __FILE__, __LINE__, "the null backend has no timing");
+    bmf_gpu_shutdown();
+    info = bmf_gpu_timing_get_info();
+    bmf_check(t, !info.available && bmf_cstr_eq(info.reason, "the GPU is not running (no display)"), __FILE__, __LINE__, info.reason);
+
+    // 1. Latency 2 at 10 MHz, 3 passes a frame, popped after every frame: each frame comes out
+    // exactly 2 frames late, in order, with its own durations (ns = ticks * 100).
+    bmf_gpu_texture target = gpu_test_timing_start(10000000ull, 2, 0, 0);
+    info = bmf_gpu_timing_get_info();
+    bmf_check(t, info.available && bmf_cstr_eq(info.adapter, "fake clock (tests)"), __FILE__, __LINE__, "the fake clock is on");
+    u64 next = 1;
+    b32 in_order = 1, values = 1, late_by_two = 1;
+    for (i32 f = 1; f <= 100; f++) {
+        gpu_test_timing_frame(target, 3);
+        bmf_gpu_timing_frame r;
+        while (bmf_gpu_timing_pop(&r)) {
+            in_order = in_order && r.frame == next;
+            values = values && gpu_test_timing_result_ok(&r, 3, 10000000ull);
+            next = r.frame + 1;
+        }
+        late_by_two = late_by_two && next == (u64)(f >= 2 ? f - 1 : 1);   // frames up to f - 2 are out
+    }
+    bmf_check(t, in_order && values && late_by_two, __FILE__, __LINE__, "latency 2: in order, exact durations, 2 frames late");
+    bmf_check_eq_i64(t, bmf_gpu_timing_pending(100), 2, __FILE__, __LINE__, "two frames in flight");
+    bmf_check_eq_i64(t, bmf_gpu_timing_pending(98), 0, __FILE__, __LINE__, "none up to frame 98");
+    bmf_check_eq_i64(t, bmf_gpu_timing_finish(100, 1000000000ll), 0, __FILE__, __LINE__, "finish reads the last two");
+    bmf_gpu_timing_frame last[2];
+    b32 got = bmf_gpu_timing_pop(&last[0]) && bmf_gpu_timing_pop(&last[1]) && !bmf_gpu_timing_pop(&last[1]);
+    bmf_check(t, got && last[0].frame == 99 && last[1].frame == 100 && gpu_test_timing_result_ok(&last[1], 3, 10000000ull), __FILE__, __LINE__, "frames 99 and 100");
+    info = bmf_gpu_timing_get_info();
+    bmf_check(t, info.frames_timed == 100 && info.dropped == 0 && info.invalid == 0, __FILE__, __LINE__, "100 timed");
+    // A frame without passes has no result and nothing in flight.
+    bmf_gpu_begin_frame();
+    bmf_gpu_end_frame();
+    bmf_check(t, bmf_gpu_timing_pending(~0ull) == 0 && !bmf_gpu_timing_pop(&last[0]), __FILE__, __LINE__, "no passes, no result");
+    gpu_test_timing_stop();
+
+    // 2. Another frequency (3 MHz, not a divisor of 1e9: ns rounded down) and 5 passes a frame:
+    // 4 are timed, the 5th is counted.
+    target = gpu_test_timing_start(3000000ull, 0, 0, 0);
+    values = 1;
+    i32 results = 0;
+    for (i32 f = 1; f <= 20; f++) {
+        gpu_test_timing_frame(target, 5);
+        bmf_gpu_timing_frame r;
+        while (bmf_gpu_timing_pop(&r)) {
+            values = values && r.frame == (u64)f && gpu_test_timing_result_ok(&r, 5, 3000000ull);
+            results++;
+        }
+    }
+    info = bmf_gpu_timing_get_info();
+    bmf_fmt_buf(message, (i32)sizeof message, "3 MHz: %i results, untimed passes %lu, values %i", results, info.untimed_passes, values);
+    bmf_check(t, values && results == 20 && info.untimed_passes == 20, __FILE__, __LINE__, message);
+    gpu_test_timing_stop();
+
+    // 3. Disjoint frames (every 7th, phase 3) come out marked invalid, in their place.
+    target = gpu_test_timing_start(1000000000ull, 1, 7, 3);
+    b32 marks = 1;
+    i32 invalid = 0;
+    next = 1;
+    for (i32 f = 1; f <= 50; f++) {
+        gpu_test_timing_frame(target, 2);
+        bmf_gpu_timing_frame r;
+        while (bmf_gpu_timing_pop(&r)) {
+            b32 disjoint = r.frame % 7 == 3;
+            marks = marks && r.frame == next && r.invalid == disjoint && (disjoint ? r.pass_count == 0 : gpu_test_timing_result_ok(&r, 2, 1000000000ull));
+            invalid += r.invalid ? 1 : 0;
+            next = r.frame + 1;
+        }
+    }
+    info = bmf_gpu_timing_get_info();
+    bmf_fmt_buf(message, (i32)sizeof message, "disjoint: marks %i, invalid %i (info %lu), timed %lu, last %lu", marks, invalid, info.invalid, info.frames_timed, next - 1);
+    bmf_check(t, marks && invalid == 7 && info.invalid == 7 && info.frames_timed == 42, __FILE__, __LINE__, message);
+    gpu_test_timing_stop();
+
+    // 4. The ring: with results 63 frames late every frame is timed (a slot is free again just in
+    // time); 64 frames late, a frame whose slot is still in flight is not timed (dropped) and the
+    // older result is kept: frames 1-64 and 129-192 of 256 are timed.
+    for (i32 latency = 63; latency <= 64; latency++) {
+        target = gpu_test_timing_start(1000000000ull, latency, 0, 0);
+        u64 timed_mask[4] = { 0, 0, 0, 0 };
+        values = 1;
+        next = 0;
+        for (i32 f = 1; f <= 257; f++) {   // the last frame only lets the results of frame 192 (64) out
+            if (f == 257) bmf_gpu_timing_finish(256, 1000000000ll);
+            else gpu_test_timing_frame(target, 1);
+            bmf_gpu_timing_frame r;
+            while (bmf_gpu_timing_pop(&r)) {
+                values = values && r.frame > next && gpu_test_timing_result_ok(&r, 1, 1000000000ull);
+                next = r.frame;
+                timed_mask[(r.frame - 1) / 64] |= 1ull << ((r.frame - 1) % 64);
+            }
+        }
+        info = bmf_gpu_timing_get_info();
+        b32 expected = latency == 63 ? (timed_mask[0] == ~0ull && timed_mask[1] == ~0ull && timed_mask[2] == ~0ull && timed_mask[3] == ~0ull && info.dropped == 0)
+                                     : (timed_mask[0] == ~0ull && timed_mask[1] == 0 && timed_mask[2] == ~0ull && timed_mask[3] == 0 && info.dropped == 128);
+        bmf_fmt_buf(message, (i32)sizeof message, "latency %i: timed %lx %lx %lx %lx, dropped %lu, values %i", latency, timed_mask[0], timed_mask[1],
+                    timed_mask[2], timed_mask[3], info.dropped, values);
+        bmf_check(t, expected && values && info.frames_timed + info.dropped == 256, __FILE__, __LINE__, message);
+        gpu_test_timing_stop();
+    }
+
+    // 5. pending and finish up to a frame: results that never come back by themselves (latency
+    // 1000) are read by finish, only up to the frame asked for.
+    target = gpu_test_timing_start(1000000000ull, 1000, 0, 0);
+    for (i32 f = 1; f <= 10; f++) gpu_test_timing_frame(target, 1);
+    bmf_gpu_timing_frame r;
+    bmf_check(t, !bmf_gpu_timing_pop(&r) && bmf_gpu_timing_pending(10) == 10 && bmf_gpu_timing_pending(4) == 4, __FILE__, __LINE__, "10 in flight");
+    bmf_check_eq_i64(t, bmf_gpu_timing_finish(4, 1000000000ll), 0, __FILE__, __LINE__, "finish through frame 4");
+    i32 popped = 0;
+    while (bmf_gpu_timing_pop(&r)) popped += r.frame == (u64)(popped + 1) && gpu_test_timing_result_ok(&r, 1, 1000000000ull) ? 1 : 0;
+    bmf_check(t, popped == 4 && bmf_gpu_timing_pending(10) == 6, __FILE__, __LINE__, "frames 1-4 out, 5-10 in flight");
+    gpu_test_timing_stop();
+
+    // 6. Results nobody popped are kept: 100 frames with results back at once but no pop, so the
+    // ring holds frames 1-64 and frames 65-100 are dropped (an older result is never overwritten:
+    // pop is in frame order and may legitimately wait behind an older frame).
+    target = gpu_test_timing_start(1000000000ull, 0, 0, 0);
+    for (i32 f = 1; f <= 100; f++) gpu_test_timing_frame(target, 1);
+    popped = 0;
+    values = 1;
+    while (bmf_gpu_timing_pop(&r)) {
+        values = values && r.frame == (u64)(popped + 1) && gpu_test_timing_result_ok(&r, 1, 1000000000ull);
+        popped++;
+    }
+    info = bmf_gpu_timing_get_info();
+    bmf_fmt_buf(message, (i32)sizeof message, "unpopped: %i popped (values %i), dropped %lu", popped, values, info.dropped);
+    bmf_check(t, popped == 64 && values && info.dropped == 36, __FILE__, __LINE__, message);
+    gpu_test_timing_stop();
 }

@@ -144,7 +144,7 @@ static void test_phys_world_bodies_shapes(bmf_test* t) {
 
     // Static body with a chain; joints; destroying a body takes its shapes and joints.
     bmf_phys_body_desc ground_desc = bmf_phys_body_desc_default();
-    ground_desc.type = BMF_PHYS_STATIC;
+    ground_desc.type = BMF_PHYS_BODY_STATIC;
     bmf_handle ground = bmf_phys_body_create(w, &ground_desc);
     bmf_v2 points[4] = { { -5.0f, 0.0f }, { 0.0f, -1.0f }, { 5.0f, 0.0f }, { 5.0f, 5.0f } };
     bmf_check_eq_i64(t, bmf_phys_chain_create(w, ground, points, 4, 0, &sd), 3, __FILE__, __LINE__, "open chain of 4 points: 3 segments");
@@ -281,11 +281,11 @@ static void test_phys_world_integrate(bmf_test* t) {
     bmf_phys_world* w = world_test_init(&world_test_a);
     bmf_phys_body_desc bd = bmf_phys_body_desc_default();
     bmf_handle falling = bmf_phys_body_create(w, &bd);
-    bd.type = BMF_PHYS_KINEMATIC;
+    bd.type = BMF_PHYS_BODY_KINEMATIC;
     bd.velocity = bmf_v2_make(2.0f, 0.0f);
     bd.angular_velocity = 1.0f;
     bmf_handle kinematic = bmf_phys_body_create(w, &bd);
-    bd.type = BMF_PHYS_STATIC;
+    bd.type = BMF_PHYS_BODY_STATIC;
     bmf_handle still = bmf_phys_body_create(w, &bd);
     f32 dt = 1.0f / 60.0f;
     // Semi-implicit Euler over 4 substeps of h = dt / 4, accumulated in the same f32 order.
@@ -346,7 +346,7 @@ static void test_phys_world_stale_handle_asserts(bmf_test* t) {
 }
 
 // ---------------------------------------------------------------- physics.world.reflect
-// A BMF_T_PHYS field gives the protocol read-only paths into the world (1A-30 integration).
+// A BMF_FIELD_PHYS field gives the protocol read-only paths into the world (1A-30 integration).
 static void test_phys_world_reflect(bmf_test* t) {
     bmf_phys_world* w = world_test_init(&world_test_a);
     bmf_phys_body_desc bd = bmf_phys_body_desc_default();
@@ -366,8 +366,8 @@ static void test_phys_world_reflect(bmf_test* t) {
     bmf_phys_body_set_transform(w, first, bmf_v2_make(7.0f, 7.0f), 0.0f);
     bmf_phys_body_destroy(w, first);
     static const bmf_field fields[2] = {
-        { "tick_count", BMF_T_U32, 0, 1, 0 },
-        { "phys", BMF_T_PHYS, 64, 1, 0 },
+        { "tick_count", BMF_FIELD_U32, 0, 1, 0 },
+        { "phys", BMF_FIELD_PHYS, 64, 1, 0 },
     };
     char error[256];
     bmf_check_eq_i64(t, bmf_reflect_check_fields(fields, 2, (i32)sizeof world_test_a, error, (i32)sizeof error), BMF_OK, __FILE__, __LINE__, "a physics field table is valid");
@@ -411,7 +411,7 @@ static void test_phys_world_reflect(bmf_test* t) {
     // Joints: world anchors, their gap, the angle from the creation pose (a mouse joint's anchor_a
     // is its target).
     bmf_phys_body_desc anchor_desc = bmf_phys_body_desc_default();
-    anchor_desc.type = BMF_PHYS_STATIC;
+    anchor_desc.type = BMF_PHYS_BODY_STATIC;
     anchor_desc.position = bmf_v2_make(1.5f, 3.0f);
     bmf_handle anchor = bmf_phys_body_create(w, &anchor_desc);
     bmf_phys_joint_desc mouse = { .type = BMF_PHYS_JOINT_MOUSE, .body_b = body, .target = { 3.0f, 4.0f }, .max_force = 10.0f, .user_data = 5 };
@@ -449,6 +449,6 @@ static void test_phys_world_reflect(bmf_test* t) {
     phys_velocities(w)[slot].y = bmf_f32_from_bits(0x7FC00000u);
     bmf_check(t, bmf_reflect_find_nonfinite(&r, path, (i32)sizeof path) && bmf_cstr_eq(path, "phys.body[0].velocity"), __FILE__, __LINE__, path);
     // A physics field must have count 1.
-    static const bmf_field bad[1] = { { "phys", BMF_T_PHYS, 64, 2, 0 } };
+    static const bmf_field bad[1] = { { "phys", BMF_FIELD_PHYS, 64, 2, 0 } };
     bmf_check_eq_i64(t, bmf_reflect_check_fields(bad, 1, (i32)sizeof world_test_a, error, (i32)sizeof error), BMF_ERR_INVALID, __FILE__, __LINE__, "count 2 refused");
 }

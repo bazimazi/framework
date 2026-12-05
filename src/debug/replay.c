@@ -1,6 +1,6 @@
 // replay.c: recording and replaying input (task 1A-33). Format and contracts in replay.h.
 
-enum { REPLAY_TAG_INPUT = 1, REPLAY_TAG_INPUT_SAME = 2, REPLAY_TAG_STATE = 3, REPLAY_TAG_EXPECT = 4 };
+enum { REPLAY_TAG_INPUT = 1, REPLAY_TAG_INPUT_SAME = 2, REPLAY_TAG_STATE = 3, REPLAY_TAG_EXPECT = 4, REPLAY_TAG_RESTART = 5 };
 
 // Input records advance the tick; state and expectation records sit between ticks.
 static b32 replay_tag_is_tick(u8 tag) { return tag == REPLAY_TAG_INPUT || tag == REPLAY_TAG_INPUT_SAME; }
@@ -67,7 +67,7 @@ static i64 replay_record_size(const u8* stream, i64 size, i64 at) {
         i64 used = bmf_replay_rle_decode(stream + at + 1, size - at - 1, scratch, (i64)sizeof(bmf_input));
         return used < 0 ? -1 : 1 + used;
     }
-    if (tag == REPLAY_TAG_STATE) {
+    if (tag == REPLAY_TAG_STATE || tag == REPLAY_TAG_RESTART) {   // same layout (a restart writes the whole block)
         if (size - at < 9) return -1;
         u32 length;
         bmf_memcpy(&length, stream + at + 5, 4);
@@ -145,7 +145,12 @@ static void replay_put_hash(bmf_json_writer* w, const char* key, u64 hash) {
 static void replay_field_hashes(const bmf_reflect* r, u64* out) {
     for (i32 f = 0; f < r->field_count; f++) {
         const bmf_field* fd = &r->fields[f];
-        out[f] = bmf_hash(r->state + fd->offset, (i64)bmf_field_type_size(fd->type) * fd->count, 0);
+        i32 size = bmf_field_type_size(fd->type);
+        i32 stride = (i32)((u32)fd->type >> 8);   // arrays of structs (task 2-05): element by element
+        if (!stride) { out[f] = bmf_hash(r->state + fd->offset, (i64)size * fd->count, 0); continue; }
+        u64 hash = 0;
+        for (i32 e = 0; e < fd->count; e++) hash = bmf_hash(r->state + fd->offset + (i64)stride * e, size, hash);
+        out[f] = hash;
     }
 }
 
@@ -282,12 +287,12 @@ static void replay_recorder_input(replay_recorder* rec, const bmf_input* in) {
     bmf_arena_pop_to(&rec->stream, bmf_arena_mark(&rec->stream) - bound + 1 + n);
 }
 
-static void replay_recorder_state_write(replay_recorder* rec, i32 offset, i32 size) {
+static void replay_recorder_state_write(replay_recorder* rec, u8 tag, i32 offset, i32 size) {
     if (!rec->active || rec->broken) return;
     i64 bound = 9 + bmf_replay_rle_bound(size);
     u8* p = replay_push(&rec->stream, bound);
     if (!p) { rec->broken = "out of record memory"; return; }
-    p[0] = REPLAY_TAG_STATE;
+    p[0] = tag;
     u32 o = (u32)offset, s = (u32)size;
     bmf_memcpy(p + 1, &o, 4);
     bmf_memcpy(p + 5, &s, 4);
@@ -476,7 +481,8 @@ static b32 replay_player_expect(const u8* record) {
     bmf_memcpy(&value_length, record + 3, 2);
     bmf_str path = bmf_str_make((const char*)record + 5, path_length);
     bmf_str expected = bmf_str_make((const char*)record + 5 + path_length, value_length);
-    bmf_reflect r = bmf_core_reflect();
+    b32 in_present;
+    bmf_reflect r = bmf_core_reflect_for(path, &in_present);
     bmf_json_writer value;
     bmf_json_init(&value, replay_value, (i32)sizeof replay_value);
     char detail[256];
@@ -515,11 +521,22 @@ static void replay_player_apply_state_records(void) {
             continue;
         }
         u32 offset, length;
+        b32 restart = s[replay_player.at] == REPLAY_TAG_RESTART;
         bmf_memcpy(&offset, s + replay_player.at + 1, 4);
         bmf_memcpy(&length, s + replay_player.at + 5, 4);
-        if ((u64)offset + length > (u64)replay_player.header.state_size) { replay_player.at = -1; return; }
+        if ((u64)offset + length > (u64)replay_player.header.state_size || (restart && (offset != 0 || length != (u32)replay_player.header.state_size))) {
+            replay_player.at = -1;
+            return;
+        }
         bmf_replay_rle_decode(s + replay_player.at + 9, n - 9, (u8*)bmf_core_state() + offset, length);
-        bmf_replay_note_state_write((i32)offset, (i32)length);
+        if (restart) {
+            // The run restarted here (protocol `restart`): the state after init is in the record, so
+            // init and the save file are not needed; the presentation block is rebuilt as the run did.
+            bmf_core_present_rebuild();
+            bmf_replay_note_restart();
+        } else {
+            bmf_replay_note_state_write((i32)offset, (i32)length);
+        }
         replay_player.at += n;
     }
 }
@@ -687,8 +704,14 @@ b32 bmf_replay_note_expect(bmf_str path, bmf_str value) {
 }
 
 void bmf_replay_note_state_write(i32 offset, i32 size) {
-    replay_recorder_state_write(&replay_session, offset, size);
-    replay_recorder_state_write(&replay_explicit, offset, size);
+    replay_recorder_state_write(&replay_session, REPLAY_TAG_STATE, offset, size);
+    replay_recorder_state_write(&replay_explicit, REPLAY_TAG_STATE, offset, size);
+}
+
+void bmf_replay_note_restart(void) {
+    i32 size = bmf_core_game()->state_size;
+    replay_recorder_state_write(&replay_session, REPLAY_TAG_RESTART, 0, size);
+    replay_recorder_state_write(&replay_explicit, REPLAY_TAG_RESTART, 0, size);
 }
 
 // The state block and tick were replaced between ticks (the tick may jump): recordings cannot

@@ -12,10 +12,10 @@ typedef struct profile_test_state {
 } profile_test_state;
 
 static const bmf_field PROFILE_TEST_FIELDS[] = {
-    { "ticks", BMF_T_I32, offsetof(profile_test_state, ticks), 1, 0 },
-    { "spin_us", BMF_T_I32, offsetof(profile_test_state, spin_us), 1, 0 },
-    { "slow_spin_us", BMF_T_I32, offsetof(profile_test_state, slow_spin_us), 1, 0 },
-    { "log_every", BMF_T_I32, offsetof(profile_test_state, log_every), 1, 0 },
+    { "ticks", BMF_FIELD_I32, offsetof(profile_test_state, ticks), 1, 0 },
+    { "spin_us", BMF_FIELD_I32, offsetof(profile_test_state, spin_us), 1, 0 },
+    { "slow_spin_us", BMF_FIELD_I32, offsetof(profile_test_state, slow_spin_us), 1, 0 },
+    { "log_every", BMF_FIELD_I32, offsetof(profile_test_state, log_every), 1, 0 },
 };
 
 static const char* const PROFILE_TEST_ZONES[] = { "spin" };
@@ -217,9 +217,103 @@ static void test_log_echo(bmf_test* t) {
     char message[1 << 16];
     bmf_fmt_buf(message, (i32)sizeof message, "exit %u, output:\n%s", code, out);
     bmf_check(t, code == 0 && core_test_contains(out, "{\"event\":\"log\",\"level\":\"warn\",\"tick\":24,\"msg\":\"warn at 25: \\\"quoted\\\"\"}\n"), __FILE__, __LINE__, message);
-    // A real run has frames: the report of a process shows them.
-    bmf_check(t, core_test_contains(out, "\"spin\":{\"calls\":5,") && core_test_contains(out, "\"frames\":"), __FILE__, __LINE__, message);
+    // A real run has frames: `profile 5` renders one after each tick (task 2-05), so the draw zone
+    // and the frame times cover exactly those 5, and the draw2d peak is reported.
+    bmf_check(t, core_test_contains(out, "\"spin\":{\"calls\":5,") && core_test_contains(out, "\"draw\":{\"calls\":5,") &&
+              core_test_contains(out, "\"frames\":5,") && core_test_contains(out, "\"instances_max\":0,"), __FILE__, __LINE__, message);
+    // The report names the dispatched kernels' path (task 2-50): AVX2 where the CPU has it, and
+    // --simd baseline forces the baseline path in the process.
+    bmf_check(t, core_test_contains(out, bmf_cpu.avx2_supported ? ",\"simd\":\"avx2\"" : ",\"simd\":\"baseline\""), __FILE__, __LINE__, message);
+    const char* short_script = "profile 1\nquit\n";
+    code = test_spawn_game("profile", "--headless --control --no-gpu --simd baseline", short_script, bmf_cstr_len(short_script), out, (i32)sizeof out);
+    bmf_fmt_buf(message, (i32)sizeof message, "--simd baseline: exit %u, output:\n%s", code, out);
+    bmf_check(t, code == 0 && core_test_contains(out, ",\"simd\":\"baseline\""), __FILE__, __LINE__, message);
 #else
     bmf_fmt_buf(t->note, (i32)sizeof t->note, "process tests: Windows only so far");
 #endif
+}
+
+// ---------------------------------------------------------------- profile.gpu_report (task 2-40)
+// The report's "gpu" object: without a display, on the null backend, and with the null backend's
+// fake GPU clock (gpu.h bmf_gpu_test_timing), whose pass p of frame f lasts (16 f + p + 1) * 1000
+// ticks: at 10 MHz the engine's one pass ("core.frame") of frame f takes (16 f + 1) * 100 us, so
+// the exact numbers say which frames each window took.
+static void profile_test_start_display(bmf_test* t, const bmf_gpu_test_timing* fake) {
+    bmf_gpu_test_timing_fake(fake);
+    bmf_game_desc game = profile_test_game();
+    char error[BMF_CORE_ERROR_MAX];
+    bmf_core_options options;
+    bmf_memset(&options, 0, sizeof options);
+    options.time_scale = 1.0f;
+    options.control = 1;
+    options.headless = 1;
+    options.no_gpu = 1;
+    bmf_check_eq_i64(t, bmf_core_start(&game, &options, error, (i32)sizeof error), BMF_OK, __FILE__, __LINE__, error);
+    bmf_check_eq_i64(t, bmf_core_display_open(error, (i32)sizeof error), BMF_OK, __FILE__, __LINE__, error);
+    bmf_protocol_begin(protocol_test_output, 0);
+}
+
+static void profile_test_stop_display(void) {
+    bmf_protocol_end();
+    bmf_core_display_close();
+    bmf_core_stop();
+    bmf_gpu_test_timing_fake(0);
+}
+
+// The "gpu" object of the captured response, as text ("" when absent).
+static const char* profile_test_gpu_text(void) {
+    bmf_str text = bmf_str_from_cstr(protocol_capture.text);
+    i32 at = bmf_str_find(text, bmf_str_from_cstr("\"gpu\":{"), 0);
+    return at < 0 ? "" : protocol_capture.text + at;
+}
+
+static void test_profile_gpu_report(bmf_test* t) {
+    // No display: no GPU.
+    profile_test_start(t);
+    replay_test_run("profile 3");
+    bmf_check(t, bmf_cstr_eq(profile_test_gpu_text(), "\"gpu\":{\"status\":\"unavailable\",\"reason\":\"no display: the GPU is not running\"}}\n"),
+              __FILE__, __LINE__, protocol_capture.text);
+    bmf_protocol_end();
+    bmf_core_stop();
+
+    // The null backend (--no-gpu): unavailable, with the reason.
+    profile_test_start_display(t, 0);
+    replay_test_run("profile 3");
+    bmf_check(t, bmf_cstr_eq(profile_test_gpu_text(), "\"gpu\":{\"status\":\"unavailable\",\"backend\":\"null\",\"reason\":\"the null backend has no GPU (--no-gpu, or no device)\"}}\n"),
+              __FILE__, __LINE__, protocol_capture.text);
+    profile_test_stop_display();
+
+    // The fake clock, results 2 frames late: `profile 10` covers frames 1-10 exactly (1700, 3300,
+    // ... 16100 us; mean 8900, p50 = the 5th = 8100, p99 = the 9th = 14500, max 16100), the
+    // report waited for the last two; the next window starts after them (frames 11-15).
+    bmf_gpu_test_timing fake = { 1, 10000000ull, 2, 0, 0 };
+    profile_test_start_display(t, &fake);
+    replay_test_run("profile 10");
+    bmf_check(t, bmf_cstr_eq(profile_test_gpu_text(), "\"gpu\":{\"status\":\"ok\",\"backend\":\"null\",\"adapter\":\"fake clock (tests)\",\"software\":0,"
+                                                      "\"frames\":10,\"dropped\":0,\"invalid\":0,\"pending\":0,\"passes\":{\"core.frame\":"
+                                                      "{\"calls\":10,\"mean_us\":8900,\"p50_us\":8100,\"p99_us\":14500,\"max_us\":16100}}}}\n"),
+              __FILE__, __LINE__, protocol_capture.text);
+    replay_test_run("profile 5");   // frames 11-15: 17700 .. 24100 us
+    bmf_check(t, core_test_contains(profile_test_gpu_text(), "\"frames\":5,\"dropped\":0,\"invalid\":0,\"pending\":0,\"passes\":{\"core.frame\":"
+                                                             "{\"calls\":5,\"mean_us\":20900,\"p50_us\":20900,\"p99_us\":22500,\"max_us\":24100}}"),
+              __FILE__, __LINE__, protocol_capture.text);
+    replay_test_run("profile 0");   // nothing ran since
+    bmf_check(t, core_test_contains(profile_test_gpu_text(), "\"frames\":0,\"dropped\":0,\"invalid\":0,\"pending\":0,\"passes\":{}}"), __FILE__, __LINE__, protocol_capture.text);
+    profile_test_stop_display();
+
+    // Disjoint frames (every 4th) are counted as invalid, not timed.
+    bmf_gpu_test_timing disjoint = { 1, 10000000ull, 1, 4, 0 };
+    profile_test_start_display(t, &disjoint);
+    replay_test_run("profile 8");
+    bmf_check(t, core_test_contains(profile_test_gpu_text(), "\"frames\":6,\"dropped\":0,\"invalid\":2,\"pending\":0,"), __FILE__, __LINE__, protocol_capture.text);
+    profile_test_stop_display();
+
+    // Results 64 frames late fill the ring: of 130 frames, 65-128 find their slot in flight and are
+    // dropped; 129 and 130 are timed again.
+    bmf_gpu_test_timing slow = { 1, 10000000ull, 64, 0, 0 };
+    profile_test_start_display(t, &slow);
+    replay_test_run("profile 130");
+    bmf_check(t, core_test_contains(profile_test_gpu_text(), "\"frames\":66,\"dropped\":64,\"invalid\":0,\"pending\":0,\"passes\":{\"core.frame\":{\"calls\":66,"),
+              __FILE__, __LINE__, protocol_capture.text);
+    profile_test_stop_display();
 }

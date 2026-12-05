@@ -6,9 +6,11 @@
 //   build shaders                          shaders/d3d11/*.hlsl to out/gen/shaders_d3d11.h (also run
 //                                          first by win64 and test when shader files changed)
 //   build test [filter] [--update-golden NAME]
-//                                          host checks (vtable slots vs SDK headers; the public header:
+//                                          host checks (skipped when the filter starts with golden,
+//                                          lint or perf; vtable slots vs SDK headers; the public header:
 //                                          contract comments, games compile with bmf.h alone plus their
-//                                          baked assets.h, a misspelled asset id does not), then
+//                                          baked assets.h, a misspelled asset id does not, no
+//                                          positional bmf_*_desc initializer in a game), then
 //                                          build and run the unit-test runner (out/test/win64-debug/),
 //                                          then build every game that has a tests/ folder (win64 debug)
 //                                          and run the golden tests and the lint (test.exe --golden,
@@ -19,12 +21,15 @@
 //                                          the perf budgets (test.exe --perf, tools/test/perf.c) of every
 //                                          folder with a perf.budget, built with --agent (a filter runs
 //                                          them only when it starts with "perf").
+//                                          `build test unit[.<text>]`: the unit tests only (all, or
+//                                          those whose name contains <text>): no host checks,
+//                                          goldens or perf (task 2-06; rules in test_phases_for)
 //   build bake <game_dir> [--force]        assets/ to out/gen/<game>/game.pak + assets.h with
 //                                          out/tools/win64-debug/bake.exe (tools/bake; built first when
 //                                          its sources changed); skipped when the inputs are unchanged.
 //                                          `build win64` bakes first for a game with an assets/ folder
 //                                          and copies game.pak next to game.exe
-//   build api                              API.md and API-physics.md from src/bmf.h (contract-comment check, token targets)
+//   build api                              API.md and the module files (API-physics.md, API-texgen.md, API-audio.md, API-simd.md) from src/bmf.h (contract-comment check, token targets)
 //   build clean                            delete out/
 //
 // Every binary is one translation unit (D-08): build.c writes a tiny generated root to
@@ -562,6 +567,9 @@ static const char* const FLAGS_COMMON[] = {
 static const char* const FLAGS_WIN64[] = { "--target=x86_64-pc-windows-msvc", "-march=x86-64-v2", "-fuse-ld=lld", 0 };
 static const char* const FLAGS_WIN64_DEBUG[] = { "-O0", "-g", "-DBMF_DEBUG=1", "-fsanitize=undefined", "-fsanitize-trap=undefined", 0 };
 static const char* const FLAGS_WIN64_RELEASE[] = { "-O2", "-DBMF_DEBUG=0", "-flto", "-Wl,/include:_fltused", 0 };
+// The baker (task 2-06): optimized, with the debug build's asserts and UBSan traps kept. Music
+// encoding of a 3-minute stereo track: 4.08 s at -O0, 1.39 s here; the same pak bytes.
+static const char* const FLAGS_WIN64_BAKE[] = { "-O2", "-g", "-DBMF_DEBUG=1", "-fsanitize=undefined", "-fsanitize-trap=undefined", "-Wl,/include:_fltused", 0 };
 static const char* const LINK_WIN64_EXE[] = { "-Wl,/entry:bmf_win32_entry", "-Wl,/subsystem:console", "-Wl,/noimplib", 0 };
 static const char* const LINK_WIN64_EXE_EXPORTS[] = { "-Wl,/entry:bmf_win32_entry", "-Wl,/subsystem:console", 0 };   // debug exe: /def + /implib
 static const char* const LINK_WIN64_DLL[] = { "-shared", "-Wl,/entry:bmf_dll_entry", "-Wl,/noimplib", 0 };
@@ -723,7 +731,14 @@ static build_status build_binary(const toolchain* tc, const binary_desc* d) {
     if (d->kind == BIN_TESTS) sb_put(&root, "#define BMF_BUILD_TESTS 1\n");
     if (d->kind == BIN_TOOL_BAKE || d->kind == BIN_TOOL_SERVE) sb_put(&root, "#define BMF_BUILD_TOOL 1\n");
     sb_put(&root, "#include \""); sb_put(&root, src); sb_put(&root, "/bmf.c\"\n");
-    if (includes_game) { sb_put(&root, "#include \""); sb_put(&root, slashes_forward(d->game_dir)); sb_put(&root, "/game.c\"\n"); }
+    // Static builds put the game in the engine's translation unit; the game cannot see engine
+    // globals in DLL builds, so a game local named like one (`core`, `input`) is no error here
+    // either: -Wshadow is off for the game include only (1B-51 friction).
+    if (includes_game) {
+        sb_put(&root, "#pragma clang diagnostic push\n#pragma clang diagnostic ignored \"-Wshadow\"\n");
+        sb_put(&root, "#include \""); sb_put(&root, slashes_forward(d->game_dir)); sb_put(&root, "/game.c\"\n");
+        sb_put(&root, "#pragma clang diagnostic pop\n");
+    }
     if (d->kind == BIN_TESTS) { sb_put(&root, "#include \""); sb_put(&root, slashes_forward(tc->root)); sb_put(&root, "/tools/test/test_main.c\"\n"); }
     if (d->kind == BIN_TOOL_BAKE) { sb_put(&root, "#include \""); sb_put(&root, slashes_forward(tc->root)); sb_put(&root, "/tools/bake/bake_main.c\"\n"); }
     if (d->kind == BIN_TOOL_SERVE) { sb_put(&root, "#include \""); sb_put(&root, slashes_forward(tc->root)); sb_put(&root, "/tools/serve/serve_main.c\"\n"); }
@@ -740,7 +755,7 @@ static build_status build_binary(const toolchain* tc, const binary_desc* d) {
         args_add_all(&args, d->release ? FLAGS_WASM_RELEASE : FLAGS_WASM_DEBUG);
     } else {
         args_add_all(&args, FLAGS_WIN64);
-        args_add_all(&args, d->release ? FLAGS_WIN64_RELEASE : FLAGS_WIN64_DEBUG);
+        args_add_all(&args, d->release ? FLAGS_WIN64_RELEASE : d->kind == BIN_TOOL_BAKE ? FLAGS_WIN64_BAKE : FLAGS_WIN64_DEBUG);
     }
     args_add(&args, cat2("-I", slashes_forward(tc->root)));
     args_add(&args, cat2("-I", slashes_forward(cat2(tc->root, "\\src"))));   // forward slashes: clean __FILE__ paths
@@ -900,7 +915,7 @@ static void host_check_line(const char* check, const char* status_json) {
 }
 
 // ================================================================ host check: public API (1A-24, 1A-43)
-// src/bmf.h is the whole public API (SPEC §16). Three checks:
+// src/bmf.h is the whole public API (SPEC §16). Four checks:
 // 1. Contract comments (also run by `build api`): every function declared or defined at file scope in bmf.h has a comment
 //    line directly above it or above its group (declarations and comments with no blank line in
 //    between). A function name is the first `bmf_<identifier>(` on a line that starts at column 0
@@ -909,10 +924,12 @@ static void host_check_line(const char* check, const char* status_json) {
 //    compiled (-fsyntax-only, debug flags) with only that folder on the include path, so each game
 //    compiles including only bmf.h and no internal header is reachable.
 // 3. API.md is current: equal to what `build api` generates from bmf.h now (line ends ignored).
+// 4. The v1 struct rule (task 2-60): no game or bench scene initializes a `bmf_*_desc` struct
+//    positionally (api_check_desc_initializers).
 
 static b32 is_ident_char(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
 
-// Returns the number of public functions found; writes one failure line per function without a
+// Returns the number of public functions found (not the engine-side ones); writes one failure line per function without a
 // contract comment (`line_prefix` starts the JSON object, e.g. {"host_check":"api",) and counts it
 // in *failures.
 static i32 api_check_contracts(const char* line_prefix, const char* path, const char* text, i64 len, i32* failures) {
@@ -967,11 +984,15 @@ static i32 api_check_contracts(const char* line_prefix, const char* path, const 
             break;
         }
         if (!name[0]) continue;
-        functions++;
         b32 documented = 0;
+        i32 top = l;   // the first line of the declaration group
         for (i32 up = l - 1; up >= 0 && !line_blank[up]; up--) {
-            if (line_comment[up] && line_depth[up] == 0) { documented = 1; break; }
+            if (starts_with(text + line_start[up], "// -----") || starts_with(text + line_start[up], "// =====")) break;   // a heading
+            if (line_comment[up] && line_depth[up] == 0) documented = 1;
+            top = up;
         }
+        // An engine-side group ("// Engine side ...", left out of API.md) is not counted as API.
+        if (!(documented && starts_with(text + line_start[top], "// Engine side"))) functions++;
         if (!documented) {
             sbuf b = sb_make(512);
             sb_put(&b, line_prefix);
@@ -984,6 +1005,113 @@ static i32 api_check_contracts(const char* line_prefix, const char* path, const 
         }
     }
     return functions;
+}
+
+// The v1 struct rule (task 2-60, SPEC §16): a public `bmf_*_desc` struct may gain fields at its
+// end, so a game fills one with designated initializers (`{ .kind = ... }`, `{ 0 }`) or a
+// `_default()` constructor, never positionally (games compile with -Wmissing-field-initializers:
+// an appended field would break a positional initializer). Finds in `text` (a game source, comments
+// and literals skipped) `bmf_<x>_desc name = {`, `bmf_<x>_desc name[N] = { {`, `(bmf_<x>_desc){`
+// and `.memory = {` (bmf_game_desc.memory) and checks that each brace starts with `.`, `}` or `0 }`.
+// Writes one failure line per positional initializer and counts it in *failures.
+static i32 api_brace_designated(const char* t, i64 len, i64 brace) {   // 1 when t[brace] == '{' opens a designated or empty list
+    i64 k = brace + 1;
+    while (k < len && (t[k] == ' ' || t[k] == '\t' || t[k] == '\r' || t[k] == '\n')) k++;
+    if (k < len && (t[k] == '.' || t[k] == '}')) return 1;
+    if (k < len && t[k] == '0') {
+        k++;
+        while (k < len && (t[k] == ' ' || t[k] == '\t' || t[k] == '\r' || t[k] == '\n')) k++;
+        return k < len && t[k] == '}';
+    }
+    return 0;
+}
+
+static void api_check_desc_initializers(const char* line_prefix, const char* path, const char* source, i64 len, i32* failures) {
+    // A copy with // and /* */ comments, string and char literals blanked (newlines kept for line numbers).
+    char* t = (char*)push(len + 1);
+    for (i64 i = 0; i < len;) {
+        char c = source[i];
+        if (c == '/' && i + 1 < len && source[i + 1] == '/') { while (i < len && source[i] != '\n') t[i++] = ' '; continue; }
+        if (c == '/' && i + 1 < len && source[i + 1] == '*') {
+            t[i] = t[i + 1] = ' ';
+            i += 2;
+            while (i < len && !(source[i] == '*' && i + 1 < len && source[i + 1] == '/')) { t[i] = source[i] == '\n' ? '\n' : ' '; i++; }
+            if (i < len) { t[i] = t[i + 1] = ' '; i += 2; }
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            t[i++] = ' ';
+            while (i < len && source[i] != c && source[i] != '\n') { if (source[i] == '\\' && i + 1 < len) t[i++] = ' '; t[i++] = ' '; }
+            if (i < len) t[i++] = ' ';
+            continue;
+        }
+        t[i] = c;
+        i++;
+    }
+    t[len] = 0;
+    for (i64 i = 0; i < len; i++) {
+        i64 brace = -1;   // the initializer's opening brace
+        b32 array = 0;
+        char type[96];
+        type[0] = 0;
+        if (t[i] == '.' && starts_with(t + i, ".memory") && !is_ident_char(t[i + 7])) {
+            i64 k = i + 7;
+            while (k < len && (t[k] == ' ' || t[k] == '\t' || t[k] == '\r' || t[k] == '\n')) k++;
+            if (k < len && t[k] == '=') {
+                k++;
+                while (k < len && (t[k] == ' ' || t[k] == '\t' || t[k] == '\r' || t[k] == '\n')) k++;
+                if (k < len && t[k] == '{') { brace = k; bmf_memcpy(type, "bmf_game_desc.memory", 21); }
+            }
+        } else if (t[i] == 'b' && starts_with(t + i, "bmf_") && (i == 0 || !is_ident_char(t[i - 1]))) {
+            i64 e = i;
+            while (e < len && is_ident_char(t[e])) e++;
+            i64 n = e - i;
+            if (n < 10 || n > 90 || !starts_with(t + e - 5, "_desc")) { i = e - 1; continue; }
+            bmf_memcpy(type, t + i, n);
+            type[n] = 0;
+            i64 k = e;
+            while (k < len && (t[k] == ' ' || t[k] == '\t')) k++;
+            if (k < len && t[k] == ')') {   // (bmf_x_desc){ ... }: a compound literal
+                k++;
+                while (k < len && (t[k] == ' ' || t[k] == '\t')) k++;
+                if (i > 0 && t[i - 1] == '(' && k < len && t[k] == '{') brace = k;
+            } else if (k < len && is_ident_char(t[k])) {   // bmf_x_desc name ... = {
+                while (k < len && is_ident_char(t[k])) k++;
+                while (k < len && (t[k] == ' ' || t[k] == '\t')) k++;
+                if (k < len && t[k] == '[') { array = 1; while (k < len && t[k] != ']') k++; if (k < len) k++; }
+                while (k < len && (t[k] == ' ' || t[k] == '\t')) k++;
+                if (k < len && t[k] == '=') {
+                    k++;
+                    while (k < len && (t[k] == ' ' || t[k] == '\t' || t[k] == '\r' || t[k] == '\n')) k++;
+                    if (k < len && t[k] == '{') brace = k;
+                }
+            }
+            i = e - 1;
+        }
+        if (brace < 0) continue;
+        // The braces to check: the initializer's, or for an array each element's.
+        i64 bad = -1;
+        if (!array) {
+            if (!api_brace_designated(t, len, brace)) bad = brace;
+        } else {
+            i32 depth = 0;
+            for (i64 k = brace; k < len; k++) {
+                if (t[k] == '{') { depth++; if (depth == 2 && bad < 0 && !api_brace_designated(t, len, k)) bad = k; }
+                else if (t[k] == '}') { depth--; if (depth == 0) break; }
+            }
+        }
+        if (bad < 0) continue;
+        i32 line = 1;
+        for (i64 k = 0; k < bad; k++) line += t[k] == '\n';
+        sbuf b = sb_make(512);
+        sb_put(&b, line_prefix);
+        sb_put(&b, "\"ok\":0,\"error\":\"positional_desc_initializer\",\"file\":"); sb_put_json(&b, slashes_forward(path));
+        sb_put(&b, ",\"line\":"); sb_put_i64(&b, line);
+        sb_put(&b, ",\"type\":"); sb_put_json(&b, type);
+        sb_put(&b, ",\"detail\":\"*_desc structs may gain fields: use designated initializers ({ .field = x }) or the _default() constructor\"}");
+        out_line(b.buf);
+        (*failures)++;
+    }
 }
 
 // ================================================================ build api (1A-43)
@@ -1016,6 +1144,9 @@ enum { API_TOKEN_TARGET = 40000 };
 typedef struct api_module { const char* section; const char* file; } api_module;
 static const api_module api_modules[] = {
     { "Physics 2D", "API-physics.md" },
+    { "Generated textures", "API-texgen.md" },   // 1B-52: API.md near its target; textures made in code are optional
+    { "Procedural sounds", "API-audio.md" },     // 2-12: API.md near its target; sounds made in code are optional
+    { "SIMD", "API-simd.md" },                   // 2-60: no game uses the 4-lane vectors; optional like physics
 };
 enum { API_MODULE_COUNT = (i32)(sizeof api_modules / sizeof api_modules[0]), API_MODULE_TOKEN_TARGET = 20000 };
 
@@ -1048,10 +1179,10 @@ static b32 api_is_banner(const char* s, i32 n) { return n >= 8 && starts_with(s,
 static b32 api_is_subheading(const char* s, i32 n) { return n >= 8 && starts_with(s, "// -----"); }
 
 // Length of a parenthesized pure reference list starting at s[0] == '(' (" (SPEC §5.4, D-37
-// rule 3)", "(1A-04b)", "(R7)"): the whole "(...)" when it holds only reference words, numbers
-// and separators and at least one reference word, else 0.
+// rule 3)", "(1A-04b)", "(R7)", "(SPEC §11.3, §11.5)", "(task 2-05)"): the whole "(...)" when it
+// holds only reference words, numbers and separators and at least one reference word, else 0.
 static i32 api_reference_length(const char* s, i32 n) {
-    static const char* const words[] = { "SPEC \xC2\xA7", "D-", "task ", "1A-", "1B-", "A-", "rules ", "rule ", "point ", "and ", "R", 0 };
+    static const char* const words[] = { "SPEC \xC2\xA7", "\xC2\xA7", "D-", "task ", "1A-", "1B-", "2-", "A-", "rules ", "rule ", "point ", "and ", "R", 0 };
     i32 k = 1;
     b32 any_word = 0;
     while (k < n && s[k] != ')') {
@@ -1442,6 +1573,27 @@ static i32 host_check_api(const toolchain* tc) {
         sb_put(&compiled, compiled_count ? "," : ""); sb_put_json(&compiled, games[g]);
         compiled_count++;
     }
+    // The v1 struct rule over every game and bench scene source (api_check_desc_initializers).
+    const char* const c_exts[] = { ".c", 0 };
+    char* scan_parents[2] = { games_dir, cat2(tc->root, "\\tests\\bench") };
+    i32 scanned_files = 0;
+    for (i32 p = 0; p < 2; p++) {
+        char* scan_dirs[64];
+        i32 scan_count = list_subdirs(scan_parents[p], scan_dirs, 64);
+        for (i32 g = 0; g < scan_count; g++) {
+            char* items[256];
+            path_list sources = { items, 0, 256 };
+            list_files(&sources, cat3(scan_parents[p], "\\", scan_dirs[g]), c_exts);
+            sort_paths(&sources);
+            for (i32 f = 0; f < sources.count; f++) {
+                i64 source_len = 0;
+                char* source = (char*)read_file(sources.items[f], &source_len);
+                if (!source) continue;
+                api_check_desc_initializers("{\"host_check\":\"api\",", sources.items[f], source, source_len, &failures);
+                scanned_files++;
+            }
+        }
+    }
     sbuf b = sb_make(1024);
     sb_put(&b, "\"ok\":"); sb_put(&b, failures ? "0" : "1");
     sb_put(&b, ",\"functions\":"); sb_put_i64(&b, functions);
@@ -1449,6 +1601,7 @@ static i32 host_check_api(const toolchain* tc) {
     for (i32 m = 0; m < API_MODULE_COUNT; m++) { sb_put(&b, ",\""); sb_put(&b, api_modules[m].file); sb_put(&b, "_tokens\":"); sb_put_i64(&b, module_tokens[m]); }
     sb_put(&b, ",\"games\":["); sb_put(&b, compiled.buf); sb_put(&b, "]");
     sb_put(&b, ",\"asset_typo_checked\":["); sb_put(&b, asset_games.buf); sb_put(&b, "]");
+    sb_put(&b, ",\"desc_initializer_files\":"); sb_put_i64(&b, scanned_files);
     host_check_line("api", b.buf);
     return failures ? 1 : 0;
 }
@@ -1899,7 +2052,7 @@ static shaders_status generate_shaders(const toolchain* tc, const shader_set* se
 
 // ================================================================ commands
 static void usage(void) {
-    out_line("usage: build win64 debug|release <game_dir> [--agent] | build wasm debug|release <game_dir> [--agent] | build serve <game_dir> [--control [-- <game flags>]] | build test [filter] [--update-golden NAME] | build bake <game_dir> [--force] | build api | build shaders | build clean (a game's own flags: out/<game>/win64-debug/game.exe --help)");
+    out_line("usage: build win64 debug|release <game_dir> [--agent] | build wasm debug|release <game_dir> [--agent] | build serve <game_dir> [--control [-- <game flags>]] | build test [unit[.<text>] | filter] [--update-golden NAME] | build bake <game_dir> [--force] | build api | build shaders | build clean (a game's own flags: out/<game>/win64-debug/game.exe --help)");
     fail_json("usage", 0);
 }
 
@@ -1921,8 +2074,8 @@ static const char* shaders_step(const toolchain* tc, const char* target) {
 }
 
 // ================================================================ bake (task 1B-31)
-// Builds out/tools/win64-debug/bake.exe (debug flags: UBSan checks the baker too) when its
-// sources changed. Returns its path, or 0 when it does not compile (the compiler printed why).
+// Builds out/tools/win64-debug/bake.exe (-O2 with the debug asserts and UBSan traps, task 2-06:
+// FLAGS_WIN64_BAKE) when its sources changed. Returns its path, or 0 when it does not compile (the compiler printed why).
 static const char* bake_tool(const toolchain* tc) {
     binary_desc bake = { BIN_TOOL_BAKE, "bake", 0, 0, cat2(tc->root, "\\out\\gen\\tools\\win64-debug"),
                          cat2(tc->root, "\\out\\tools\\win64-debug\\bake.exe"), 0, 0 };
@@ -2455,8 +2608,8 @@ static i32 host_check_help(const toolchain* tc) {
         host_check_line("help", "\"ok\":0,\"detail\":\"games/hello does not build (build lines above)\"");
         return 1;
     }
-    static const char* const flags[] = { "--headless", "--control", "--no-gpu", "--replay FILE", "--verify", "--profile", "--seed N",
-                                         "--tick-rate N", "--scale X", "--size WxH", "--jobs N", "--help" };
+    static const char* const flags[] = { "--headless", "--control", "--no-gpu", "--hardware-gpu", "--replay FILE", "--verify", "--profile", "--seed N",
+                                         "--tick-rate N", "--scale X", "--size WxH", "--jobs N", "--save FILE", "--utc-day YYYYMMDD", "--simd MODE", "--help" };
     i32 flag_count = (i32)(sizeof flags / sizeof flags[0]);
     char* exe = cat3(tc->root, "\\out\\hello\\", "win64-debug\\game.exe");
     static char help_out[16 * 1024], other_out[16 * 1024];
@@ -2584,6 +2737,8 @@ static const webgpu_scene WEBGPU_SCENES[] = {
     { "physics_stack", "games\\_physics", { "--seed", "1", "--size", "320x180" }, "step 90" },
     { "physics_joints", "games\\_physics", { "--seed", "2", "--size", "320x180" }, "step 90" },
     { "sprites10k", "tests\\bench\\sprites10k", { "--seed", "0", "--size", "320x180" }, "step 2" },
+    { "clip", "games\\_clip", { "--seed", "0", "--size", "320x180" }, "step 2" },   // scissor rectangles (task 2-02): shapes, text, a sprite
+    { "text", "games\\_text", { "--seed", "0", "--size", "320x180" }, "step 2" },   // MSDF text with a baked TTF (tasks 2-20, 2-21)
 };
 
 static i32 host_check_webgpu(const toolchain* tc) {
@@ -2677,6 +2832,170 @@ static i32 host_check_web_audio(const toolchain* tc) {
     return ok ? 0 : 1;
 }
 
+// The value of `"key":"` in captured output, up to the closing quote ("" when missing).
+static char* music_check_string(const char* out, const char* key) {
+    char* marker = cat3("\"", key, "\":\"");
+    i32 m = cstr_len(marker);
+    for (const char* p = out; *p; p++) {
+        if (!starts_with(p, marker)) continue;
+        sbuf value = sb_make(64);
+        for (const char* q = p + m; *q && *q != '"' && *q != '\n'; q++) { char c[2] = { *q, 0 }; sb_put(&value, c); }
+        return value.buf;
+    }
+    return cat2("", "");
+}
+
+// Host check (build test, task 2-30): the music decoder gives the same samples on win64 and wasm.
+// games/_assets' music (id 2, music/loop.wav: stored as ADPCM in the pak) is exported with the
+// protocol's `audio export` by the native debug exe (headless) and by the debug wasm build in
+// headless Edge (serve --control); the decoded samples' hash must be the same on both and equal
+// MUSIC_CHECK_HASH, the hash of the integer decoder's output pinned when the codec was written
+// (re-pin it only when loop.wav or the encoder changes, and say so). Re-pinned 2026-12-02 from
+// f6134f874d353939: that value came from a pak baked before 2-30's final encoder (the baker's
+// up-to-date check did not cover the baker itself; it now hashes bake.exe too).
+static const char MUSIC_CHECK_HASH[] = "ac20637de4300a6f";
+static i32 host_check_music_codec(const toolchain* tc) {
+    const char* serve_exe = serve_tool(tc);
+    char* assets = cat2(tc->root, "\\games\\_assets");
+    if (!serve_exe || command_win64(tc, "debug", assets, 0) != 0 || command_wasm(tc, "debug", assets, 0) != 0) {
+        host_check_line("music_codec", "\"ok\":0,\"detail\":\"games/_assets or tools/serve does not build\"");
+        return 1;
+    }
+    char* dir = cat2(tc->root, "\\out\\test\\serve");
+    make_dirs(dir);
+    static const char native_script[] = "audio export 2 out/test/serve/music_native.wav\nquit\n";
+    static const char web_script[] = "audio export 2 out/test/serve/music_web.wav\nquit\n";
+    char* native_path = cat2(dir, "\\music_native.txt");
+    char* web_path = cat2(dir, "\\music_web.txt");
+    if (!write_file(native_path, native_script, cstr_len(native_script))) fail_json("write_failed", slashes_forward(native_path));
+    if (!write_file(web_path, web_script, cstr_len(web_script))) fail_json("write_failed", slashes_forward(web_path));
+    static char native_out[64 * 1024], web_out[256 * 1024];
+    const char* native_args[3] = { cat2(tc->root, "\\out\\_assets\\win64-debug\\game.exe"), "--headless", "--control" };
+    i32 native_code = run_process_input(native_args, 3, native_path, native_out, (i32)sizeof native_out);
+    const char* web_args[9] = { serve_exe, cat2(tc->root, "\\out\\_assets\\wasm-debug"), "--control", "--browser", "edge", "--timeout", "90", "--", "--headless" };
+    i32 web_code = run_process_input(web_args, 9, web_path, web_out, (i32)sizeof web_out);
+    char* native_hash = music_check_string(native_out, "pcm_hash");
+    char* web_hash = music_check_string(web_out, "pcm_hash");
+    char* native_codec = music_check_string(native_out, "codec");
+    char* web_codec = music_check_string(web_out, "codec");
+    b32 ok = native_code == 0 && web_code == 0 && cstr_eq(native_codec, "adpcm4") && cstr_eq(web_codec, "adpcm4") &&
+             cstr_eq(native_hash, MUSIC_CHECK_HASH) && cstr_eq(web_hash, MUSIC_CHECK_HASH);
+    if (!ok) out_line(cat3(cat2("music_codec check, native output:\n", native_out), "\nweb output:\n", web_out));
+    sbuf result = sb_make(512);
+    sb_put(&result, ok ? "\"ok\":1" : "\"ok\":0");
+    sb_put(&result, ",\"native\":"); sb_put_json(&result, native_hash);
+    sb_put(&result, ",\"wasm\":"); sb_put_json(&result, web_hash);
+    sb_put(&result, ",\"expected\":"); sb_put_json(&result, MUSIC_CHECK_HASH);
+    host_check_line("music_codec", result.buf);
+    return ok ? 0 : 1;
+}
+
+// The `"gpu":{...}` object of the `index`-th (0-based) profile report in captured output, up to
+// the end of its line ("" when missing).
+static char* gpu_check_object(const char* out, i32 index) {
+    for (const char* p = out; *p; p++) {
+        if (!starts_with(p, "\"gpu\":{")) continue;
+        if (index-- > 0) continue;
+        sbuf object = sb_make(1024);
+        for (const char* q = p; *q && *q != '\n' && *q != '\r'; q++) { char c[2] = { *q, 0 }; sb_put(&object, c); }
+        return object.buf;
+    }
+    return cat2("", "");
+}
+
+// The whole number after the first `"key":` at or after `after` in `text`; -1 when missing.
+static i64 gpu_check_int(const char* text, const char* after, const char* key) {
+    const char* p = text;
+    if (after[0]) { while (*p && !starts_with(p, after)) p++; }
+    char* marker = cat3("\"", key, "\":");
+    for (; *p; p++) {
+        if (!starts_with(p, marker)) continue;
+        i64 v = 0;
+        const char* q = p + cstr_len(marker);
+        if (*q < '0' || *q > '9') return -1;
+        for (; *q >= '0' && *q <= '9'; q++) v = v * 10 + (*q - '0');
+        return v;
+    }
+    return -1;
+}
+
+// Host check (build test, task 2-40): `profile` reports GPU pass times. games/hello natively
+// (win64 debug, headless: WARP) and in headless Edge (wasm debug through serve --control: WebGPU
+// on SwiftShader): `profile 30` must time all 30 frames' "core.frame" pass (a p50 of at least
+// 1 us: WARP and SwiftShader take hundreds), a `shot` then shows
+// as one "core.capture" pass, and with --no-gpu the report says "unavailable" with the reason. On
+// the web, when the device has no timestamp-query (`web gpu` says), the report must say
+// "unavailable" instead; and `profile 100` must time all 100 frames (task 2-06: the protocol
+// spreads it over animation frames in chunks of 32, each once no frame is in flight; before, one
+// synchronous burst kept at most 64 in flight and timed 46 to 64 of them on SwiftShader). The web
+// shot's frame may be dropped (SwiftShader falls behind the page's fast idle frames), which its
+// window must then report.
+static i32 host_check_gpu_timing(const toolchain* tc) {
+    char* hello = cat2(tc->root, "\\games\\hello");
+    const char* serve_exe = serve_tool(tc);
+    if (!serve_exe || command_win64(tc, "debug", hello, 0) != 0 || command_wasm(tc, "debug", hello, 0) != 0) {
+        host_check_line("gpu_timing", "\"ok\":0,\"detail\":\"games/hello or tools/serve does not build\"");
+        return 1;
+    }
+    char* dir = cat2(tc->root, "\\out\\test\\serve");
+    make_dirs(dir);
+    static const char native_script[] = "step 5\nprofile 30\nshot out/test/serve/gpu_timing_native.png\nprofile 0\nquit\n";
+    static const char null_script[] = "profile 3\nquit\n";
+    static const char web_script[] = "step 5\nprofile 30\nshot out/test/serve/gpu_timing_web.png\nprofile 0\nprofile 100\nweb gpu\nquit\n";
+    char* native_path = cat2(dir, "\\gpu_timing_native.txt");
+    char* null_path = cat2(dir, "\\gpu_timing_null.txt");
+    char* web_path = cat2(dir, "\\gpu_timing_web.txt");
+    if (!write_file(native_path, native_script, cstr_len(native_script))) fail_json("write_failed", slashes_forward(native_path));
+    if (!write_file(null_path, null_script, cstr_len(null_script))) fail_json("write_failed", slashes_forward(null_path));
+    if (!write_file(web_path, web_script, cstr_len(web_script))) fail_json("write_failed", slashes_forward(web_path));
+    static char native_out[64 * 1024], null_out[16 * 1024], web_out[256 * 1024];
+    char* exe = cat2(tc->root, "\\out\\hello\\win64-debug\\game.exe");
+    const char* native_args[3] = { exe, "--headless", "--control" };
+    i32 native_code = run_process_input(native_args, 3, native_path, native_out, (i32)sizeof native_out);
+    const char* null_args[4] = { exe, "--headless", "--control", "--no-gpu" };
+    i32 null_code = run_process_input(null_args, 4, null_path, null_out, (i32)sizeof null_out);
+    const char* web_args[9] = { serve_exe, cat2(tc->root, "\\out\\hello\\wasm-debug"), "--control", "--browser", "edge", "--timeout", "120", "--", "--headless" };
+    i32 web_code = run_process_input(web_args, 9, web_path, web_out, (i32)sizeof web_out);
+
+    sbuf problems = sb_make(1024);
+    // Native (WARP): every frame timed, then the shot's pass.
+    char* frames = gpu_check_object(native_out, 0);
+    char* shot = gpu_check_object(native_out, 1);
+    if (native_code != 0 || !starts_with(frames, "\"gpu\":{\"status\":\"ok\",\"backend\":\"d3d11\",") || gpu_check_int(frames, "", "frames") != 30 ||
+        gpu_check_int(frames, "\"core.frame\"", "calls") != 30 || gpu_check_int(frames, "\"core.frame\"", "p50_us") <= 0 ||
+        gpu_check_int(shot, "\"core.capture\"", "calls") != 1)
+        sb_put(&problems, "native: not every frame timed, or no core.capture pass; ");
+    if (null_code != 0 || !cstr_eq(gpu_check_object(null_out, 0), "\"gpu\":{\"status\":\"unavailable\",\"backend\":\"null\",\"reason\":\"the null backend has no GPU (--no-gpu, or no device)\"}}"))
+        sb_put(&problems, "--no-gpu: not unavailable; ");
+    // Web: what the device has decides what the report must say.
+    b32 web_feature = 0;
+    for (const char* p = web_out; *p && !web_feature; p++) web_feature = starts_with(p, "\"timestamp_device\":true");
+    char* web_frames = gpu_check_object(web_out, 0);
+    char* web_shot = gpu_check_object(web_out, 1);
+    char* web_burst = gpu_check_object(web_out, 2);
+    if (web_code != 0) sb_put(&problems, "web: exit code; ");
+    else if (web_feature) {
+        if (!starts_with(web_frames, "\"gpu\":{\"status\":\"ok\",\"backend\":\"webgpu\",") || gpu_check_int(web_frames, "", "frames") != 30 ||
+            gpu_check_int(web_frames, "\"core.frame\"", "calls") != 30 || gpu_check_int(web_frames, "\"core.frame\"", "p50_us") <= 0 ||
+            (gpu_check_int(web_shot, "\"core.capture\"", "calls") != 1 && gpu_check_int(web_shot, "", "dropped") < 1) ||
+            gpu_check_int(web_burst, "", "frames") != 100 || gpu_check_int(web_burst, "", "dropped") != 0 ||
+            gpu_check_int(web_burst, "\"core.frame\"", "calls") != 100)
+            sb_put(&problems, "web: not every frame timed, no core.capture pass, or the 100-frame profile did not time all 100; ");
+    } else if (!starts_with(web_frames, "\"gpu\":{\"status\":\"unavailable\",\"backend\":\"webgpu\",\"reason\":\"the WebGPU device has no timestamp-query feature\"}")) {
+        sb_put(&problems, "web: no timestamp-query, but the report does not say unavailable; ");
+    }
+    if (problems.len) out_line(cat3(cat3("gpu_timing check, native output:\n", native_out, "\n--no-gpu output:\n"), null_out, cat2("\nweb output:\n", web_out)));
+    sbuf result = sb_make(4096);
+    sb_put(&result, problems.len ? "\"ok\":0" : "\"ok\":1");
+    sb_put(&result, ",\"native\":"); sb_put_json(&result, frames);
+    sb_put(&result, ",\"web_timestamp_query\":"); sb_put(&result, web_feature ? "true" : "false");
+    sb_put(&result, ",\"web\":"); sb_put_json(&result, web_frames);
+    sb_put(&result, ",\"web_burst_frames\":"); sb_put_i64(&result, gpu_check_int(web_burst, "", "frames"));
+    if (problems.len) { sb_put(&result, ",\"detail\":"); sb_put_json(&result, problems.buf); }
+    host_check_line("gpu_timing", result.buf);
+    return problems.len ? 1 : 0;
+}
+
 // Host check (build test): games/hello builds for wasm in debug and release, importing nothing but
 // env.memory and the declared JS functions (the 1B-40 acceptance, kept checked).
 static i32 host_check_wasm(const toolchain* tc) {
@@ -2690,8 +3009,9 @@ static i32 host_check_wasm(const toolchain* tc) {
 }
 
 // Builds (debug, or release with BMF_AGENT=1) every folder under <root>\games and <root>\tests\bench
-// that has a game.c and `marker` (the tests folder or perf.budget). Returns 0 when all succeeded.
-static i32 build_scene_dirs(const toolchain* tc, const char* marker, b32 release_agent) {
+// that has a game.c and `marker` (the tests folder or perf.budget); only the folder named `only`
+// when it is not 0. Returns 0 when all succeeded.
+static i32 build_scene_dirs(const toolchain* tc, const char* marker, b32 release_agent, const char* only) {
     const char* parents[2] = { "\\games", "\\tests\\bench" };
     i32 code = 0;
     for (i32 p = 0; p < 2; p++) {
@@ -2699,6 +3019,7 @@ static i32 build_scene_dirs(const toolchain* tc, const char* marker, b32 release
         char* names[64];
         i32 count = list_subdirs(parent, names, 64);
         for (i32 i = 0; i < count; i++) {
+            if (only && !cstr_eq(names[i], only)) continue;
             char* dir = cat3(parent, "\\", names[i]);
             char* marked = cat3(dir, "\\", marker);
             if (!dir_exists(marked) && !file_exists(marked)) continue;
@@ -2788,8 +3109,78 @@ static i32 golden_wasm_gate(const toolchain* tc, const char* filter) {
     return total == passed ? 0 : 1;
 }
 
+// Which phases `build test [filter]` runs (AGENTS.md "build test [filter]"):
+// - no filter: every phase;
+// - `unit` or `unit.<text>` (task 2-06): the unit tests only (all, or those whose name contains
+//   <text>), no host checks, goldens or perf: the quick loop every agent asked for;
+// - a filter starting with `golden` or `lint`: the unit tests it matches and the golden phase;
+//   `lint` also runs the `api` host check (bmf.h contracts, API.md, the desc-initializer rule:
+//   static, no browsers; 2-60 open issue); with `perf`: the unit tests it matches and the perf
+//   phase; none of these runs the other host checks;
+// - any other filter: the host checks and the unit tests it matches.
+// --update-golden never runs the perf phase.
+typedef struct test_phases {
+    b32 host;                  // host checks (browsers, other games' builds, the API scan)
+    b32 golden;                // games' goldens, the lint and the wasm gate
+    b32 perf;                  // perf budgets
+    b32 api;                   // the `api` host check (with every host run, and with `lint`)
+    const char* unit_filter;   // the unit runner's filter ("" = every unit test)
+} test_phases;
+
+static test_phases test_phases_for(const char* filter, b32 update_golden) {
+    test_phases p = { 1, 1, !update_golden, 1, "" };
+    if (!filter || !filter[0]) return p;
+    p.unit_filter = filter;
+    if (cstr_eq(filter, "unit") || starts_with(filter, "unit.")) {
+        p.host = 0; p.golden = 0; p.perf = 0; p.api = 0;
+        p.unit_filter = filter[4] ? filter + 5 : "";
+        return p;
+    }
+    b32 golden = starts_with(filter, "golden") || starts_with(filter, "lint");
+    b32 perf = starts_with(filter, "perf");
+    p.host = !golden && !perf;
+    p.golden = golden;
+    p.perf = perf && !update_golden;
+    p.api = p.host || starts_with(filter, "lint");
+    return p;
+}
+
+// Host check `test_filter` (task 2-06): the phase rules above on a table of filters, so a change
+// that makes `unit` run the browsers again (or a phase filter lose its phase) fails `build test`.
+static i32 host_check_test_filter(void) {
+    static const struct { const char* filter; b32 update; b32 host, golden, perf, api; const char* unit; } cases[] = {
+        { 0,                    0, 1, 1, 1, 1, "" },
+        { "",                   0, 1, 1, 1, 1, "" },
+        { "unit",               0, 0, 0, 0, 0, "" },
+        { "unit.physics.broad", 0, 0, 0, 0, 0, "physics.broad" },
+        { "unit.draw2d",        1, 0, 0, 0, 0, "draw2d" },
+        { "units",              0, 1, 0, 0, 1, "units" },
+        { "physics",            0, 1, 0, 0, 1, "physics" },
+        { "golden.hello",       0, 0, 1, 0, 0, "golden.hello" },
+        { "lint",               0, 0, 1, 0, 1, "lint" },
+        { "perf.sprites10k",    0, 0, 0, 1, 0, "perf.sprites10k" },
+        { 0,                    1, 1, 1, 0, 1, "" },
+        { "golden.hello",       1, 0, 1, 0, 0, "golden.hello" },
+    };
+    i32 failed = 0;
+    for (i32 i = 0; i < (i32)(sizeof cases / sizeof cases[0]); i++) {
+        test_phases p = test_phases_for(cases[i].filter, cases[i].update);
+        if (p.host == cases[i].host && p.golden == cases[i].golden && p.perf == cases[i].perf && p.api == cases[i].api && cstr_eq(p.unit_filter, cases[i].unit)) continue;
+        failed++;
+        sbuf b = sb_make(512);
+        sb_put(&b, "\"ok\":0,\"filter\":"); sb_put_json(&b, cases[i].filter ? cases[i].filter : "(none)");
+        sb_put(&b, cases[i].update ? ",\"update_golden\":1" : "");
+        sb_put(&b, ",\"host\":"); sb_put_i64(&b, p.host); sb_put(&b, ",\"golden\":"); sb_put_i64(&b, p.golden);
+        sb_put(&b, ",\"perf\":"); sb_put_i64(&b, p.perf); sb_put(&b, ",\"api\":"); sb_put_i64(&b, p.api); sb_put(&b, ",\"unit_filter\":"); sb_put_json(&b, p.unit_filter);
+        host_check_line("test_filter", b.buf);
+    }
+    if (!failed) host_check_line("test_filter", "\"ok\":1,\"cases\":12");
+    return failed ? 1 : 0;
+}
+
 static i32 command_test(const toolchain* tc, const char* filter, const char* update_golden) {
     if (!file_exists(cat2(tc->root, "\\tools\\test\\test_main.c"))) fail_json("no_test_runner", "tools/test/test_main.c does not exist yet (task 1A-08)");
+    test_phases phases = test_phases_for(filter, update_golden != 0);
     char* out_dir = cat2(tc->root, "\\out\\test\\win64-debug");
     const char* shaders = shaders_step(tc, "test");
     if (!shaders) return 1;
@@ -2807,15 +3198,28 @@ static i32 command_test(const toolchain* tc, const char* filter, const char* upd
     sb_put(&b, ",\"ms\":"); sb_put_i64(&b, elapsed_ms()); sb_put(&b, "}");
     out_line(b.buf);
     // Host checks first (one JSON line each), then the unit tests. A failed host check fails the
-    // command but the unit tests still run.
-    i32 host_api = host_check_api(tc);
-    i32 host_wasm = host_check_wasm(tc);
-    i32 host_serve = host_check_serve(tc);
-    i32 host_help = host_check_help(tc);
-    i32 host_web_input = host_check_web_input(tc);
-    i32 host_webgpu = host_check_webgpu(tc);
-    i32 host_web_audio = host_check_web_audio(tc);
-    i32 host = host_check_vtable_slots(tc);
+    // command but the unit tests still run. A filter for the golden, lint or perf phase skips them
+    // (they open browsers and build other games; 2-05 friction: a one-game re-record ran out of
+    // memory), and so does `unit[.<text>]` (task 2-06).
+    i32 host_api = 0, host_wasm = 0, host_serve = 0, host_help = 0, host_web_input = 0, host_webgpu = 0, host_web_audio = 0, host_music = 0, host_gpu_timing = 0, host = 0, host_filter = 0;
+    if (!phases.host) {
+        out_line(phases.api ? "{\"host_checks\":\"skipped\",\"reason\":\"the filter selects the lint phase: only the api host check runs\"}"
+                 : phases.golden || phases.perf ? "{\"host_checks\":\"skipped\",\"reason\":\"the filter selects the golden, lint or perf phase\"}"
+                                              : "{\"host_checks\":\"skipped\",\"reason\":\"unit[.<text>]: the unit tests only\"}");
+        if (phases.api) host_api = host_check_api(tc);
+    } else {
+        host_filter = host_check_test_filter();
+        host_api = host_check_api(tc);
+        host_wasm = host_check_wasm(tc);
+        host_serve = host_check_serve(tc);
+        host_help = host_check_help(tc);
+        host_web_input = host_check_web_input(tc);
+        host_webgpu = host_check_webgpu(tc);
+        host_web_audio = host_check_web_audio(tc);
+        host_music = host_check_music_codec(tc);
+        host_gpu_timing = host_check_gpu_timing(tc);
+        host = host_check_vtable_slots(tc);
+    }
     if (host == 2) {
         sbuf f = sb_make(1024);
         sb_put(&f, "{\"build\":\"fail\",\"target\":\"test\",\"error\":\"vtable_check_compile_failed\",\"ms\":"); sb_put_i64(&f, elapsed_ms()); sb_put(&f, "}");
@@ -2823,10 +3227,11 @@ static i32 command_test(const toolchain* tc, const char* filter, const char* upd
         return 1;
     }
     // The test runner prints one JSON line per test and a final summary line.
-    const char* run_args[4];
+    const char* run_args[5];
     i32 run_count = 0;
     run_args[run_count++] = tests.out_file;
-    run_args[run_count++] = filter ? filter : "";
+    run_args[run_count++] = phases.unit_filter;
+    if (!phases.host) run_args[run_count++] = "--no-host-checks";   // tests of host-check output are skipped
     if (update_golden) { run_args[run_count++] = "--update-golden"; run_args[run_count++] = update_golden; }
     i32 code = run_process(run_args, run_count, 0, 0);
     if (code < 0) fail_json("test_runner_failed_to_start", tests.out_file);
@@ -2834,8 +3239,14 @@ static i32 command_test(const toolchain* tc, const char* filter, const char* upd
     // Goldens: build each game and bench scene that has tests (debug: the protocol and replays),
     // then the runner's golden mode (one JSON line per golden and lint file, then {"goldens":...}).
     i32 golden_code = 0;
-    if (!filter || starts_with(filter, "golden") || starts_with(filter, "lint")) {
-        if (build_scene_dirs(tc, "tests", 0) != 0) golden_code = 1;
+    if (phases.golden) {
+        // --update-golden <g>[.<scenario>]: build and record only that game (2-10 friction).
+        char* update_game = 0;
+        if (update_golden) {
+            update_game = cat2(update_golden, "");
+            for (char* c = update_game; *c; c++) if (*c == '.') { *c = 0; break; }
+        }
+        if (build_scene_dirs(tc, "tests", 0, update_game) != 0) golden_code = 1;
         const char* golden_args[5];
         i32 golden_count = 0;
         golden_args[golden_count++] = tests.out_file;
@@ -2847,15 +3258,16 @@ static i32 command_test(const toolchain* tc, const char* filter, const char* upd
         if (!update_golden && golden_wasm_gate(tc, filter) != 0) golden_code = 1;   // the same replays on wasm (1B-46)
     } else {
         sbuf skip = sb_make(512);
-        sb_put(&skip, "{\"goldens\":\"skipped\",\"reason\":\"the filter does not start with golden or lint (golden test names: golden.<game>.<scenario>.<rate>hz[.<label>])\"}");
+        sb_put(&skip, phases.host || phases.perf ? "{\"goldens\":\"skipped\",\"reason\":\"the filter does not start with golden or lint (golden test names: golden.<game>.<scenario>.<rate>hz[.<label>])\"}"
+                                                 : "{\"goldens\":\"skipped\",\"reason\":\"unit[.<text>]: the unit tests only\"}");
         out_line(skip.buf);
     }
     // Perf budgets (task 1A-42): build each game and bench scene that has a perf.budget in release
     // with BMF_AGENT=1, then the runner's perf mode (one JSON line per budgeted replay with the zone
     // breakdown, appended to out/bench/history.jsonl, then {"perf":...}). Not with --update-golden.
     i32 perf_code = 0;
-    if (!update_golden && (!filter || starts_with(filter, "perf"))) {
-        if (build_scene_dirs(tc, "perf.budget", 1) != 0) {
+    if (phases.perf) {
+        if (build_scene_dirs(tc, "perf.budget", 1, 0) != 0) {
             // Never measure stale binaries from an earlier build.
             perf_code = 1;
             out_line("{\"perf\":\"failed\",\"reason\":\"a release build failed (build lines above): budgets not run\"}");
@@ -2866,10 +3278,11 @@ static i32 command_test(const toolchain* tc, const char* filter, const char* upd
     } else {
         sbuf skip = sb_make(512);
         sb_put(&skip, update_golden ? "{\"perf\":\"skipped\",\"reason\":\"not with --update-golden\"}"
-                                    : "{\"perf\":\"skipped\",\"reason\":\"the filter does not start with perf (perf test names: perf.<game>.<replay>)\"}");
+                      : phases.host || phases.golden ? "{\"perf\":\"skipped\",\"reason\":\"the filter does not start with perf (perf test names: perf.<game>.<replay>)\"}"
+                                                     : "{\"perf\":\"skipped\",\"reason\":\"unit[.<text>]: the unit tests only\"}");
         out_line(skip.buf);
     }
-    return code == 0 && golden_code == 0 && perf_code == 0 && host == 0 && host_api == 0 && host_wasm == 0 && host_serve == 0 && host_help == 0 && host_web_input == 0 && host_webgpu == 0 && host_web_audio == 0 ? 0 : 1;
+    return code == 0 && golden_code == 0 && perf_code == 0 && host == 0 && host_filter == 0 && host_api == 0 && host_wasm == 0 && host_serve == 0 && host_help == 0 && host_web_input == 0 && host_webgpu == 0 && host_web_audio == 0 && host_music == 0 && host_gpu_timing == 0 ? 0 : 1;
 }
 
 static i32 command_clean(const char* root) {

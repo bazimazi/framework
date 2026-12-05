@@ -22,7 +22,7 @@ static bmf_phys_world* query_test_build(bmf_rng* rng) {
     for (i32 i = 0; i < 40; i++) {
         bmf_phys_body_desc bd = bmf_phys_body_desc_default();
         i32 kind = i % 7;
-        bd.type = (kind >= 5 || i % 3 == 0) ? BMF_PHYS_STATIC : BMF_PHYS_DYNAMIC;   // segments and chains on static bodies
+        bd.type = (kind >= 5 || i % 3 == 0) ? BMF_PHYS_BODY_STATIC : BMF_PHYS_BODY_DYNAMIC;   // segments and chains on static bodies
         bd.position = bmf_v2_make(bmf_rng_range_f32(rng, -10.0f, 10.0f), bmf_rng_range_f32(rng, -10.0f, 10.0f));
         bd.angle = bmf_rng_range_f32(rng, -BMF_PI, BMF_PI);
         bmf_handle body = bmf_phys_body_create(w, &bd);
@@ -356,4 +356,46 @@ static void test_phys_query_overlap(bmf_test* t) {
                 points, point_hits, point_errors, box_hits, box_errors, order_errors, point_sees, ray_sees);
     bmf_check(t, point_hits > 100 && point_errors == 0 && box_errors == 0 && order_errors == 0 && point_sees && !ray_sees, __FILE__, __LINE__, note);
     bmf_test_note(t, note);
+}
+
+// A zero-translation cast is an overlap test of the exact geometry (2-10 friction): a disc of
+// radius 0.5 against a 2 x 2 box at the origin (rotated 45 degrees: its corners reach 1.414) hits
+// where it overlaps (or lies within BMF_PHYS_LINEAR_SLOP / 4 while the bounding boxes overlap),
+// not where only the bounding boxes overlap; a hit has fraction 0. Also bmf_phys_shape_user_data.
+static void test_phys_query_overlap_cast(bmf_test* t) {
+    phys_test_memory();
+    bmf_phys_world_desc d = bmf_phys_world_desc_default();
+    d.max_bodies = 64;
+    d.max_shapes = 96;
+    d.max_joints = 0;
+    d.max_contacts = 256;
+    bmf_phys_init(&query_test_world.phys.world, sizeof query_test_world.phys, &d);
+    bmf_phys_world* w = &query_test_world.phys.world;
+    bmf_phys_body_desc bd = bmf_phys_body_desc_default();
+    bd.type = BMF_PHYS_BODY_STATIC;
+    bd.angle = 0.25f * BMF_PI;
+    bmf_handle body = bmf_phys_body_create(w, &bd);
+    bmf_phys_shape_desc sd = bmf_phys_shape_desc_default();
+    sd.geometry = bmf_phys_geometry_polygon(bmf_phys_polygon_make_box(1.0f, 1.0f));
+    sd.user_data = 77u;
+    bmf_handle box = bmf_phys_shape_create(w, body, &sd);
+    bmf_check_eq_u64(t, bmf_phys_shape_user_data(w, box), 77u, __FILE__, __LINE__, "shape user data getter");
+
+    bmf_phys_geometry disc = bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.5f);
+    f32 slop = BMF_PHYS_LINEAR_SLOP;
+    struct { bmf_v2 at; b32 hit; const char* what; } cases[] = {
+        { { 0.0f, 0.0f }, 1, "inside" },
+        { { 1.8f, 0.0f }, 1, "overlapping the corner (corner 1.414 + radius 0.5 > 1.8)" },
+        { { 1.414214f + 0.5f + slop, 0.0f }, 0, "just apart from the corner" },
+        { { (1.5f + 0.125f * slop) * 0.70710678f, (1.5f + 0.125f * slop) * 0.70710678f }, 1, "within slop / 4 of a face (the boxes overlap)" },
+        { { (1.5f + slop) * 0.70710678f, (1.5f + slop) * 0.70710678f }, 0, "just apart from a face" },
+        { { 1.25f, 1.25f }, 0, "inside the bounding box, apart from the rotated box (its edge is 1.414 from the center)" },
+    };
+    for (i32 i = 0; i < (i32)(sizeof cases / sizeof cases[0]); i++) {
+        bmf_phys_transform at = { cases[i].at, bmf_rot_identity() };
+        bmf_phys_query_hit hits[4];
+        i32 count = bmf_phys_cast_shape(w, &disc, at, bmf_v2_make(0.0f, 0.0f), bmf_phys_query_filter_all(), hits, 4);
+        b32 ok = cases[i].hit ? count == 1 && hits[0].shape == box && hits[0].fraction == 0.0f : count == 0;
+        bmf_check(t, ok, __FILE__, __LINE__, cases[i].what);
+    }
 }

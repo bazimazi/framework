@@ -1,0 +1,174 @@
+# emberdeck: a full run won (seed 5): New Run by mouse click, one card dragged by mouse, one
+# played by two touch taps, the rest by keyboard; the reward screen, the boss, the summary
+# (three cards unlocked) and the title after it.
+seed 5
+size 640x360
+step 10
+pointer 0 150 178 down screen mouse
+step 2
+pointer 0 150 178 up screen mouse
+step 2
+expect screen 3
+expect run.hand [0,0,1,4,0]
+pointer 0 214 300 move screen mouse
+step 2
+pointer 0 214 300 down screen mouse
+step 2
+pointer 0 230 260 move screen mouse
+step 2
+pointer 0 260 150 move screen mouse
+step 2
+expect dragging 1
+step 2
+pointer 0 260 150 up screen mouse
+step 2
+expect run.cards_played 1
+pointer 0 360 300 down screen
+step 2
+pointer 0 360 300 up screen
+step 2
+expect focus_arg 2
+pointer 0 360 300 down screen
+step 2
+pointer 0 360 300 up screen
+step 2
+expect run.cards_played 2
+press left 1
+step 2
+press left 1
+step 2
+press confirm 1
+step 2
+press confirm 1
+step 2
+press end_turn 1
+step 2
+press right 1
+step 2
+press right 1
+step 2
+press right 1
+step 2
+press confirm 1
+step 2
+press right 1
+step 2
+press right 1
+step 2
+press confirm 1
+step 2
+press left 1
+step 2
+press left 1
+step 2
+press left 1
+step 2
+press left 1
+step 2
+press left 1
+step 2
+press confirm 1
+step 2
+press confirm 1
+step 2
+press confirm 1
+step 2
+press right 1
+step 2
+press right 1
+step 2
+press right 1
+step 2
+press confirm 1
+step 2
+press end_turn 1
+step 2
+press confirm 1
+step 2
+expect run.fights_won 1
+expect run.reward [6,2,4]
+step 30
+golden reward
+press confirm 1
+step 2
+expect run.fight_index 1
+expect run.deck_count 11
+press right 1
+step 2
+press confirm 1
+step 2
+press left 1
+step 2
+press confirm 1
+step 2
+press confirm 1
+step 2
+press confirm 1
+step 2
+press right 1
+step 2
+press confirm 1
+step 2
+press end_turn 1
+step 2
+press confirm 1
+step 2
+press confirm 1
+step 2
+press confirm 1
+step 2
+expect run.fight_index 2
+expect run.deck_count 12
+step 30
+press confirm 1
+step 2
+press right 1
+step 2
+press confirm 1
+step 2
+press confirm 1
+step 2
+press left 1
+step 2
+press confirm 1
+step 2
+press end_turn 1
+step 2
+press confirm 1
+step 2
+press right 1
+step 2
+press confirm 1
+step 2
+press end_turn 1
+step 2
+press confirm 1
+step 2
+press confirm 1
+step 2
+press confirm 1
+step 2
+press right 1
+step 2
+press confirm 1
+step 2
+press end_turn 1
+step 2
+press confirm 1
+step 2
+press confirm 1
+step 2
+press confirm 1
+step 2
+expect screen 5
+expect run.result 1
+expect run.fights_won 3
+expect run.player_hp 12
+expect profile.runs_won 1
+expect profile.unlocked 2047
+step 30
+golden summary
+press confirm 1
+step 2
+expect screen 0
+step 30

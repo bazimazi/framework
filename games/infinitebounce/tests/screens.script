@@ -1,0 +1,46 @@
+# The screens (shell.ts showTitle, showChallenges, showMap, showPause) over a fresh meta record:
+# the title with the attract run behind it, Progress (rank, contracts, 16 challenges, rewards,
+# records), Paths (skills and reaches) and the pause menu. Taps work as well as keys: a tap on a
+# row in the touch field activates it (here Progress). Task 1B-51 stage D.
+seed 3
+size 960x540
+flags --utc-day 20261201
+step 60
+expect screen 0
+expect run_kind 3
+expect menu_focus 3
+golden title
+pointer 0 120 214 down
+step 1
+pointer 0 120 214 up
+step 1
+expect screen 4
+golden progress
+press back 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press ui_down 1
+step 2
+press confirm 1
+step 2
+expect screen 5
+golden paths
+press back 1
+step 2
+press dash 1
+step 120
+press pause 1
+step 2
+expect mode 2
+expect screen 1
+golden pause
+press back 1
+step 2
+expect mode 0

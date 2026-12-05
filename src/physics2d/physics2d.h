@@ -88,8 +88,9 @@ enum { PHYS_BROAD_MAX_CELLS_PER_SHAPE = 64 };
 typedef struct phys_broad_result {
     u64* pairs;        // (min shape slot << 32) | max shape slot, ascending, unique
     i32 pair_count;
-    f32 cell_size;     // the grid cell used
+    f32 cell_size;     // the grid cell used (0 when active_count is 0: no grid built)
     i32 large_count;   // shapes tested against all instead of gridded
+    i32 active_count;  // shapes on active bodies (1B-10); 0: no pairs, every contact is between inactive bodies
 } phys_broad_result;
 
 // Every pair of live shapes whose AABBs, grown by BMF_PHYS_SPECULATIVE_DISTANCE and swept by
@@ -99,7 +100,9 @@ typedef struct phys_broad_result {
 // size world->cell_size (0: twice the median shape size): u64 keys (cell y, cell x, shape slot)
 // radix-sorted, pairs from runs of equal cells, then the pair keys sorted and deduplicated.
 // Arrays are pushed on `arena` (derived data, rebuilt every step; the caller pops them).
-// Deterministic: depends only on the state. O(n log n + candidate pairs).
+// Deterministic: depends only on the state. O(n log n + candidate pairs); a pair needs a shape on
+// an active body (1B-10), so with none it returns after one O(n) pass, and inactive shapes outside
+// the box around the active ones' fat boxes are not gridded.
 phys_broad_result phys_broadphase(const bmf_phys_world* w, f32 dt, bmf_arena* arena);
 // The pair rule alone (filters, body types, same body), for shape slots a and b.
 b32 phys_shapes_may_collide(const bmf_phys_world* w, i32 a, i32 b);
@@ -122,7 +125,10 @@ void phys_remove_shape_contacts(bmf_phys_world* w, i32 shape);
 // The rest of a step after phys_update_contacts: substeps of velocities, warm start, contact solve
 // with soft bias (restitution points still apart bounce inside the substep that closes their gap),
 // positions and relax; step-end restitution; impulses back into the contacts; transforms, AABBs;
-// forces cleared. Constraint data on `arena`. O(bodies x substeps + contacts x substeps).
+// forces cleared. Constraint data on `arena`. Only moving bodies (awake dynamic, kinematic) are
+// integrated, swept and given new boxes, and constraints need an awake body: sleeping and static
+// bodies cost one pass over the bodies; with no active body the islands are not built.
+// O(bodies + moving bodies x substeps + contacts x substeps).
 void phys_solve(bmf_phys_world* w, f32 dt, bmf_arena* arena);
 
 // ---------------------------------------------------------------- joints (1B-07, phys_joint.c)
@@ -139,23 +145,29 @@ void phys_joints_solve(bmf_phys_world* w, phys_joint_constraint* joints, i32 cou
 // Called by phys_solve. build: union-find of the dynamic bodies over touching non-sensor contacts
 // (table order) and joints (dense order), on `arena`; parent[slot] (-1 for static and kinematic
 // bodies), roots the smallest slot. wake: wakes every sleeping body whose island has an awake body
-// or touches a moving kinematic body. sleep: updates the sleep timers of awake bodies and puts
-// islands whose every timer reached time_to_sleep to sleep. O(bodies + contacts + joints) each.
+// or touches a moving kinematic body. sleep (after the wake: every island all awake or all asleep):
+// updates the sleep timers of the awake bodies, the dynamic ones of `moving` (the moving bodies'
+// slots in dense order), and puts islands whose every timer reached time_to_sleep to sleep.
+// build and wake: O(bodies + contacts + joints); sleep: O(moving).
 i32* phys_islands_build(const bmf_phys_world* w, bmf_arena* arena);
 void phys_islands_wake(bmf_phys_world* w, i32* parent, bmf_arena* arena);
-void phys_islands_sleep(bmf_phys_world* w, i32* parent, f32 dt, bmf_arena* arena);
+void phys_islands_sleep(bmf_phys_world* w, i32* parent, const i32* moving, i32 moving_count, f32 dt, bmf_arena* arena);
 
 // ---------------------------------------------------------------- continuous collision (1B-08, phys_toi.c)
 // Called by phys_solve after the substeps, before transforms and AABBs are written: every dynamic
-// body whose shape moved (translation plus turn) more than half its smallest extent since the
-// step-start pose (`start_centers`, `start_rotations`, indexed by body slot) is swept against the
+// body of `moving` (the moving bodies' slots in dense order; only awake dynamic ones are swept)
+// whose shape moved (translation plus turn) more than half its smallest extent since the
+// step-start pose (`start_centers`, `start_rotations`, indexed by body slot, set for the moving
+// bodies) is swept against the
 // static shapes of its contacts by conservative advancement, then bullets against non-bullet
 // moving bodies; a hit puts the body (center and rotation) at the earliest pose
-// BMF_PHYS_LINEAR_SLOP short of the surface (velocity kept). Scratch on `arena`. O(contacts)
-// plus up to 32 GJK distances per fast pair.
-void phys_continuous(bmf_phys_world* w, const bmf_v2* start_centers, const bmf_rot* start_rotations, f32 dt, bmf_arena* arena);
+// BMF_PHYS_LINEAR_SLOP short of the surface (velocity kept). Scratch on `arena`. O(moving), plus
+// O(shapes) once a body is fast, O(contacts) with an awake bullet, and up to 32 GJK distances
+// per fast pair.
+void phys_continuous(bmf_phys_world* w, const i32* moving, i32 moving_count, const bmf_v2* start_centers, const bmf_rot* start_rotations, f32 dt,
+                     bmf_arena* arena);
 
-// Reflection of a world for the protocol (a BMF_T_PHYS field, src/debug/reflect.c). `rest` is the
+// Reflection of a world for the protocol (a BMF_FIELD_PHYS field, src/debug/reflect.c). `rest` is the
 // path after the field name: "" (summary object with every body and joint), ".body_count",
 // ".shape_count", ".joint_count", ".contact_count", ".event_count", ".events",
 // ".contacts_dropped", ".events_dropped", ".gravity", ".step_count", ".awake_count", ".body" / ".shape" /

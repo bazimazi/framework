@@ -2,7 +2,7 @@
 // src/core/README.md for invariants and data layout.
 
 // ---------------------------------------------------------------- state
-typedef enum core_phase { CORE_PHASE_NONE = 0, CORE_PHASE_INIT = 1, CORE_PHASE_TICK = 2, CORE_PHASE_DRAW = 3 } core_phase;
+typedef enum core_phase { CORE_PHASE_NONE = 0, CORE_PHASE_INIT = 1, CORE_PHASE_TICK = 2, CORE_PHASE_DRAW = 3, CORE_PHASE_PRESENT = 4 } core_phase;
 
 enum { CORE_NS_PER_SECOND = 1000000000 };
 
@@ -10,7 +10,11 @@ typedef struct core_sfx_event {
     u32 sound;
     f32 volume;
     f32 pan;
+    f32 pitch;
+    bmf_mixer_bus bus;
 } core_sfx_event;
+
+static f32 core_bus_volume[2] = { 1.0f, 1.0f };   // bmf_sfx_set_bus_volume, by bmf_sfx_bus
 
 static struct {
     b32 running;
@@ -44,12 +48,16 @@ static struct {
     b32 suspended;
     b32 quit;
     i64 last_frame_ns;           // 0 = the next frame starts the clock
+    // The presentation block (bmf_game_desc.present_size, task 2-01): its own pages, so native
+    // debug builds can make it inaccessible during tick.
+    u8* present;
+    i64 present_reserved;        // bytes reserved and committed (granule multiple)
     // Generated textures (bmf_tex_gen_*, task 1B-61): a batch around each init, its pages here.
     bmf_arena texgen_arena;
     b32 texgen_batch;            // an ended batch exists (released before the next init)
 } core;
 
-static bmf_mixer core_mixer;   // 78 KB, its own 64-byte separated counters; audio thread renders it
+static bmf_mixer core_mixer;   // 80 KB, its own 64-byte separated counters; audio thread renders it
 
 // ---------------------------------------------------------------- validation
 bmf_err bmf_core_check_game(const bmf_game_desc* game, char* error, i32 error_capacity) {
@@ -90,6 +98,25 @@ bmf_err bmf_core_check_game(const bmf_game_desc* game, char* error, i32 error_ca
     const char* missing = !game->init ? "init" : !game->tick ? "tick" : !game->draw ? "draw" : 0;
     if (missing) {
         bmf_fmt_buf(error, error_capacity, "game \"%s\": the %s callback is required", name, missing);
+        return BMF_ERR_INVALID;
+    }
+    if (game->present_size < 0 || game->present_size > BMF_CORE_MAX_STATE_SIZE || (game->present_size > 0) != (game->present != 0) ||
+        (game->present_size == 0 && game->present_field_count != 0)) {
+        bmf_fmt_buf(error, error_capacity, "game \"%s\": present_size %i: 0..%i, with a present callback exactly when it is > 0 (and no present fields without a block)",
+                    name, game->present_size, BMF_CORE_MAX_STATE_SIZE);
+        return BMF_ERR_INVALID;
+    }
+    if (game->present_size > 0) {
+        char present_error[BMF_CORE_ERROR_MAX];
+        if (bmf_reflect_check_fields(game->present_fields, game->present_field_count, game->present_size, present_error, (i32)sizeof present_error) != BMF_OK) {
+            bmf_fmt_buf(error, error_capacity, "game \"%s\": present_fields: %s", name, present_error);
+            return BMF_ERR_INVALID;
+        }
+    }
+
+    if (game->memory.max_draw_instances < 0 || game->memory.max_draw_instances > BMF_GPU_MAX_BUFFER_SIZE / (i32)sizeof(bmf_draw_instance)) {
+        bmf_fmt_buf(error, error_capacity, "game \"%s\": memory.max_draw_instances %i: 0 (default %i) or 1..%i", name, game->memory.max_draw_instances,
+                    (i32)BMF_DRAW2D_DEFAULT_MAX_INSTANCES, BMF_GPU_MAX_BUFFER_SIZE / (i32)sizeof(bmf_draw_instance));
         return BMF_ERR_INVALID;
     }
 
@@ -141,6 +168,7 @@ static const core_flag CORE_FLAGS[] = {
     { "--headless", "", "no window: offscreen target (D3D11 WARP), ticks as fast as possible" },
     { "--control", "", "control protocol on stdin/stdout, starts paused (one request per line; `help` lists the commands)" },
     { "--no-gpu", "", "null GPU backend (D-38): simulation only, the fastest tests" },
+    { "--hardware-gpu", "", "with --headless: the hardware GPU instead of WARP (WARP when there is none; goldens are WARP images)" },
     { "--replay", "FILE", "play a .bmfr replay (made by `record` or the golden tests)" },
     { "--verify", "", "with --replay: check every recorded state hash (exit code 1 on a mismatch)" },
     { "--profile", "", "with --replay (not --control or --verify): print the profile of the whole run when it ends" },
@@ -149,6 +177,9 @@ static const core_flag CORE_FLAGS[] = {
     { "--scale", "X", "real-time speed of the windowed loop, 0.01..100 (default 1)" },
     { "--size", "WxH", "window client size or headless target in logical pixels, 16..8192 each (default 1280x720)" },
     { "--jobs", "N", "worker threads, 0..7 (default: cores - 1, at most 7); results never depend on it" },
+    { "--save", "FILE", "the game's save file (default: save/<game>.sav next to the exe; none when headless or replaying)" },
+    { "--utc-day", "YYYYMMDD", "the date bmf_utc_day gives the game (default: today; 0 when headless)" },
+    { "--simd", "MODE", "baseline: hot kernels never use AVX2; auto (default): AVX2 where the CPU and OS have it; results never depend on it" },
     { "--help", "", "print this list and exit with code 0 (other arguments are ignored)" },
 };
 
@@ -159,9 +190,9 @@ void bmf_core_print_help(void) {
         const core_flag* flag = &CORE_FLAGS[f];
         char name[32];
         i32 name_length = bmf_fmt_buf(name, (i32)sizeof name, flag->value[0] ? "%s %s" : "%s", flag->name, flag->value);
-        // Two spaces, the name padded to 18 columns, the description.
+        // Two spaces, the name padded to 20 columns, the description.
         length += bmf_fmt_buf(text + length, (i32)sizeof text - length, "  %s", name);
-        for (i32 pad = name_length; pad < 18 && length < (i32)sizeof text - 1; pad++) text[length++] = ' ';
+        for (i32 pad = name_length; pad < 20 && length < (i32)sizeof text - 1; pad++) text[length++] = ' ';
         length += bmf_fmt_buf(text + length, (i32)sizeof text - length, "%s\n", flag->description);
     }
     BMF_ASSERT(length < (i32)sizeof text - 1 && "bmf_core_print_help: text buffer too small");
@@ -183,11 +214,13 @@ bmf_err bmf_core_parse_args(i32 count, const char* const* values, bmf_core_optio
         if (bmf_cstr_eq(flag, "--headless")) { out->headless = 1; continue; }
         if (bmf_cstr_eq(flag, "--control")) { out->control = 1; continue; }
         if (bmf_cstr_eq(flag, "--no-gpu")) { out->no_gpu = 1; continue; }
+        if (bmf_cstr_eq(flag, "--hardware-gpu")) { out->hardware_gpu = 1; continue; }
         if (bmf_cstr_eq(flag, "--verify")) { out->verify = 1; continue; }
         if (bmf_cstr_eq(flag, "--profile")) { out->profile = 1; continue; }
         b32 takes_value = bmf_cstr_eq(flag, "--replay") || bmf_cstr_eq(flag, "--seed") ||
                           bmf_cstr_eq(flag, "--tick-rate") || bmf_cstr_eq(flag, "--scale") || bmf_cstr_eq(flag, "--size") ||
-                          bmf_cstr_eq(flag, "--jobs");
+                          bmf_cstr_eq(flag, "--jobs") || bmf_cstr_eq(flag, "--save") || bmf_cstr_eq(flag, "--utc-day") ||
+                          bmf_cstr_eq(flag, "--simd");
         if (!takes_value) {
             char names[512];
             i32 names_length = 0;
@@ -221,6 +254,16 @@ bmf_err bmf_core_parse_args(i32 count, const char* const* values, bmf_core_optio
                 return BMF_ERR_INVALID;
             }
             out->tick_rate = rate;
+        } else if (bmf_cstr_eq(flag, "--save")) {
+            if (!value[0]) { bmf_fmt_buf(error, error_capacity, "--save needs a file name"); return BMF_ERR_INVALID; }
+            out->save_path = value;
+        } else if (bmf_cstr_eq(flag, "--utc-day")) {
+            i32 day = 0;
+            if (bmf_parse_i32(text, &day) != BMF_OK || day < 19700101 || day > 99991231 || day / 100 % 100 < 1 || day / 100 % 100 > 12 || day % 100 < 1 || day % 100 > 31) {
+                bmf_fmt_buf(error, error_capacity, "--utc-day \"%s\": expected a date YYYYMMDD (e.g. 20261201)", value);
+                return BMF_ERR_INVALID;
+            }
+            out->utc_day = day;
         } else if (bmf_cstr_eq(flag, "--jobs")) {
             i32 jobs = 0;
             if (bmf_parse_i32(text, &jobs) != BMF_OK || jobs < 0 || jobs > BMF_JOB_MAX_WORKERS) {
@@ -228,6 +271,12 @@ bmf_err bmf_core_parse_args(i32 count, const char* const* values, bmf_core_optio
                 return BMF_ERR_INVALID;
             }
             out->jobs = jobs;
+        } else if (bmf_cstr_eq(flag, "--simd")) {
+            if (!bmf_cstr_eq(value, "baseline") && !bmf_cstr_eq(value, "auto")) {
+                bmf_fmt_buf(error, error_capacity, "--simd \"%s\": expected baseline or auto", value);
+                return BMF_ERR_INVALID;
+            }
+            out->simd_baseline = bmf_cstr_eq(value, "baseline");
         } else if (bmf_cstr_eq(flag, "--size")) {
             i32 x = bmf_str_find_byte(text, 'x', 0);
             i32 w = 0, h = 0;
@@ -249,6 +298,10 @@ bmf_err bmf_core_parse_args(i32 count, const char* const* values, bmf_core_optio
     }
     if (out->verify && !out->replay_path) {
         bmf_fmt_buf(error, error_capacity, "--verify needs --replay FILE");
+        return BMF_ERR_INVALID;
+    }
+    if (out->hardware_gpu && !out->headless) {
+        bmf_fmt_buf(error, error_capacity, "--hardware-gpu needs --headless (a window always uses the hardware GPU)");
         return BMF_ERR_INVALID;
     }
     if (out->profile && (!out->replay_path || out->control || out->verify)) {
@@ -309,12 +362,44 @@ static void core_deliver_events(void) {
         play.sound = core.sounds[e->sound];
         play.gain = e->volume;
         play.pan = e->pan;
-        play.pitch = 1.0f;
-        play.bus = BMF_MIXER_BUS_SFX;
+        play.pitch = e->pitch;
+        play.bus = e->bus;
         bmf_mixer_play(&core_mixer, &play);   // a full ring is counted by the mixer (commands_dropped)
     }
     core.stats.sfx_played += core.sfx_count;
     core.sfx_count = 0;
+}
+
+// The presentation block for the current game: (re)reserved when it must grow (address space;
+// a smaller earlier range stays unused), committed and zeroed. Returns 0 when it cannot be made.
+static b32 core_present_make(void) {
+    i64 size = core.game.present_size;
+    if (size == 0) return 1;
+    i64 rounded = (size + BMF_PAGE_GRANULE - 1) / BMF_PAGE_GRANULE * BMF_PAGE_GRANULE;
+    if (rounded > core.present_reserved) {
+        u8* base = (u8*)bmf_platform_reserve(rounded + BMF_PAGE_GRANULE);   // plus a guard granule
+        if (!base || !bmf_platform_commit(base, rounded)) return 0;
+        core.present = base;
+        core.present_reserved = rounded;
+    }
+    bmf_memset(core.present, 0, core.present_reserved);
+    return 1;
+}
+
+// The presentation step once outside a tick (friction of 2-01): after init, a reset and a loaded
+// state (replay start, snapshot), so a run that init starts is seen by `present` at once, not one
+// tick late. The block is zeroed first and the input is empty, so the result depends only on the
+// state: a replay that loads its start state gets the block its recording had.
+static void core_present_reset(void) {
+    if (!core.game.present_size) return;
+    static const bmf_input no_input;
+    bmf_memset(core.present, 0, core.game.present_size);
+    core_phase previous = core.phase;
+    core.phase = CORE_PHASE_PRESENT;
+    core.ctx.present = core.present;
+    core.game.present(&core.ctx, core.state, core.present, &no_input);
+    core.ctx.present = 0;
+    core.phase = previous;
 }
 
 // Zeroes a fresh state block of the game's size and runs init, inside a batch of generated
@@ -324,6 +409,7 @@ static void core_deliver_events(void) {
 static void core_init_state(void) {
     bmf_arena_reset(&core.memory.game_state);
     core.state = bmf_arena_push_zero(&core.memory.game_state, core.game.state_size, 64);
+    if (!core_present_make()) bmf_panic("core: the presentation block could not be reserved");
     core.tick = 0;
     core.ctx.tick = 0;
     core.accumulator = 0;
@@ -340,6 +426,7 @@ static void core_init_state(void) {
     core.phase = CORE_PHASE_NONE;
     bmf_tex_gen_atlas_end(core.display_open);
     core.texgen_batch = 1;
+    core_present_reset();
     core_deliver_events();
 }
 
@@ -350,6 +437,11 @@ bmf_err bmf_core_start(const bmf_game_desc* game, const bmf_core_options* option
     if (err != BMF_OK) return err;
     core.options = *options;
     if (core.options.time_scale <= 0.0f) core.options.time_scale = 1.0f;
+    core_bus_volume[0] = core_bus_volume[1] = 1.0f;   // per run (init sets them from the game's settings)
+    if (core.audio_open) {
+        bmf_mixer_set_bus_gain(&core_mixer, BMF_MIXER_BUS_SFX, 1.0f);
+        bmf_mixer_set_bus_gain(&core_mixer, BMF_MIXER_BUS_MUSIC, 1.0f);
+    }
     i64 reserve = options->state_reserve > game->state_size ? options->state_reserve : game->state_size;
     if (!bmf_memory_init(&core.memory, &game->memory, reserve)) {
         bmf_fmt_buf(error, error_capacity, "game \"%s\": could not reserve address space for the arenas (memory budget too large?)", game->name);
@@ -425,6 +517,23 @@ u64 bmf_core_state_hash(void) {
     return bmf_hasher_final(&h);
 }
 
+void bmf_core_restart(void) {
+    BMF_ASSERT(core.running && core.phase == CORE_PHASE_NONE && "bmf_core_restart: between ticks");
+    i64 tick = core.tick;
+    bmf_arena_reset(&core.memory.level);   // init binds its sounds again (same bytes at the same places)
+    core_init_state();                     // zeroed state, init (cx->tick 0), textures, presentation block
+    core.tick = tick;
+    core.ctx.tick = tick;
+    core.last_frame_ns = 0;
+    core_present_reset();                  // at the run's tick, as a replay's restart record rebuilds it
+    core.stats.restarts++;
+}
+
+void bmf_core_present_rebuild(void) {
+    BMF_ASSERT(core.running);
+    core_present_reset();
+}
+
 void bmf_core_load_state(const void* state, i64 tick) {
     BMF_ASSERT(core.running && tick >= 0);
     bmf_memcpy(core.state, state, core.game.state_size);
@@ -432,6 +541,7 @@ void bmf_core_load_state(const void* state, i64 tick) {
     core.ctx.tick = tick;
     core.accumulator = 0;
     core.last_frame_ns = 0;
+    core_present_reset();   // a snapshot then restores its own copy of the block
 }
 
 #ifndef BMF_BUILD_ID
@@ -444,6 +554,27 @@ bmf_reflect bmf_core_reflect(void) {
     bmf_reflect r = { core.game.fields, core.game.field_count, (u8*)core.state, core.game.state_size, &core.tick };
     return r;
 }
+
+bmf_reflect bmf_core_reflect_present(void) {
+    BMF_ASSERT(core.running);
+    bmf_reflect r = { core.game.present_fields, core.game.present_field_count, core.present, core.game.present_size, 0 };   // `tick` belongs to the state
+    return r;
+}
+
+bmf_reflect bmf_core_reflect_for(bmf_str path, b32* out_present) {
+    bmf_reflect state = bmf_core_reflect();
+    *out_present = 0;
+    if (core.game.present_size == 0) return state;
+    bmf_reflect_target target;
+    char detail[64];
+    if (bmf_reflect_resolve(&state, path, &target, detail, (i32)sizeof detail) != BMF_REFLECT_UNKNOWN_PATH) return state;
+    bmf_reflect present = bmf_core_reflect_present();
+    if (bmf_reflect_resolve(&present, path, &target, detail, (i32)sizeof detail) == BMF_REFLECT_UNKNOWN_PATH) return state;   // unknown in both: the state's error
+    *out_present = 1;
+    return present;
+}
+
+void* bmf_core_present(void) { return core.game.present_size ? core.present : 0; }
 bmf_core_stats bmf_core_get_stats(void) { return core.stats; }
 
 // ---------------------------------------------------------------- ticking
@@ -460,9 +591,23 @@ static void core_tick_once(void) {
 #endif
     core.ctx.tick = core.tick;
     core.phase = CORE_PHASE_TICK;
+    core.ctx.present = 0;   // tick has no pointer to the presentation block
+#if BMF_DEBUG && !BMF_OS_WEB
+    if (core.game.present_size) bmf_platform_protect(core.present, core.present_reserved, 0);   // a read in tick crashes
+#endif
     bmf_zone_begin(BMF_ZONE_TICK);
     core.game.tick(&core.ctx, core.state, &in);
     bmf_zone_end(BMF_ZONE_TICK);   // also catches a zone the game left open (nesting error)
+#if BMF_DEBUG && !BMF_OS_WEB
+    if (core.game.present_size) bmf_platform_protect(core.present, core.present_reserved, 1);
+#endif
+    if (core.game.present_size) {
+        // The presentation step sees the new state and the same input (task 2-01).
+        core.phase = CORE_PHASE_PRESENT;
+        core.ctx.present = core.present;
+        core.game.present(&core.ctx, core.state, core.present, &in);
+        core.ctx.present = 0;
+    }
     core.phase = CORE_PHASE_NONE;
     core.tick++;
     core.ctx.tick = core.tick;
@@ -521,18 +666,109 @@ void bmf_sfx_play(bmf_ctx* cx, u32 sound, f32 volume, f32 pan) {
     e->sound = sound;
     e->volume = volume;
     e->pan = pan;
+    e->pitch = 1.0f;
+    e->bus = BMF_MIXER_BUS_SFX;
+}
+
+void bmf_sfx_play_ex(bmf_ctx* cx, u32 sound, f32 volume, f32 pan, f32 pitch, bmf_sfx_bus bus) {
+    BMF_ASSERT(pitch >= 0.25f && pitch <= 4.0f && "bmf_sfx_play_ex: pitch must be 0.25..4");
+    BMF_ASSERT((bus == BMF_SFX_BUS_SFX || bus == BMF_SFX_BUS_MUSIC) && "bmf_sfx_play_ex: bus");
+    i32 before = core.sfx_count;
+    bmf_sfx_play(cx, sound, volume, pan);
+    if (core.sfx_count == before) return;   // dropped (the per-tick limit)
+    core.sfx[before].pitch = pitch;
+    core.sfx[before].bus = bus == BMF_SFX_BUS_MUSIC ? BMF_MIXER_BUS_MUSIC : BMF_MIXER_BUS_SFX;
+}
+
+void bmf_sfx_set_bus_volume(bmf_sfx_bus bus, f32 volume) {
+    BMF_ASSERT((bus == BMF_SFX_BUS_SFX || bus == BMF_SFX_BUS_MUSIC) && "bmf_sfx_set_bus_volume: bus");
+    BMF_ASSERT(volume >= 0.0f && volume <= 1.0f && "bmf_sfx_set_bus_volume: volume must be 0..1");
+    if (core_bus_volume[bus] == volume) return;
+    core_bus_volume[bus] = volume;
+    if (core.audio_open) bmf_mixer_set_bus_gain(&core_mixer, bus == BMF_SFX_BUS_MUSIC ? BMF_MIXER_BUS_MUSIC : BMF_MIXER_BUS_SFX, volume);
 }
 
 // ---------------------------------------------------------------- audio
+bmf_mixer_sound bmf_core_sound_get(u32 id) {
+    bmf_mixer_sound none = { 0, 0, 0, 0, 0 };
+    return id < BMF_CORE_MAX_SOUNDS ? core.sounds[id] : none;
+}
+
 void bmf_core_sound_set(u32 id, bmf_mixer_sound sound) {
     BMF_ASSERT(id < BMF_CORE_MAX_SOUNDS && "bmf_core_sound_set: id out of range");
-    BMF_ASSERT((sound.frame_count == 0 || (sound.samples && (sound.channel_count == 1 || sound.channel_count == 2) && sound.sample_rate > 0)) &&
+    BMF_ASSERT((sound.frame_count == 0 || ((sound.samples != 0) != (sound.adpcm != 0) && (sound.channel_count == 1 || sound.channel_count == 2) && sound.sample_rate > 0)) &&
                "bmf_core_sound_set: not a valid mixer sound");
     core.sounds[id] = sound;
     core.sound_bound[id] = 0;
 }
 
 b32 bmf_core_sound_is_bound(u32 id) { return id < BMF_CORE_MAX_SOUNDS && core.sound_bound[id]; }
+
+// ---------------------------------------------------------------- save and date (bmf.h, task 1B-51)
+// Saves are off in headless and replay runs unless --save names a file (see bmf.h).
+static b32 core_save_enabled(void) {
+    if (core.options.save_path) return 1;
+    return !core.options.headless && !core.options.replay_path;
+}
+
+i32 bmf_save_read(bmf_ctx* cx, void* out, i32 capacity) {
+    BMF_ASSERT(cx == &core.ctx && "bmf_save_read: cx is not the engine's context");
+    BMF_ASSERT(core.phase == CORE_PHASE_INIT && "bmf_save_read: only in init");
+    BMF_ASSERT(out && capacity > 0 && "bmf_save_read: out and capacity > 0");
+    if (!core_save_enabled()) return 0;
+    if (core.options.save_path) {
+        bmf_file_map map;
+        if (bmf_platform_file_map(core.options.save_path, &map) != BMF_OK) return 0;
+        i64 size = map.size;
+        if (size > capacity) { bmf_platform_file_unmap(&map); return -1; }
+        bmf_memcpy(out, map.data, size);
+        bmf_platform_file_unmap(&map);
+        return (i32)size;
+    }
+    return bmf_platform_store_read(core.game.name, out, capacity);
+}
+
+void bmf_save_write(bmf_ctx* cx, const void* data, i32 size) {
+    BMF_ASSERT(cx == &core.ctx && "bmf_save_write: cx is not the engine's context");
+    BMF_ASSERT(data && size >= 1 && size <= BMF_SAVE_MAX_SIZE && "bmf_save_write: 1..BMF_SAVE_MAX_SIZE bytes");
+    b32 skip = !core_save_enabled();
+#if BMF_PROTOCOL_ENABLED
+    skip = skip || bmf_replay_playing();
+#endif
+    if (skip) { core.stats.saves_skipped++; return; }
+    b32 ok = core.options.save_path ? bmf_platform_file_write_atomic(core.options.save_path, data, size) == BMF_OK
+                                    : bmf_platform_store_write(core.game.name, data, size);
+    if (ok) { core.stats.saves_written++; return; }
+    core.stats.saves_failed++;
+    bmf_log(BMF_LOG_WARN, "bmf_save_write: the save could not be written (%i bytes)", size);
+}
+
+// Days since 1970-01-01 to YYYYMMDD (proleptic Gregorian, H. Hinnant's civil_from_days).
+static i32 core_civil_day(i64 days) {
+    i64 z = days + 719468;
+    i64 era = (z >= 0 ? z : z - 146096) / 146097;
+    i64 doe = z - era * 146097;
+    i64 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    i64 y = yoe + era * 400;
+    i64 doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    i64 mp = (5 * doy + 2) / 153;
+    i64 d = doy - (153 * mp + 2) / 5 + 1;
+    i64 m = mp < 10 ? mp + 3 : mp - 9;
+    if (m <= 2) y++;
+    return (i32)(y * 10000 + m * 100 + d);
+}
+
+i32 bmf_utc_day(bmf_ctx* cx) {
+    BMF_ASSERT(cx == &core.ctx && "bmf_utc_day: cx is not the engine's context");
+    BMF_ASSERT(core.phase == CORE_PHASE_INIT && "bmf_utc_day: only in init");
+    if (core.options.utc_day) return core.options.utc_day;
+    if (core.options.headless) return 0;
+    i64 ns = bmf_platform_utc_ns();
+    i64 days = ns / 86400000000000ll - (ns < 0 && ns % 86400000000000ll ? 1 : 0);
+    return core_civil_day(days);
+}
+
+i32 bmf_core_civil_day(i64 days) { return core_civil_day(days); }
 
 i32 bmf_sfx_bind(bmf_ctx* cx, u32 sound, const bmf_sfx_desc* desc) {
     BMF_ASSERT(cx == &core.ctx && "bmf_sfx_bind: cx is not the engine's context");
@@ -554,6 +790,9 @@ static void core_audio_render(void* user, f32* out, i32 frame_count) {
 void bmf_core_audio_open(b32 null_device) {
     BMF_ASSERT(!core.audio_open && "bmf_core_audio_open: already open");
     bmf_mixer_init(&core_mixer);
+    // Bus volumes set before the stream opened (a fresh mixer starts every bus at 1).
+    if (core_bus_volume[BMF_SFX_BUS_SFX] != 1.0f) bmf_mixer_set_bus_gain(&core_mixer, BMF_MIXER_BUS_SFX, core_bus_volume[BMF_SFX_BUS_SFX]);
+    if (core_bus_volume[BMF_SFX_BUS_MUSIC] != 1.0f) bmf_mixer_set_bus_gain(&core_mixer, BMF_MIXER_BUS_MUSIC, core_bus_volume[BMF_SFX_BUS_MUSIC]);
     bmf_audio_desc desc = { core_audio_render, &core_mixer, null_device };
     bmf_platform_audio_open(&desc);
     core.audio_open = 1;
@@ -587,9 +826,11 @@ void bmf_core_draw(f32 alpha) {
     BMF_ASSERT(core.running);
     core.ctx.view_size = core_view_size();
     core.phase = CORE_PHASE_DRAW;
+    core.ctx.present = core.game.present_size ? core.present : 0;
     bmf_zone_begin(BMF_ZONE_DRAW);
     core.game.draw(&core.ctx, core.state, alpha);
     bmf_zone_end(BMF_ZONE_DRAW);
+    core.ctx.present = 0;
 #if BMF_PROTOCOL_ENABLED
     bmf_protocol_after_draw();   // the `phys draw on` overlay
 #endif
@@ -606,7 +847,11 @@ bmf_core_swap_result bmf_core_swap_game(const bmf_game_desc* game, char* error, 
         return BMF_CORE_SWAP_REJECTED;
     }
     b32 keep = game->state_size == core.game.state_size && game->state_layout_hash == core.game.state_layout_hash;
+    b32 keep_present = game->present_size == core.game.present_size &&
+                       bmf_fields_hash(game->present_fields, game->present_field_count) == bmf_fields_hash(core.game.present_fields, core.game.present_field_count);
     core.game = *game;
+    if (keep && !keep_present && !core_present_make()) bmf_panic("core: the presentation block could not be reserved");
+    if (keep && !keep_present) core_present_reset();   // a new block layout: rebuilt from the kept state
     core_set_tick_rate(core_effective_tick_rate(game));
     if (!core_actions_equal(game->actions, game->action_count)) core_actions_install(game->actions, game->action_count);
     core.stats.reloads++;
@@ -789,15 +1034,17 @@ bmf_err bmf_core_display_open(char* error, i32 error_capacity) {
     gpu.window = core.window_open ? bmf_platform_window_native() : 0;
     gpu.surface_width = size.width > 0 ? size.width : 1;
     gpu.surface_height = size.height > 0 ? size.height : 1;
-    gpu.software = core.options.headless;
+    gpu.software = core.options.headless && !core.options.hardware_gpu;   // --hardware-gpu (task 2-06): hardware first, WARP as the fallback
     gpu.vsync = !core.options.headless;
     gpu.debug_layer = BMF_DEBUG;
+    gpu.timing = BMF_PROTOCOL_ENABLED;   // GPU pass times for `profile` (task 2-40): debug and BMF_AGENT builds
     if (bmf_gpu_init(&gpu) != BMF_OK) {
         gpu.backend = BMF_GPU_BACKEND_NULL;
         bmf_gpu_init(&gpu);   // the null backend always starts
     }
     bmf_draw2d_desc draw;
     bmf_memset(&draw, 0, sizeof draw);
+    draw.max_instances = core.game.memory.max_draw_instances;   // 0 = the default (task 2-05)
     bmf_draw2d_init(&draw);
     bmf_tex_gen_atlas_upload();   // the textures generated in init (it ran before the display opened)
     if (core.options.headless) {
@@ -853,6 +1100,47 @@ static void core_pump_events(void) {
     }
 }
 
+// The end of every rendered frame after the game's draw: one pass to the surface (or the headless
+// offscreen target) with the draw2d flush, end of the GPU frame, the frame arena reset, counters.
+static void core_frame_finish(i64 frame_start) {
+    bmf_gpu_pass_desc pass;
+    bmf_memset(&pass, 0, sizeof pass);
+    pass.color = core.options.headless ? core.offscreen : bmf_gpu_surface();
+    pass.color_load = BMF_GPU_LOAD_CLEAR;
+    pass.clear_color = bmf_draw2d_clear_color();   // the game's bmf_draw_set_clear_color, else the default
+    pass.label = "core.frame";
+    bmf_gpu_begin_pass(&pass);
+    bmf_zone_begin(BMF_ZONE_DRAW2D_FLUSH);
+    bmf_draw2d_flush(core.view.width, core.view.height, bmf_gpu_surface_format());
+    bmf_zone_end(BMF_ZONE_DRAW2D_FLUSH);
+    bmf_gpu_end_pass();
+    bmf_zone_begin(BMF_ZONE_GPU_END_FRAME);
+    bmf_gpu_end_frame();
+    bmf_zone_end(BMF_ZONE_GPU_END_FRAME);
+    bmf_arena_reset(&core.memory.frame);
+    core.stats.frames++;
+#if BMF_TOOLS_ENABLED
+    bmf_profile_frame(bmf_platform_time_ns() - frame_start);   // the frame's work, without the sleeps below
+#else
+    (void)frame_start;
+#endif
+}
+
+// `profile N` in control mode (task 2-05): N ticks with a rendered frame after each, so the draw
+// zones are measured as in a replay run.
+i32 bmf_core_step_frames(i32 count) {
+    BMF_ASSERT(core.running && core.display_open && count >= 0);
+    for (i32 i = 0; i < count; i++) {
+        i64 frame_start = bmf_platform_time_ns();
+        bmf_draw2d_begin_frame(&core.memory.frame, core.view);
+        bmf_gpu_begin_frame();
+        core_tick_once();
+        bmf_core_draw(bmf_core_alpha());
+        core_frame_finish(frame_start);
+    }
+    return count;
+}
+
 b32 bmf_core_frame(void) {
     BMF_ASSERT(core.running && core.display_open);
 #if defined(BMF_GAME_LINK_DLL)
@@ -875,6 +1163,10 @@ b32 bmf_core_frame(void) {
         if (core.quit) return 0;
         protocol_running = bmf_protocol_running();
         if (!protocol_running) core.last_frame_ns = 0;   // `run` later starts the clock fresh
+        if (bmf_protocol_profiling()) {   // a spread web `profile N` (task 2-06): its frames only
+            core_pump_events();
+            return !core.quit;
+        }
     }
 #endif
     if (core.suspended || core.view.width <= 0 || core.view.height <= 0) {
@@ -907,27 +1199,7 @@ b32 bmf_core_frame(void) {
     if (core.options.replay_path && !core.options.control && !bmf_replay_playing()) core.quit = 1;   // --replay ends with the recording
 #endif
 
-    bmf_gpu_pass_desc pass;
-    bmf_memset(&pass, 0, sizeof pass);
-    pass.color = core.options.headless ? core.offscreen : bmf_gpu_surface();
-    pass.color_load = BMF_GPU_LOAD_CLEAR;
-    pass.clear_color = bmf_v4_make(0.06f, 0.07f, 0.09f, 1.0f);
-    pass.label = "core.frame";
-    bmf_gpu_begin_pass(&pass);
-    bmf_zone_begin(BMF_ZONE_DRAW2D_FLUSH);
-    bmf_draw2d_flush(core.view.width, core.view.height, bmf_gpu_surface_format());
-    bmf_zone_end(BMF_ZONE_DRAW2D_FLUSH);
-    bmf_gpu_end_pass();
-    bmf_zone_begin(BMF_ZONE_GPU_END_FRAME);
-    bmf_gpu_end_frame();
-    bmf_zone_end(BMF_ZONE_GPU_END_FRAME);
-    bmf_arena_reset(&core.memory.frame);
-    core.stats.frames++;
-#if BMF_TOOLS_ENABLED
-    bmf_profile_frame(bmf_platform_time_ns() - frame_start);   // the frame's work, without the sleeps below
-#else
-    (void)frame_start;
-#endif
+    core_frame_finish(frame_start);
     // An occluded window (covered, locked session) presents nothing and begin_frame does not
     // wait then: sleep instead of spinning. The clock still runs, so ticks keep real time.
     if (!surface_usable && core.window_open) bmf_platform_sleep_ns(16000000);
@@ -969,7 +1241,7 @@ bmf_err bmf_core_capture_begin(i32 width, i32 height) {
     bmf_memset(&pass, 0, sizeof pass);
     pass.color = target;
     pass.color_load = BMF_GPU_LOAD_CLEAR;
-    pass.clear_color = bmf_v4_make(0.06f, 0.07f, 0.09f, 1.0f);
+    pass.clear_color = bmf_draw2d_clear_color();   // the game's bmf_draw_set_clear_color, else the default
     pass.label = "core.capture";
     bmf_gpu_begin_pass(&pass);
     bmf_draw2d_flush(width, height, bmf_gpu_surface_format());
@@ -1027,6 +1299,7 @@ i32 bmf_core_run(const bmf_game_desc* game, const bmf_core_options* options) {
 
 i32 bmf_core_run_begin(const bmf_game_desc* game, const bmf_core_options* options) {
     char error[BMF_CORE_ERROR_MAX];
+    bmf_cpu_init(options->simd_baseline);   // the kernels' path (task 2-50): before any of them runs
     if ((options->control || options->replay_path) && !BMF_PROTOCOL_ENABLED) {
         bmf_core_print_error("not_supported", options->control ? "--control needs a debug build or a release build with BMF_AGENT=1"
                                                                 : "--replay needs a debug build or a release build with BMF_AGENT=1");
@@ -1129,6 +1402,8 @@ i32 bmf_core_run_end(void) {
         bmf_json_key(&w, "event"); bmf_json_string(&w, "profile");
         bmf_json_key(&w, "ticks"); bmf_json_i64(&w, core.stats.ticks);
         bmf_profile_write_report(&w);
+        bmf_profile_gpu_end_window();   // natively waits for the last frames' GPU times; the web reports them as pending
+        bmf_profile_write_gpu(&w);
         bmf_json_object_end(&w);
         core_write_line(&w, profile_line);
     }

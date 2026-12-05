@@ -243,15 +243,81 @@ static void test_texgen_shapes(bmf_test* t) {
     bmf_tex_gen_shape(&image, &big);
     bmf_check(t, texgen_test_pixel(&image, 0, 63)[3] == 255 && texgen_test_pixel(&image, 63, 0)[3] == 0, __FILE__, __LINE__, "clipped circle");
     image = bmf_tex_gen_image(arena, 65, 4, 0);
-    bmf_tex_gradient_desc linear = { BMF_TEX_GRADIENT_LINEAR, { 0.5f, 0.0f }, { 64.5f, 0.0f }, 0x000000FFu, 0xFF8000FFu };
+    bmf_tex_gradient_desc linear = { BMF_TEX_GRADIENT_LINEAR, { 0.5f, 0.0f }, { 64.5f, 0.0f }, 0x000000FFu, 0xFF8000FFu, 0.0f };
     bmf_tex_gen_gradient(&image, &linear);
     bmf_check(t, texgen_test_pixel(&image, 0, 2)[0] == 0 && texgen_test_pixel(&image, 64, 2)[0] == 255 && texgen_test_pixel(&image, 32, 2)[0] == 128 &&
               texgen_test_pixel(&image, 32, 2)[1] == 64, __FILE__, __LINE__, "linear gradient ends and middle");
     image = bmf_tex_gen_image(arena, 64, 64, 0);
-    bmf_tex_gradient_desc radial = { BMF_TEX_GRADIENT_RADIAL, { 32.0f, 32.0f }, { 52.0f, 32.0f }, 0xFFFFFFFFu, 0xFFFFFF00u };
+    bmf_tex_gradient_desc radial = { BMF_TEX_GRADIENT_RADIAL, { 32.0f, 32.0f }, { 52.0f, 32.0f }, 0xFFFFFFFFu, 0xFFFFFF00u, 0.0f };
     bmf_tex_gen_gradient(&image, &radial);
     bmf_check(t, texgen_test_pixel(&image, 31, 31)[3] > 245 && texgen_test_pixel(&image, 42, 31)[3] > 110 && texgen_test_pixel(&image, 42, 31)[3] < 145 &&
               texgen_test_pixel(&image, 0, 0)[3] == 0, __FILE__, __LINE__, "radial gradient: opaque center, half at half the radius, clear beyond");
+}
+
+// ---------------------------------------------------------------- asset.texgen_clip_falloff
+// (2-06) bmf_tex_gen_clip: an opaque gradient clipped to a circle has exactly the alpha a white
+// circle painted alone on a clear image has, with the gradient's colors kept; a half-transparent
+// image keeps its lower alpha inside (min); a soft star clip equals a soft star's alpha. Gradient
+// falloff: 0 and 1 give the same bytes as before (linear), 1.5 puts 0.5^1.5 of the alpha at half
+// the radius (a glow's bright core), 0.5 puts 0.5^0.5 there.
+static void test_texgen_clip_falloff(bmf_test* t) {
+    bmf_arena* arena = texgen_test_arena();
+    char note[400];
+    // Clip to a circle: the alpha plane equals the painted circle's, colors stay the gradient's.
+    bmf_tex_image painted = bmf_tex_gen_image(arena, 64, 64, 0);
+    bmf_tex_shape_desc circle = { .kind = BMF_TEX_SHAPE_CIRCLE, .center = { 30.0f, 33.0f }, .radius = 20.5f, .fill = 0xFFFFFFFFu };
+    bmf_tex_gen_shape(&painted, &circle);
+    bmf_tex_image clipped = bmf_tex_gen_image(arena, 64, 64, 0);
+    bmf_tex_gradient_desc ramp = { .kind = BMF_TEX_GRADIENT_LINEAR, .from = { 0.0f, 0.0f }, .to = { 64.0f, 0.0f }, .from_color = 0x2040C0FFu, .to_color = 0xF0A010FFu };
+    bmf_tex_gen_gradient(&clipped, &ramp);
+    bmf_tex_image reference = bmf_tex_gen_image(arena, 64, 64, 0);
+    bmf_tex_gen_gradient(&reference, &ramp);
+    circle.fill = 0;   // not used by a clip
+    bmf_tex_gen_clip(&clipped, &circle);
+    i32 alpha_errors = 0, color_errors = 0;
+    for (i32 i = 0; i < 64 * 64; i++) {
+        alpha_errors += clipped.pixels[i * 4 + 3] != painted.pixels[i * 4 + 3];
+        for (i32 k = 0; k < 3; k++) color_errors += clipped.pixels[i * 4 + k] != reference.pixels[i * 4 + k];
+    }
+    // A half-transparent image: inside the clip the lower alpha (128) stays, outside 0.
+    bmf_tex_image translucent = bmf_tex_gen_image(arena, 64, 64, 0x80FF4080u);
+    bmf_tex_gen_clip(&translucent, &circle);
+    u8 half_inside = texgen_test_pixel(&translucent, 30, 33)[3], half_outside = texgen_test_pixel(&translucent, 2, 2)[3];
+    i32 min_errors = 0;   // everywhere, edges too: min(128, the circle's alpha), not a product
+    for (i32 i = 0; i < 64 * 64; i++) min_errors += translucent.pixels[i * 4 + 3] != (painted.pixels[i * 4 + 3] < 0x80 ? painted.pixels[i * 4 + 3] : 0x80);
+    // A soft star: the clip's alpha equals the soft star's.
+    bmf_tex_shape_desc star = { .kind = BMF_TEX_SHAPE_STAR, .center = { 32.0f, 32.0f }, .radius = 28.0f, .inner_radius = 12.0f, .points = 5,
+                                .rotation = 0.3f, .fill = 0xFFFFFFFFu, .softness = 3.0f };
+    bmf_tex_image star_painted = bmf_tex_gen_image(arena, 64, 64, 0);
+    bmf_tex_gen_shape(&star_painted, &star);
+    bmf_tex_image star_clipped = bmf_tex_gen_image(arena, 64, 64, 0x102030FFu);
+    bmf_tex_gen_clip(&star_clipped, &star);
+    i32 star_errors = 0;
+    for (i32 i = 0; i < 64 * 64; i++) star_errors += star_clipped.pixels[i * 4 + 3] != star_painted.pixels[i * 4 + 3];
+    // Falloff: pixel (42, 32) is at t = 0.5 exactly (center 42.5 - 32.5 = 10 of a radius of 20).
+    bmf_tex_gradient_desc glow = { .kind = BMF_TEX_GRADIENT_RADIAL, .from = { 32.5f, 32.5f }, .to = { 52.5f, 32.5f }, .from_color = 0xFFFFFFFFu, .to_color = 0xFFFFFF00u };
+    bmf_tex_image linear0 = bmf_tex_gen_image(arena, 64, 64, 0);
+    bmf_tex_gen_gradient(&linear0, &glow);
+    glow.falloff = 1.0f;
+    bmf_tex_image linear1 = bmf_tex_gen_image(arena, 64, 64, 0);
+    bmf_tex_gen_gradient(&linear1, &glow);
+    glow.falloff = 1.5f;
+    bmf_tex_image bright = bmf_tex_gen_image(arena, 64, 64, 0);
+    bmf_tex_gen_gradient(&bright, &glow);
+    glow.falloff = 0.5f;
+    bmf_tex_image wide = bmf_tex_gen_image(arena, 64, 64, 0);
+    bmf_tex_gen_gradient(&wide, &glow);
+    b32 linear_same = bmf_memcmp(linear0.pixels, linear1.pixels, 64 * 64 * 4) == 0;
+    u8 at_half_linear = texgen_test_pixel(&linear0, 42, 32)[3], at_half_core = texgen_test_pixel(&bright, 42, 32)[3], at_half_wide = texgen_test_pixel(&wide, 42, 32)[3];
+    u8 center_core = texgen_test_pixel(&bright, 32, 32)[3], edge_core = texgen_test_pixel(&bright, 32, 0)[3];
+    bmf_fmt_buf(note, (i32)sizeof note, "circle clip: %i alpha and %i color differences; half alpha inside %i, outside %i, %i not the min; soft star: %i alpha differences; "
+                "falloff 0 vs 1 %s; alpha at half the radius: linear %i, 1.5 %i (90), 0.5 %i (180); 1.5 at the center %i, past the edge %i",
+                alpha_errors, color_errors, half_inside, half_outside, min_errors, star_errors, linear_same ? "same" : "differ", at_half_linear, at_half_core, at_half_wide,
+                center_core, edge_core);
+    bmf_check(t, alpha_errors == 0 && color_errors == 0, __FILE__, __LINE__, note);
+    bmf_check(t, half_inside == 0x80 && half_outside == 0 && min_errors == 0 && star_errors == 0, __FILE__, __LINE__, note);
+    bmf_check(t, linear_same && at_half_linear == 128 && at_half_core == 90 && at_half_wide == 180 && center_core > 250 && edge_core == 0, __FILE__, __LINE__, note);
+    bmf_test_note(t, note);
 }
 
 // ---------------------------------------------------------------- the sample atlas (goldens)
@@ -270,17 +336,17 @@ static void texgen_test_sample_atlas(bmf_arena* arena, b32 create_textures) {
     image = bmf_tex_gen_image(arena, 64, 64, 0);
     bmf_tex_noise_desc marble = { BMF_TEX_NOISE_GRADIENT, 2, 3.0f, 5, 2.0f, 0.6f, 1, 0x5A3A22FFu, 0xE8D2B0FFu };
     bmf_tex_gen_noise(&image, &marble);
-    bmf_tex_gradient_desc vignette = { BMF_TEX_GRADIENT_RADIAL, { 32.0f, 32.0f }, { 32.0f, 76.0f }, 0x00000000u, 0x000000C0u };
+    bmf_tex_gradient_desc vignette = { BMF_TEX_GRADIENT_RADIAL, { 32.0f, 32.0f }, { 32.0f, 76.0f }, 0x00000000u, 0x000000C0u, 0.0f };
     bmf_tex_gen_gradient(&image, &vignette);
     bmf_tex_gen_atlas_add(id++, &image);
     // 2: sky strip (linear gradient).
     image = bmf_tex_gen_image(arena, 96, 24, 0);
-    bmf_tex_gradient_desc sky = { BMF_TEX_GRADIENT_LINEAR, { 0.0f, 0.0f }, { 0.0f, 24.0f }, 0x1B2A6BFFu, 0xF7B267FFu };
+    bmf_tex_gradient_desc sky = { BMF_TEX_GRADIENT_LINEAR, { 0.0f, 0.0f }, { 0.0f, 24.0f }, 0x1B2A6BFFu, 0xF7B267FFu, 0.0f };
     bmf_tex_gen_gradient(&image, &sky);
     bmf_tex_gen_atlas_add(id++, &image);
     // 3: glow (radial gradient to transparent).
     image = bmf_tex_gen_image(arena, 48, 48, 0);
-    bmf_tex_gradient_desc glow = { BMF_TEX_GRADIENT_RADIAL, { 24.0f, 24.0f }, { 47.0f, 24.0f }, 0xFFF4C0FFu, 0xFF800000u };
+    bmf_tex_gradient_desc glow = { BMF_TEX_GRADIENT_RADIAL, { 24.0f, 24.0f }, { 47.0f, 24.0f }, 0xFFF4C0FFu, 0xFF800000u, 0.0f };
     bmf_tex_gen_gradient(&image, &glow);
     bmf_tex_gen_atlas_add(id++, &image);
     // 4: coin (circle, outline).

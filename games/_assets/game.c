@@ -6,7 +6,9 @@
 // loader binds it), which the web audio session check uses (task 1B-43), and a procedural coin
 // sound baked in init (bmf_sfx_bind, task 1B-60) 15 ticks later. It draws its two texture assets
 // and two textures generated in init (task 1B-61), scaled up 4x so bilinear filtering reaches the
-// atlas edges: the golden image `tests/sprites` shows them (no neighbour bleeds in).
+// atlas edges: the golden image `tests/sprites` shows them (no neighbour bleeds in). Its music
+// (stored as ADPCM in the pak, task 2-30) is exported natively and on the web by build test's
+// music_codec host check, which compares the decoded samples' hash.
 
 #include "bmf.h"
 #include "assets.h"

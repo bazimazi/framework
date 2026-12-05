@@ -147,6 +147,10 @@ void bmf_protocol_write_event(const char* line, i32 length);
 // 1 while `run` is in effect (free-running in real time), 0 when paused (the start state). O(1).
 b32 bmf_protocol_running(void);
 
+// 1 while a web `profile N` spread over animation frames still has frames to run (task 2-06): the
+// engine renders no frames of its own meanwhile, so the window holds exactly the N. O(1).
+b32 bmf_protocol_profiling(void);
+
 // Tick hook, called by the engine after every tick and its events (core_tick_once). While the
 // protocol is active, input holds count down (a hold that ends is released before the next
 // tick samples input) and watches report changes. O(actions + watches x value size).

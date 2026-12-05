@@ -1,0 +1,70 @@
+# emberdeck: the daily run with --utc-day 20261201: the daily seed and deck, two turns, then
+# Abandon Run in the pause menu; the profile records the day as lost.
+seed 9
+size 640x360
+flags --utc-day 20261201
+step 10
+expect utc_day 20261201
+step 10
+press down 1
+step 2
+expect focus_id 3
+press confirm 1
+step 2
+expect screen 3
+expect run.daily 1
+expect run.day 20261201
+expect run.deck [0,0,0,1,1,1,11,7,4,12]
+step 30
+golden battle
+press right 1
+step 2
+press right 1
+step 2
+press right 1
+step 2
+press confirm 1
+step 2
+press right 1
+step 2
+press confirm 1
+step 2
+press left 1
+step 2
+press left 1
+step 2
+press left 1
+step 2
+press confirm 1
+step 2
+press right 1
+step 2
+press confirm 1
+step 2
+press end_turn 1
+step 2
+expect run.turn 2
+expect screen 3
+press back 1
+step 2
+press down 1
+step 2
+press down 1
+step 2
+press down 1
+step 2
+press confirm 1
+step 2
+expect confirm_kind 4
+press left 1
+step 2
+press confirm 1
+step 2
+expect screen 5
+expect run.result 2
+expect profile.daily_day 20261201
+expect profile.daily_result 2
+step 30
+press confirm 1
+step 2
+step 30

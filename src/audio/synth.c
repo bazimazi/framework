@@ -248,6 +248,6 @@ bmf_mixer_sound bmf_sfx_bake(const bmf_sfx_desc* desc, bmf_arena* arena) {
         samples[n] = (i16)bmf_f32_to_i32(scaled + (scaled >= 0.0f ? 0.5f : -0.5f));
     }
 
-    bmf_mixer_sound sound = { samples, frame_count, 1, BMF_SFX_SAMPLE_RATE };
+    bmf_mixer_sound sound = { samples, frame_count, 1, BMF_SFX_SAMPLE_RATE, 0 };
     return sound;
 }

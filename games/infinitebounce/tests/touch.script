@@ -1,0 +1,54 @@
+# The touch buttons (shell.ts #hold-brake, #tap-dash): shown on auto once a touch pointer was seen
+# (protocol pointers are touch contacts, ids >= 2), at the bottom corners of the touch field. A
+# pointer that goes down on Brake holds the brake until it is released, even when it moves off
+# (the original's pointer capture), and never steers; a tap on Dash dashes on that tick. A second
+# finger steers at the same time. With touch off (F6 cycles auto/on/off) the same place steers.
+# Task 1B-51 stage B.
+seed 3
+size 960x540
+# The game opens on the title: Space plays (the first Play uses the seed).
+press dash 1
+step 1
+step 2
+expect touch_buttons false
+pointer 1 62 252 down
+step 1
+expect touch_seen true
+expect touch_buttons true
+expect pointer_owner[*] [0,2,0,0]
+expect touch_brake true
+expect steer_slot -1
+pointer 0 300 150 down
+step 1
+pointer 0 344 150 move
+step 89
+expect steer_value 1
+expect touch_brake true
+expect stats.braked true
+expect ball.velocity [-5.6023088,122.00001]
+golden brake
+pointer 1 300 252 move
+step 1
+expect pointer_owner[*] [1,2,0,0]
+expect touch_brake true
+expect steer_slot 0
+pointer 1 300 252 up
+step 1
+expect touch_brake false
+pointer 2 578 252 down
+step 1
+expect stats.dashes 1
+expect pointer_owner[*] [1,0,3,0]
+expect ball.velocity [698.6315,164.00002]
+pointer 2 578 252 up
+pointer 0 344 150 up
+step 1
+set touch_mode 2
+step 1
+pointer 1 62 252 down
+step 1
+expect touch_buttons false
+expect pointer_owner[*] [0,1,0,0]
+expect steer_slot 1
+pointer 1 62 252 up
+step 1

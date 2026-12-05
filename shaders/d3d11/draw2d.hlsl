@@ -11,6 +11,9 @@
 // pixels (instances are in pixel space, so no derivatives are needed), which makes the result
 // independent of the rasterizer's derivative precision and reproducible on the CPU (tests).
 // Output: color * texture (SPRITE only; texels premultiplied) * coverage, premultiplied.
+// MSDF (font glyphs, task 2-21): the quad has no padding; the distance is the median of the
+// texture's three channels (0.5 on the outline, larger inside) times the distance range in target
+// pixels, which the instance carries (computed on the CPU from the font size: no derivatives).
 
 cbuffer draw2d_frame : register(b0) {
     float2 target_size;           // pixels
@@ -25,6 +28,7 @@ static const uint KIND_CAPSULE = 2;
 static const uint KIND_TRIANGLE = 3;
 static const uint KIND_SPRITE = 4;
 static const uint KIND_GLYPH = 5;
+static const uint KIND_MSDF = 6;
 
 struct vs_in {
     float2 position : ATTR0;
@@ -38,13 +42,14 @@ struct vs_in {
 
 // shape_a / shape_b per kind (pixels):
 //   RECT, SPRITE  a = (center.x, center.y, cos, sin), b = (half.x, half.y, corner radius, 0)
+//   MSDF          as SPRITE with b.w = the distance range in target pixels
 //   CIRCLE        a = (center.x, center.y, 0, 0),     b = (radius, 0, 0, 0)
 //   CAPSULE/GLYPH a = (a.x, a.y, b.x, b.y),           b = (radius, 0, 0, 0)
 //   TRIANGLE      a = (a.x, a.y, b.x, b.y),           b = (c.x, c.y, 0, 0)
 struct vs_out {
     float4 position : SV_Position;
     float4 color : COLOR0;                              // straight alpha
-    float2 uv : TEXCOORD0;                              // SPRITE only
+    float2 uv : TEXCOORD0;                              // SPRITE and MSDF
     nointerpolation float4 shape_a : TEXCOORD1;
     nointerpolation float4 shape_b : TEXCOORD2;
     nointerpolation float2 stroke_softness : TEXCOORD3;
@@ -56,7 +61,7 @@ vs_out vs_main(vs_in input, uint vertex_id : SV_VertexID) {
     uint kind = input.kind_corner & 0xFFu;
     float stroke = f16tof32(input.stroke_softness & 0xFFFFu);
     float softness = f16tof32(input.stroke_softness >> 16);
-    float pad = 1.0 + softness;
+    float pad = kind == KIND_MSDF ? 0.0 : 1.0 + softness;
     vs_out output;
     output.uv = float2(0.5, 0.5);
     float2 pixel;
@@ -80,7 +85,7 @@ vs_out vs_main(vs_in input, uint vertex_id : SV_VertexID) {
         output.shape_a = float4(input.position, input.extra.xy);
         output.shape_b = float4(input.extra.zw, 0.0, 0.0);
     } else {
-        // RECT, CIRCLE, SPRITE: centered box of `size` plus padding, rotated.
+        // RECT, CIRCLE, SPRITE, MSDF: centered box of `size` plus padding, rotated.
         float2 local = (corner - 0.5) * (input.size + 2.0 * pad);
         float s, c;
         sincos(input.rotation, s, c);
@@ -91,9 +96,10 @@ vs_out vs_main(vs_in input, uint vertex_id : SV_VertexID) {
             output.shape_b = float4(half_size.x, 0.0, 0.0, 0.0);
         } else {
             output.shape_a = float4(input.position, c, s);
-            output.shape_b = float4(half_size, kind == KIND_SPRITE ? 0.0 : f16tof32(input.kind_corner >> 16), 0.0);
+            float corner_field = f16tof32(input.kind_corner >> 16);
+            output.shape_b = float4(half_size, kind == KIND_RECT ? corner_field : 0.0, kind == KIND_MSDF ? corner_field : 0.0);
         }
-        if (kind == KIND_SPRITE) {
+        if (kind == KIND_SPRITE || kind == KIND_MSDF) {
             // uv follows the unpadded rect; the padding extrapolates (clamped by the sampler).
             float2 t = input.size.x > 0.0 && input.size.y > 0.0 ? local / input.size + 0.5 : float2(0.5, 0.5);
             output.uv = lerp(input.extra.xy, input.extra.zw, t);
@@ -138,6 +144,13 @@ float distance_triangle(float2 p, float2 p0, float2 p1, float2 p2) {
 }
 
 float4 ps_main(vs_out input) : SV_Target {
+    if (input.kind == KIND_MSDF) {
+        // Font glyph: median of the three distance channels (0.5 = the outline), scaled to target pixels.
+        float3 field = sprite_texture.SampleLevel(sprite_sampler, input.uv, 0.0).rgb;
+        float median = max(min(field.r, field.g), min(max(field.r, field.g), field.b));
+        float glyph_alpha = input.color.a * saturate((median - 0.5) * input.shape_b.w + 0.5);
+        return float4(input.color.rgb * glyph_alpha, glyph_alpha);
+    }
     float2 p = input.position.xy;   // pixel center, target pixels
     float d;
     if (input.kind == KIND_CIRCLE) {

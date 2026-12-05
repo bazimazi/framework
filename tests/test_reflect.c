@@ -23,22 +23,22 @@ typedef struct reflect_test_state {
 } reflect_test_state;
 
 static const bmf_field REFLECT_TEST_FIELDS[] = {
-    { "score", BMF_T_I32, offsetof(reflect_test_state, score), 1, 0 },
-    { "flags", BMF_T_U32, offsetof(reflect_test_state, flags), 1, 0 },
-    { "big", BMF_T_I64, offsetof(reflect_test_state, big), 1, 0 },
-    { "ubig", BMF_T_U64, offsetof(reflect_test_state, ubig), 1, 0 },
-    { "speed", BMF_T_F32, offsetof(reflect_test_state, speed), 1, 0 },
-    { "pos", BMF_T_V2, offsetof(reflect_test_state, pos), 1, 0 },
-    { "p3", BMF_T_V3, offsetof(reflect_test_state, p3), 1, 0 },
-    { "p4", BMF_T_V4, offsetof(reflect_test_state, p4), 1, 0 },
-    { "alive", BMF_T_B32, offsetof(reflect_test_state, alive), 1, 0 },
-    { "target", BMF_T_HANDLE, offsetof(reflect_test_state, target), 1, 0 },
-    { "lives", BMF_T_U8, offsetof(reflect_test_state, lives), 1, 0 },
-    { "ball.count", BMF_T_I32, offsetof(reflect_test_state, ball_count), 1, 0 },
-    { "rng", BMF_T_RNG, offsetof(reflect_test_state, rng), 1, 0 },
-    { "ball.pos", BMF_T_V2, offsetof(reflect_test_state, ball_pos), 8, "ball.count" },
-    { "ball.hp", BMF_T_I32, offsetof(reflect_test_state, ball_hp), 8, 0 },
-    { "ball.mass", BMF_T_F32, offsetof(reflect_test_state, ball_mass), 4, "ball.count" },
+    { "score", BMF_FIELD_I32, offsetof(reflect_test_state, score), 1, 0 },
+    { "flags", BMF_FIELD_U32, offsetof(reflect_test_state, flags), 1, 0 },
+    { "big", BMF_FIELD_I64, offsetof(reflect_test_state, big), 1, 0 },
+    { "ubig", BMF_FIELD_U64, offsetof(reflect_test_state, ubig), 1, 0 },
+    { "speed", BMF_FIELD_F32, offsetof(reflect_test_state, speed), 1, 0 },
+    { "pos", BMF_FIELD_V2, offsetof(reflect_test_state, pos), 1, 0 },
+    { "p3", BMF_FIELD_V3, offsetof(reflect_test_state, p3), 1, 0 },
+    { "p4", BMF_FIELD_V4, offsetof(reflect_test_state, p4), 1, 0 },
+    { "alive", BMF_FIELD_B32, offsetof(reflect_test_state, alive), 1, 0 },
+    { "target", BMF_FIELD_HANDLE, offsetof(reflect_test_state, target), 1, 0 },
+    { "lives", BMF_FIELD_U8, offsetof(reflect_test_state, lives), 1, 0 },
+    { "ball.count", BMF_FIELD_I32, offsetof(reflect_test_state, ball_count), 1, 0 },
+    { "rng", BMF_FIELD_RNG, offsetof(reflect_test_state, rng), 1, 0 },
+    { "ball.pos", BMF_FIELD_V2, offsetof(reflect_test_state, ball_pos), 8, "ball.count" },
+    { "ball.hp", BMF_FIELD_I32, offsetof(reflect_test_state, ball_hp), 8, 0 },
+    { "ball.mass", BMF_FIELD_F32, offsetof(reflect_test_state, ball_mass), 4, "ball.count" },
 };
 enum { REFLECT_TEST_FIELD_COUNT = (i32)(sizeof REFLECT_TEST_FIELDS / sizeof REFLECT_TEST_FIELDS[0]) };
 
@@ -126,20 +126,20 @@ static void test_reflect_fields_hash(bmf_test* t) {
     bmf_check_eq_i64(t, (i64)sizeof(reflect_test_state), 208, __FILE__, __LINE__, "test state layout");
 
     // Every type: size, alignment, name.
-    const i32 sizes[BMF_T_COUNT] = { 4, 4, 8, 8, 4, 8, 12, 16, 4, 1, 4, 16, (i32)sizeof(bmf_phys_world) };
-    const i32 aligns[BMF_T_COUNT] = { 4, 4, 8, 8, 4, 4, 4, 4, 4, 1, 4, 8, 64 };
-    const char* const names[BMF_T_COUNT] = { "i32", "u32", "i64", "u64", "f32", "v2", "v3", "v4", "b32", "u8", "handle", "rng", "phys" };
-    for (i32 type = 0; type < BMF_T_COUNT; type++) {
+    const i32 sizes[BMF_FIELD_TYPE_COUNT] = { 4, 4, 8, 8, 4, 8, 12, 16, 4, 1, 4, 16, (i32)sizeof(bmf_phys_world) };
+    const i32 aligns[BMF_FIELD_TYPE_COUNT] = { 4, 4, 8, 8, 4, 4, 4, 4, 4, 1, 4, 8, 64 };
+    const char* const names[BMF_FIELD_TYPE_COUNT] = { "i32", "u32", "i64", "u64", "f32", "v2", "v3", "v4", "b32", "u8", "handle", "rng", "phys" };
+    for (i32 type = 0; type < BMF_FIELD_TYPE_COUNT; type++) {
         bmf_check_eq_i64(t, bmf_field_type_size((bmf_field_type)type), sizes[type], __FILE__, __LINE__, names[type]);
         bmf_check_eq_i64(t, bmf_field_type_align((bmf_field_type)type), aligns[type], __FILE__, __LINE__, names[type]);
         bmf_check(t, bmf_cstr_eq(bmf_field_type_name((bmf_field_type)type), names[type]), __FILE__, __LINE__, names[type]);
     }
-    bmf_check_eq_i64(t, bmf_field_type_size(BMF_T_COUNT), 0, __FILE__, __LINE__, "invalid type size");
-    bmf_check_eq_i64(t, bmf_field_type_align(BMF_T_COUNT), 0, __FILE__, __LINE__, "invalid type align");
-    bmf_check(t, bmf_cstr_eq(bmf_field_type_name(BMF_T_COUNT), "?"), __FILE__, __LINE__, "invalid type name");
+    bmf_check_eq_i64(t, bmf_field_type_size(BMF_FIELD_TYPE_COUNT), 0, __FILE__, __LINE__, "invalid type size");
+    bmf_check_eq_i64(t, bmf_field_type_align(BMF_FIELD_TYPE_COUNT), 0, __FILE__, __LINE__, "invalid type align");
+    bmf_check(t, bmf_cstr_eq(bmf_field_type_name(BMF_FIELD_TYPE_COUNT), "?"), __FILE__, __LINE__, "invalid type name");
 
     // RNG needs 8-byte alignment.
-    static const bmf_field rng_misaligned[] = { { "rng", BMF_T_RNG, 4, 1, 0 } };
+    static const bmf_field rng_misaligned[] = { { "rng", BMF_FIELD_RNG, 4, 1, 0 } };
     bmf_check_eq_i64(t, bmf_reflect_check_fields(rng_misaligned, 1, 64, error, (i32)sizeof error), BMF_ERR_INVALID, __FILE__, __LINE__, "rng at offset 4");
     bmf_check(t, core_test_contains(error, "field 0 \"rng\": offset 4 is not a multiple of 8"), __FILE__, __LINE__, error);
 
@@ -155,7 +155,7 @@ static void test_reflect_fields_hash(bmf_test* t) {
         for (i32 f = 0; f < REFLECT_TEST_FIELD_COUNT; f++) changed[f] = REFLECT_TEST_FIELDS[f];
         const char* what = "";
         if (variant == 0) { changed[3].name = "ubiG"; what = "name"; }
-        if (variant == 1) { changed[1].type = BMF_T_I32; what = "type"; }
+        if (variant == 1) { changed[1].type = BMF_FIELD_I32; what = "type"; }
         if (variant == 2) { changed[14].offset += 4; what = "offset"; }
         if (variant == 3) { changed[14].count = 7; what = "count"; }
         if (variant == 4) { changed[0] = REFLECT_TEST_FIELDS[1]; changed[1] = REFLECT_TEST_FIELDS[0]; what = "order"; }
@@ -164,8 +164,8 @@ static void test_reflect_fields_hash(bmf_test* t) {
         bmf_check(t, variant == 5 ? other == hash : other != hash, __FILE__, __LINE__, what);
     }
     // Name boundaries are part of the hash: "ab" + "c" differs from "a" + "bc".
-    bmf_field split_a[2] = { { "ab", BMF_T_I32, 0, 1, 0 }, { "c", BMF_T_I32, 4, 1, 0 } };
-    bmf_field split_b[2] = { { "a", BMF_T_I32, 0, 1, 0 }, { "bc", BMF_T_I32, 4, 1, 0 } };
+    bmf_field split_a[2] = { { "ab", BMF_FIELD_I32, 0, 1, 0 }, { "c", BMF_FIELD_I32, 4, 1, 0 } };
+    bmf_field split_b[2] = { { "a", BMF_FIELD_I32, 0, 1, 0 }, { "bc", BMF_FIELD_I32, 4, 1, 0 } };
     bmf_check(t, bmf_fields_hash(split_a, 2) != bmf_fields_hash(split_b, 2), __FILE__, __LINE__, "name boundaries");
 }
 
@@ -426,4 +426,76 @@ static void test_reflect_core(bmf_test* t) {
     reflect_test_set(t, &r, "value", "1234", BMF_REFLECT_OK, 0, __LINE__);
     bmf_check_eq_i64(t, ((core_test_state*)bmf_core_state())->value, 1234, __FILE__, __LINE__, "set writes the running game's state");
     bmf_core_stop();
+}
+
+// ---------------------------------------------------------------- arrays of structs (task 2-05)
+typedef struct reflect_test_enemy {
+    i32 hp;
+    u8 kind;
+    bmf_v2 pos;
+} reflect_test_enemy;
+
+typedef struct reflect_test_strided_state {
+    i32 enemy_count;
+    reflect_test_enemy enemy[3];
+} reflect_test_strided_state;
+
+static const bmf_field REFLECT_TEST_STRIDED_FIELDS[] = {
+    { "enemy.count", BMF_FIELD_I32, offsetof(reflect_test_strided_state, enemy_count), 1, 0 },
+    { "enemy.hp", BMF_FIELD_I32 + BMF_FIELD_STRIDE * sizeof(reflect_test_enemy), offsetof(reflect_test_strided_state, enemy[0].hp), 3, "enemy.count" },
+    { "enemy.kind", BMF_FIELD_U8 + BMF_FIELD_STRIDE * sizeof(reflect_test_enemy), offsetof(reflect_test_strided_state, enemy[0].kind), 3, 0 },
+    { "enemy.pos", BMF_FIELD_V2 + BMF_FIELD_STRIDE * sizeof(reflect_test_enemy), offsetof(reflect_test_strided_state, enemy[0].pos), 3, 0 },
+};
+
+// A member of each struct in an array: get, get [i], get [*], dump, set, the live count, the
+// NaN scan, validation of strides, and the layout hash (a stride changes it; packed tables keep
+// theirs, since the type value of a packed field is unchanged).
+static void test_reflect_strided(bmf_test* t) {
+    static reflect_test_strided_state s;
+    bmf_memset(&s, 0, sizeof s);
+    s.enemy_count = 2;
+    for (i32 i = 0; i < 3; i++) {
+        s.enemy[i].hp = 10 * (i + 1);
+        s.enemy[i].kind = (u8)(i + 5);
+        s.enemy[i].pos = bmf_v2_make((f32)i, 0.5f);
+    }
+    char error[256];
+    bmf_check_eq_i64(t, bmf_reflect_check_fields(REFLECT_TEST_STRIDED_FIELDS, 4, (i32)sizeof s, error, (i32)sizeof error), BMF_OK, __FILE__, __LINE__, error);
+    bmf_reflect r = { REFLECT_TEST_STRIDED_FIELDS, 4, (u8*)&s, (i32)sizeof s, 0 };
+    reflect_test_get(t, &r, "enemy.hp", "[10,20]", __LINE__);                   // live count 2
+    reflect_test_get(t, &r, "enemy.kind[*]", "[5,6,7]", __LINE__);
+    reflect_test_get(t, &r, "enemy.pos[2]", "[2,0.5]", __LINE__);
+    reflect_test_get_error(t, &r, "enemy.hp[2]", BMF_REFLECT_INDEX_OUT_OF_RANGE, "live count 2", __LINE__);
+    reflect_test_set(t, &r, "enemy.kind[1]", "200", BMF_REFLECT_OK, 0, __LINE__);
+    reflect_test_set(t, &r, "enemy.pos[0]", "3 4", BMF_REFLECT_OK, 0, __LINE__);
+    bmf_check(t, s.enemy[1].kind == 200 && s.enemy[1].hp == 20 && s.enemy[0].pos.x == 3.0f && s.enemy[0].pos.y == 4.0f && s.enemy[0].kind == 5,
+              __FILE__, __LINE__, "set writes the one member of the one element");
+    char buf[512];
+    bmf_json_writer w;
+    bmf_json_init(&w, buf, (i32)sizeof buf);
+    bmf_reflect_dump(&r, bmf_str_from_cstr("enemy.k"), &w);
+    bmf_check(t, bmf_cstr_eq(buf, "{\"enemy.kind\":[5,200,7]}"), __FILE__, __LINE__, buf);
+    bmf_reflect_target target = { 1, 1 };
+    i32 offset = 0, size = 0;
+    bmf_reflect_target_bytes(&r, target, &offset, &size);
+    bmf_check(t, offset == (i32)offsetof(reflect_test_strided_state, enemy[1].hp) && size == 4, __FILE__, __LINE__, "bytes of enemy.hp[1]");
+    char path[64];
+    s.enemy[2].pos.y = bmf_f32_from_bits(0x7FC00000u);
+    bmf_check(t, bmf_reflect_find_nonfinite(&r, path, (i32)sizeof path) && bmf_cstr_eq(path, "enemy.pos[2]"), __FILE__, __LINE__, "NaN found in element 2");
+
+    // Validation: a stride below the member size, a misaligned stride, the last element past the end.
+    bmf_field bad = { "enemy.pos", BMF_FIELD_V2 + BMF_FIELD_STRIDE * 4, offsetof(reflect_test_strided_state, enemy[0].pos), 3, 0 };
+    bmf_check(t, bmf_reflect_check_fields(&bad, 1, (i32)sizeof s, error, (i32)sizeof error) == BMF_ERR_INVALID && core_test_contains(error, "stride 4"),
+              __FILE__, __LINE__, error);
+    bad.type = (bmf_field_type)(BMF_FIELD_V2 + BMF_FIELD_STRIDE * 10);
+    bmf_check(t, bmf_reflect_check_fields(&bad, 1, (i32)sizeof s, error, (i32)sizeof error) == BMF_ERR_INVALID && core_test_contains(error, "multiple of 4"),
+              __FILE__, __LINE__, error);
+    bad.type = (bmf_field_type)(BMF_FIELD_V2 + BMF_FIELD_STRIDE * 16);
+    bad.count = 4;
+    bmf_check(t, bmf_reflect_check_fields(&bad, 1, (i32)sizeof s, error, (i32)sizeof error) == BMF_ERR_INVALID && core_test_contains(error, "outside the state block"),
+              __FILE__, __LINE__, error);
+    bmf_check_eq_i64(t, bmf_field_type_size(REFLECT_TEST_STRIDED_FIELDS[3].type), 8, __FILE__, __LINE__, "the size ignores the stride");
+    bmf_field packed = REFLECT_TEST_STRIDED_FIELDS[1];
+    packed.type = BMF_FIELD_I32;
+    bmf_check(t, bmf_fields_hash(&packed, 1) != bmf_fields_hash(&REFLECT_TEST_STRIDED_FIELDS[1], 1), __FILE__, __LINE__, "the stride is part of the layout hash");
 }

@@ -181,30 +181,27 @@ static phys_toi_motion phys_toi_motion_of(const bmf_phys_world* w, i32 b, const 
     return m;
 }
 
-void phys_continuous(bmf_phys_world* w, const bmf_v2* start_centers, const bmf_rot* start_rotations, f32 dt, bmf_arena* arena) {
-    f32* fractions = (f32*)bmf_arena_push(arena, (i64)w->max_bodies * (i64)sizeof(f32));
-    const bmf_pool_slot* body_slots = phys_body_slots(w);
+void phys_continuous(bmf_phys_world* w, const i32* moving, i32 moving_count, const bmf_v2* start_centers, const bmf_rot* start_rotations, f32 dt,
+                     bmf_arena* arena) {
+    f32* fractions = (f32*)bmf_arena_push(arena, (i64)w->max_bodies * (i64)sizeof(f32));   // set and read for moving bodies only
     const bmf_pool_slot* shape_slots = phys_shape_slots(w);
-    // The static shapes (dense order) with their boxes, packed for the swept-box tests.
-    i32* statics = (i32*)bmf_arena_push(arena, (i64)(w->shapes.live_count + 1) * (i64)sizeof(i32));
-    bmf_aabb* static_boxes = (bmf_aabb*)bmf_arena_push(arena, (i64)(w->shapes.live_count + 1) * (i64)sizeof(bmf_aabb));
-    i32 static_count = 0;
-    for (i32 i = 0; i < w->shapes.live_count; i++) {
-        i32 shape = bmf_pool_dense_slot(shape_slots, i);
-        if ((phys_body_flags(w)[phys_shape_bodies(w)[shape]] & BODY_TYPE_MASK) != BMF_PHYS_STATIC || (phys_shape_flags(w)[shape] & SHAPE_SENSOR)) continue;
-        statics[static_count] = shape;
-        static_boxes[static_count] = phys_aabbs(w)[shape];
-        static_count++;
-    }
-    for (i32 pass = 0; pass < 2; pass++) {
-        for (i32 i = 0; i < w->bodies.live_count; i++) fractions[bmf_pool_dense_slot(body_slots, i)] = 1.0f;
+    // The static shapes (dense order) with their boxes, packed for the swept-box tests; gathered
+    // when the first fast body needs them (most steps have none).
+    i32* statics = 0;
+    bmf_aabb* static_boxes = 0;
+    i32 static_count = -1;   // not gathered yet
+    // Pass 2 only matters with an awake bullet.
+    b32 any_bullet = 0;
+    for (i32 i = 0; i < moving_count; i++) any_bullet |= (phys_body_flags(w)[moving[i]] & (BODY_TYPE_MASK | BODY_BULLET)) == (BMF_PHYS_BODY_DYNAMIC | BODY_BULLET);
+    for (i32 pass = 0; pass < (any_bullet ? 2 : 1); pass++) {
+        for (i32 i = 0; i < moving_count; i++) fractions[moving[i]] = 1.0f;
         b32 any = 0;
         if (pass == 0) {
             // Dynamic bodies against the static shapes their actual motion reaches (a body deflected
             // within the step still finds the wall it is now heading for).
-            for (i32 i = 0; i < w->bodies.live_count && static_count > 0; i++) {
-                i32 b = bmf_pool_dense_slot(body_slots, i);
-                if ((phys_body_flags(w)[b] & (BODY_TYPE_MASK | BODY_ASLEEP)) != BMF_PHYS_DYNAMIC) continue;   // awake dynamic
+            for (i32 i = 0; i < moving_count && static_count != 0; i++) {
+                i32 b = moving[i];
+                if ((phys_body_flags(w)[b] & (BODY_TYPE_MASK | BODY_ASLEEP)) != BMF_PHYS_BODY_DYNAMIC) continue;   // awake dynamic
                 // Cheap reject first (most bodies are slow): the travel from the center's motion and the
                 // end angular velocity, without the turn's atan2 or a proxy.
                 f32 linear = bmf_v2_length(bmf_v2_sub(phys_centers(w)[b], start_centers[b]));
@@ -220,6 +217,20 @@ void phys_continuous(bmf_phys_world* w, const bmf_v2* start_centers, const bmf_r
                     if (!have_motion) {
                         m = phys_toi_motion_of(w, b, start_centers, start_rotations, dt);
                         have_motion = 1;
+                    }
+                    if (static_count < 0) {
+                        statics = (i32*)bmf_arena_push(arena, (i64)(w->shapes.live_count + 1) * (i64)sizeof(i32));
+                        static_boxes = (bmf_aabb*)bmf_arena_push(arena, (i64)(w->shapes.live_count + 1) * (i64)sizeof(bmf_aabb));
+                        static_count = 0;
+                        for (i32 k = 0; k < w->shapes.live_count; k++) {
+                            i32 static_shape = bmf_pool_dense_slot(shape_slots, k);
+                            if ((phys_body_flags(w)[phys_shape_bodies(w)[static_shape]] & BODY_TYPE_MASK) != BMF_PHYS_BODY_STATIC ||
+                                (phys_shape_flags(w)[static_shape] & SHAPE_SENSOR))
+                                continue;
+                            statics[static_count] = static_shape;
+                            static_boxes[static_count] = phys_aabbs(w)[static_shape];
+                            static_count++;
+                        }
                     }
                     f32 reach = phys_toi_reach(g, m.local_center);   // largest distance of the surface from the center of mass
                     if (bmf_v2_length(m.delta) + bmf_fabsf(m.turn) * reach <= half_extent) continue;   // slow for this shape
@@ -248,8 +259,8 @@ void phys_continuous(bmf_phys_world* w, const bmf_v2* start_centers, const bmf_r
                     i32 fast_shape = side == 0 ? c->shape_a : c->shape_b, other_shape = side == 0 ? c->shape_b : c->shape_a;
                     i32 fast_body = phys_shape_bodies(w)[fast_shape], other_body = phys_shape_bodies(w)[other_shape];
                     u32 fast_flags = phys_body_flags(w)[fast_body], other_flags = phys_body_flags(w)[other_body];
-                    if ((fast_flags & (BODY_TYPE_MASK | BODY_ASLEEP)) != BMF_PHYS_DYNAMIC || !(fast_flags & BODY_BULLET)) continue;
-                    if ((other_flags & BODY_TYPE_MASK) == BMF_PHYS_STATIC || (other_flags & BODY_BULLET)) continue;
+                    if ((fast_flags & (BODY_TYPE_MASK | BODY_ASLEEP)) != BMF_PHYS_BODY_DYNAMIC || !(fast_flags & BODY_BULLET)) continue;
+                    if ((other_flags & BODY_TYPE_MASK) == BMF_PHYS_BODY_STATIC || (other_flags & BODY_BULLET)) continue;
                     phys_toi_motion m = phys_toi_motion_of(w, fast_body, start_centers, start_rotations, dt);
                     f32 fraction = phys_toi_fraction(w, fast_shape, other_shape, &m);
                     if (fraction < fractions[fast_body]) {
@@ -260,8 +271,8 @@ void phys_continuous(bmf_phys_world* w, const bmf_v2* start_centers, const bmf_r
             }
         }
         if (!any) continue;
-        for (i32 i = 0; i < w->bodies.live_count; i++) {
-            i32 b = bmf_pool_dense_slot(body_slots, i);
+        for (i32 i = 0; i < moving_count; i++) {
+            i32 b = moving[i];
             if (fractions[b] >= 1.0f) continue;
             phys_toi_motion m = phys_toi_motion_of(w, b, start_centers, start_rotations, dt);   // back to the hit pose
             phys_centers(w)[b] = bmf_v2_add(m.start, bmf_v2_scale(m.delta, fractions[b]));

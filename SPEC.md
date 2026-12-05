@@ -68,7 +68,7 @@ Rationale: C has the most training data and the simplest semantics, so agent err
 - Debug adds `-O0 -g -DBMF_DEBUG=1`, plus `-fsanitize=undefined -fsanitize-trap=undefined` on native targets (trap mode needs no runtime library; a trap is an illegal-instruction crash handled by the crash handler).
 - Sanitize (win64 only, never shipped) adds `-O0 -g -DBMF_DEBUG=1 -DBMF_SANITIZE=1 -fsanitize=address,undefined -fsanitize-trap=undefined`. It links the dynamic CRT, enters through the CRT `main`, and copies the ASan DLL next to the exe. Under `BMF_SANITIZE` the runtime does not define its own `memcpy`/`memset`/`memmove`/`memcmp`, `_fltused` or `__chkstk`, and arenas and pools poison and unpoison their memory for ASan. ASan cannot run without CRT startup (spike P0-05).
 - Release adds `-O2 -DBMF_DEBUG=0 -flto` (on win64 also the linker flag `/include:_fltused`, which LTO would otherwise drop).
-- x64 baseline is `-march=x86-64-v2` (SSE4.2). AVX2 MAY be added later through runtime dispatch for hot kernels only.
+- x64 baseline is `-march=x86-64-v2` (SSE4.2). AVX2 MAY be added later through runtime dispatch for hot kernels only. (Implemented by task 2-50: `src/base/base_cpu.h` picks the path once at startup from CPUID and XGETBV; each dispatched kernel keeps its baseline twin, tested bit-identical to it; `--simd baseline` forces the baseline path.)
 - wasm adds `--target=wasm32 -msimd128 -mbulk-memory -mnontrapping-fptoint`.
 - Banned in every configuration: `-mrelaxed-simd`, `-ffast-math` and every one of its sub-flags (`-ffinite-math-only`, `-fno-honor-nans`, `-fno-honor-infinities`, `-fassociative-math`, `-freciprocal-math`, `-fno-signed-zeros`, `-fapprox-func`, `-funsafe-math-optimizations`), and any `-ffp-contract` value other than `off`. `build.c` rejects them.
 - `-fno-math-errno` is mandatory because the MSVC target defaults to `-fmath-errno`, which lets clang call a libm `sqrtf` instead of emitting the instruction.
@@ -110,7 +110,7 @@ _framework/
     d3d11/*.hlsl       compiled at BUILD time to bytecode headers
     webgpu/*.wgsl      embedded as strings
   tools/
-    bake/              asset baker: PNG, WAV, (later TTF) to pak
+    bake/              asset baker: PNG, WAV, TTF to pak
     serve/             dev HTTP + WebSocket server for web builds (§12.4)
     test/              test runner
   games/
@@ -165,7 +165,7 @@ typedef struct { const u8* ptr; i32 len; } bmf_str;   // never NUL-terminated by
 - `frame`: reset every rendered frame.
 - `scratch[2]`: temporary use, with two arenas to allow nested scratch.
 
-**D-39** Each game declares its arena budget in `bmf_game_desc.memory` (`level`, `frame` and `scratch` sizes; `game_state` is `state_size`). Zero fields take engine defaults. Reason: wasm linear memory must be sized at build time, and the budget makes memory use explicit and testable.
+**D-39** Each game declares its arena budget in `bmf_game_desc.memory` (`level`, `frame` and `scratch` sizes; `game_state` is `state_size`). Zero fields take engine defaults, the same on every target: permanent 8 MiB, level 16 MiB, frame 12 MiB (draw2d takes up to about 8 MiB of it at its default capacity of 65 536 instances; `memory.max_draw_instances` lowers it, task 2-05), scratch 4 MiB each (amended 2026-12-01 from 64/64/32/16 MiB: on the web every reserved byte below the highest commit is real memory, and every Phase 1 game used under 4 MB). Reason: wasm linear memory must be sized at build time, and the budget makes memory use explicit and testable.
 
 Rules:
 - Arena allocations are 16-byte aligned by default. Hot SoA arrays are 64-byte (cache line) aligned.
@@ -205,7 +205,7 @@ Rules for simulation code (anything reachable from `tick`):
 5. No iteration order that depends on addresses or hash-table layout. Iterate dense arrays in index order. Physics sorts contact pairs by `(min_id, max_id)`.
 6. Parallel jobs in simulation MUST write to disjoint, pre-partitioned outputs that are merged in a fixed order. The result MUST NOT depend on thread count or scheduling.
 7. SIMD and scalar paths of the same function MUST produce identical bits, or the simulation uses only one of them on all targets.
-8. Simulation never reads audio, render or platform state, except the `bmf_input` given to `tick`.
+8. Simulation never reads audio, render or platform state, except the `bmf_input` given to `tick`. That input includes the view size when it was sampled (`bmf_input.view_width/height`, logical pixels, recorded with the input; task 2-03), so tick may lay out window-anchored controls; `bmf_ctx.view_size` is presentation state and draw-only.
 9. No x87, no FMA (contracted or explicit), and no approximate reciprocal instructions (`rcpps`, `rsqrtps`, NEON `frecpe`/`frsqrte`). Their results differ between CPU vendors. Use real `/` and `sqrt`.
 10. Denormals are preserved on every thread: FTZ/DAZ is off. The platform layer sets MXCSR (x64) and FPCR (arm64) explicitly at every thread start. Rounding mode is round-to-nearest-even.
 11. NaN and Inf MUST NOT exist in the state block. wasm NaN bit patterns are nondeterministic. In debug builds, the state hash pass asserts on any NaN/Inf found in reflected `f32` fields.
@@ -276,10 +276,10 @@ gpu.present()
 **D-22** Games declare a field table that maps names to offsets. The debug protocol uses it for `get`/`set`/`watch`/`dump`:
 ```c
 static const bmf_field fields[] = {
-    { "player.pos",  BMF_T_V2,  offsetof(game_state, player_pos), 1, 0 },
-    { "ball.pos",    BMF_T_V2,  offsetof(game_state, ball_pos), MAX_BALLS, "ball.count" },
-    { "ball.count",  BMF_T_I32, offsetof(game_state, ball_count), 1, 0 },
-    { "score",       BMF_T_I32, offsetof(game_state, score), 1, 0 },
+    { "player.pos",  BMF_FIELD_V2,  offsetof(game_state, player_pos), 1, 0 },
+    { "ball.pos",    BMF_FIELD_V2,  offsetof(game_state, ball_pos), MAX_BALLS, "ball.count" },
+    { "ball.count",  BMF_FIELD_I32, offsetof(game_state, ball_count), 1, 0 },
+    { "score",       BMF_FIELD_I32, offsetof(game_state, score), 1, 0 },
 };
 ```
 - The fifth column is the name of the field holding the live element count of an array field (or 0).
@@ -328,7 +328,7 @@ Contract every platform implements. These are internal functions, not in `bmf.h`
 ```c
 static const bmf_action actions[] = {
     { "jump",  BMF_ACTION_BUTTON, { BMF_KEY_SPACE, BMF_PAD_A } },
-    { "move",  BMF_ACTION_AXIS2,  { BMF_KEYS_WASD, BMF_PAD_LSTICK } },
+    { "move",  BMF_ACTION_AXIS2,  { BMF_KEYS_WASD, BMF_PAD_LEFT_STICK } },
     { "aim",   BMF_ACTION_POINTER },
 };
 ```
@@ -373,8 +373,9 @@ Requests are one line of space-separated tokens (easy for agents to write). Resp
 | `run` / `pause` | free-run in real time / stop |
 | `press ACTION [TICKS]` | hold a button action for TICKS (default 1) starting at the next tick |
 | `axis ACTION X Y [TICKS]` | set an axis action |
-| `pointer I X Y down\|up\|move [world\|screen]` | inject pointer |
+| `pointer I X Y down\|up\|move [world\|screen] [touch\|mouse\|mouse_right]` | inject a pointer contact, or drive the mouse (pointer 0) |
 | `key NAME down\|up` | raw key (tests bindings) |
+| `wheel DX DY` | mouse wheel notches (+y away from the user; whole notches press `BMF_MOUSE_WHEEL_*` bindings) |
 | `get PATH` | `{"ok":1,"path":"ball.pos[3]","value":[1.5,2.0]}` |
 | `set PATH VALUE...` | write a reflected field |
 | `expect PATH VALUE` | fail (`expect_failed`, with field, expected and actual value) unless `get PATH` prints exactly VALUE; recordings keep it and `--verify` checks it |
@@ -382,12 +383,15 @@ Requests are one line of space-separated tokens (easy for agents to write). Resp
 | `watch PATH` / `unwatch PATH` | emit `{"event":"watch",...}` each tick when the value changes |
 | `hash` | `{"ok":1,"tick":T,"hash":"16 hex"}`: state-block hash |
 | `snap save NAME` / `snap load NAME` | in-memory snapshot and restore of the state block plus tick index |
+| `restart` | init again on a zeroed state with the run's seed and flags (a `--save` file is read again; the level arena is reset), the tick count goes on; recorded as a whole-state restart record, so replays play it without init or the save file (task 2-06) |
 | `shot PATH.png [W H]` | render the current state, write PNG (own encoder, stored deflate) |
 | `record start PATH` / `record stop` | write replay |
 | `replay PATH` | load replay. Following `step`s consume its inputs |
-| `profile N` | run N ticks, return per-zone stats (§11.3) |
+| `profile N` | run N ticks with a rendered frame after each, return per-zone stats (§11.3) |
 | `mem` | arena usage and high-water marks |
-| `audio` | audio stream and mixer state: mode, device rate, period, frames rendered, underruns, voices, plays, steals, drops, silent sfx events |
+| `audio` | audio stream and mixer state: mode, device rate, period, frames rendered, underruns, voices, plays, steals, drops, music blocks decoded, silent sfx events |
+| `audio export ID PATH` | write the sound under ID (asset or bound) as a 16-bit PCM WAV file (task 2-05); music is decoded first, and the response names the codec (`pcm16` or `adpcm4`) and the `pcm_hash` of the samples (task 2-30) |
+| `audio preset NAME` | the field values of a `bmf_sfx_preset` (2-10 friction) |
 | `phys query ray X Y DX DY [FIELD]`, `phys query point X Y [FIELD]`, `phys query aabb MINX MINY MAXX MAXY [FIELD]` | ray, point and AABB queries for test assertions (on the first physics field unless FIELD names one) |
 | `phys draw on [FIELD]`, `phys draw off` | the physics debug overlay (bmf_phys_debug_draw) on layer 255 with the camera the game left on layer 0 |
 | `log [LEVEL]` | drain the log ring buffer as a JSON array |
@@ -400,7 +404,7 @@ Errors are reported as `{"ok":0,"error":"unknown_path","detail":"no field 'bal.p
 - Zones are a static enum (`BMF_ZONE_PHYS_BROADPHASE`, ...). Games may append their own: `bmf_zone_begin(id)` / `bmf_zone_end(id)` are `static inline` no-ops when off.
 - Timer: `rdtsc` on x64, `performance.now` on web. Per-tick ring buffer of 1024 ticks.
 - `profile` output per zone: `calls`, `mean_us`, `p50_us`, `p99_us`, `max_us`. Plus `frame_ms` stats, `draw_calls`, `instances`, `bodies`, `contacts`.
-- GPU timestamp queries: Phase 2.
+- GPU pass times (task 2-40): timestamp queries per render pass (D3D11 timestamp queries in a disjoint query per frame; WebGPU `timestamp-query` where the adapter has it), read without waiting from a ring of 64 frames (usually 1 to 3 frames late; a frame whose slot is still in flight is not timed). The report adds `"gpu":{"status":"ok","backend","adapter","software","frames","dropped","invalid","pending","passes":{"<pass label>":{calls, mean_us, p50_us, p99_us, max_us}}}` or `{"status":"unavailable","reason":...}` (null backend, no feature). Debug and `BMF_AGENT` builds only.
 
 ### 11.4 Replays and crash dumps
 - Replay file `.bmfr`: header (magic, version, build id, game name, seed, tick_rate, state_layout_hash), then one `bmf_input` per tick (delta + RLE compressed with own codec), with state writes and field expectations (`expect`) between ticks, then optional `(tick, hash)` checkpoints.
@@ -431,7 +435,7 @@ Errors are reported as `{"ok":0,"error":"unknown_path","detail":"no field 'bal.p
 - Each submit records a `u64` sort key: layer(8) | pipeline(4) | texture(12) | depth/order(24) | seq(16). One radix sort per frame. Consecutive instances with equal state merge into one instanced draw.
 - Instance data is written into one persistently mapped ring buffer per frame (D3D11: `MAP_WRITE_NO_OVERWRITE`, WebGPU: `writeBuffer` of one contiguous range).
 - Cameras: a world camera (y-up meters) and a screen camera (y-down pixels). Cameras form a stack per layer.
-- Built-in font: a **stroke font** where glyphs are line segments rendered as capsule SDF instances, covering ASCII 32–126. It is authored in code, needs no asset files and is resolution independent. TTF to MSDF atlas via the baker comes in Phase 2.
+- Built-in font: a **stroke font** where glyphs are line segments rendered as capsule SDF instances, covering ASCII 32–126. It is authored in code, needs no asset files and is resolution independent. Fonts from TTF files (Phase 2, tasks 2-20 and 2-21): the baker turns `assets/font/*.ttf` into multi-channel signed distance field (MSDF) glyphs in atlas pages, drawn as one MSDF instance per glyph (`bmf_draw_text_font`; median of three channels, antialiased from the distance range in target pixels), with kerning, UTF-8 and the stroke font's alignment and wrapping rules.
 - Procedural textures: `bmf_tex_gen_*` (noise, gradients, SDF shape rasterization into an atlas) at load time, plus a runtime atlas packer (skyline).
 
 ### 12.3 Performance targets (reference: 4-core x86-64-v2 desktop; mid-range 2023 Android phone in Chrome)
@@ -478,15 +482,15 @@ It is written from scratch, including SHA-1 and base64 for the WebSocket handsha
 ### 14.2 Audio (`src/audio/`)
 - Mixer: f32 stereo 48 kHz, fixed voice count (default 64), per-voice gain/pan/pitch, linear-interpolation resampler, and buses (master/music/sfx) with a smoothed gain.
 - **Procedural synth**, the first-class sound source for agents: a `bmf_sfx_desc` POD (oscillator waveform, ADSR, pitch slide, vibrato, noise, a simple low-pass/high-pass filter, duty, repeat). Agents author sounds as data in code. `bmf_sfx_bind(cx, id, &desc)` (in init) renders it to a sample buffer on the level arena at load time and binds it to a sound id for `bmf_sfx_play`; `bmf_sfx_preset` gives starting points.
-- Sampled audio: 16-bit PCM from the pak. Streaming music: Phase 2 (own simple ADPCM-style codec; no Vorbis/MP3 decoders).
+- Sampled audio: sound effects are 16-bit PCM from the pak. Music is our own 4-bit ADPCM codec (task 2-30; no Vorbis/MP3 decoders): blocks of 256 frames that decode independently with integer arithmetic only (bit-identical on every target), encoded by the baker and decoded by the mixer one block at a time per playing voice, so music never exists as whole-track PCM in memory (3.88x smaller than PCM16).
 - Backends: WASAPI shared mode, event-driven, ~10 ms period. Web: AudioWorklet fed by `postMessage` chunks (~40 ms latency), upgraded to a SharedArrayBuffer ring when `crossOriginIsolated`.
 
 ### 14.3 Assets (`src/asset/`, `tools/bake/`)
 - The baker reads `games/<g>/assets/` and writes `game.pak` plus `out/gen/<g>/assets.h`.
-- `assets.h` contains an enum of asset IDs, such as `BMF_ASSET_TEX_PLAYER`. A typo in an asset name is a **compile error**, not a runtime failure. Games draw texture assets with `bmf_draw_sprite(layer, id, center, size, rotation, tint)`; textures generated in init (`bmf_tex_gen_*`, ids from `BMF_TEX_GEN_ID_BASE`) draw the same way.
-- Pak format: header, table of contents (id, type, offset, size, params), and 64-byte-aligned blobs in final GPU/mixer-ready format (RGBA8 textures pre-packed into atlases with premultiplied alpha, PCM16 audio). The runtime does no decoding or parsing beyond the table of contents.
+- `assets.h` contains an enum of asset IDs, such as `BMF_ASSET_TEX_PLAYER`. A typo in an asset name is a **compile error**, not a runtime failure. Games draw texture assets with `bmf_draw_sprite(layer, id, center, size, rotation, tint)`; textures generated in init (`bmf_tex_gen_*`, ids from `BMF_TEX_GEN_ID_BASE`) draw the same way. Fonts (`assets/font/*.ttf`, `BMF_ASSET_FONT_<NAME>`) draw with `bmf_draw_text_font`.
+- Pak format (version 4): header, table of contents (id, type, offset, size, params), and 64-byte-aligned blobs in final GPU/mixer-ready format (RGBA8 textures pre-packed into atlases with premultiplied alpha, PCM16 sound effects, ADPCM music blocks (decoded by the mixer while playing), fonts as MSDF atlas pages (RGB distances, alpha 255) plus a glyph table (code point, page cell, advance and quad in em) and kerning pairs, sorted for binary search). The runtime does no decoding or parsing beyond the table of contents and these sorted tables.
 - Native: the pak is memory-mapped. Web: it is fetched once into linear memory.
-- Baker decoders written from scratch: PNG (inflate, all filter types, 8-bit RGB/RGBA/palette/gray) and WAV (PCM16/float32). Phase 2: TTF (glyf quadratic outlines) to MSDF.
+- Baker decoders written from scratch: PNG (inflate, all filter types, 8-bit RGB/RGBA/palette/gray), WAV (PCM16/float32) and TTF (glyf quadratic outlines with composites, cmap formats 4 and 12, hmtx, kern format 0) with an MSDF generator (edge coloring, per-channel pseudo-distances, an inside-test error correction).
 
 ---
 
@@ -507,13 +511,14 @@ Golden file updates MUST be explicit (`build test --update-golden NAME`) and cal
 
 ## 16. Public API conventions (`bmf.h`)
 
-- Prefix: functions `bmf_<module>_<verb>[_<noun>]` (`bmf_phys_body_create`, `bmf_draw_circle`), types `bmf_<noun>`, enum values `BMF_<MODULE>_<VALUE>`, constants `BMF_<NAME>`.
+- Prefix: functions `bmf_<module>_<verb>[_<noun>]` (`bmf_phys_body_create`, `bmf_draw_circle`), types `bmf_<noun>`, enum values `BMF_<MODULE>_<VALUE>` with the words of their type (`BMF_PHYS_BODY_DYNAMIC` of `bmf_phys_body_type`), constants `BMF_<NAME>`. Getters are the bare noun (`bmf_phys_body_position`), setters `_set_<noun>`, predicates an adjective without `is_` (`bmf_phys_body_valid`); `_of` only where the bare name is a type (`bmf_phys_body_type_of`). Single platform services and the C-math mirrors take no module word (`bmf_log`, `bmf_hash`, `bmf_vibrate`, `bmf_sinf`). No abbreviations, and no new `_ex` names (`bmf_sfx_play_ex` is the one kept): a second form is named for what it adds (`bmf_draw_text_box`).
 - Every public function has a contract comment directly above it: what it does, preconditions, ownership/lifetime, thread rules, cost (O-notation), and whether it is allowed in `tick`.
 - Structs are passed by value when ≤ 16 bytes, otherwise by const pointer. Out-params come last.
 - Errors: functions that can fail return a `bmf_err` enum and write results through out-params. Programmer errors (bad handle, out of range) are `BMF_ASSERT`s, not error codes.
 - No callbacks in the public API except `bmf_game_desc`. No varargs except `bmf_log`/`bmf_fmt`.
 - Macros are limited to: `BMF_ASSERT`, `BMF_STATIC_ASSERT`, `BMF_EXPORT`, `BMF_PHYS_DECL`, compile-time constants, and config flags. Everything else is a function or a `static inline` function.
-- `BMF_API_VERSION` is bumped on any breaking change to `bmf.h`. Phase 2 ends with an API freeze at v1.
+- Structs: a public struct named `*_desc` is extensible: fields may be appended, and a zero field keeps the earlier behavior. Games fill one with designated initializers (`{ .kind = ..., .radius = 4 }`, `{ 0 }`) or its `bmf_*_desc_default()` constructor, never positionally (games compile with `-Wmissing-field-initializers`, so an appended field would break a positional initializer); `build test`'s `api` host check enforces it for every game. Every other public struct (math values, `bmf_camera`, `bmf_input`, `bmf_pointer`, results, the table rows `bmf_field` and `bmf_action`) has a fixed layout, and positional initializers of it are fine.
+- `BMF_API_VERSION` is 1 since the Phase 2 freeze (task 2-60, 2026-12-02; the review is `docs/api-review-v1.md`). The API is what `API.md` and its module files show; declarations marked "Engine side" in `bmf.h` are not API and may change freely. **Additive** changes keep the version: a new function, type, constant or enum value (added before its `_COUNT`), a field appended to a `*_desc` struct. **Breaking** changes (a removed or renamed name, a changed signature, meaning or fixed layout) need all three in the same change: an owner decision logged in `docs/decisions.md`, a `BMF_API_VERSION` bump, and a migration note `docs/migration-v<N>-to-v<N+1>.md` saying what a game must change. The runtime refuses a game built against another version.
 
 ---
 
@@ -521,7 +526,7 @@ Golden file updates MUST be explicit (`build test --update-golden NAME`) and cal
 
 - `AGENTS.md`: the working rules, short. Loaded every session.
 - `SPEC.md`: this file, the architecture and decisions. Read the relevant section before changing a module.
-- `API.md`: **generated** by `build api` from `bmf.h`: the signatures with their contract comments plus the types, enums, constants and macros a game uses (nothing else). It targets under 40k tokens (estimated as bytes / 2.07, calibrated against a real tokenizer count) so it fits in context next to game code; `build test` fails above the target. The sections of optional modules (a game may not use them) go to their own generated files, listed in API.md's contents with the file name, each under 20k tokens: `API-physics.md` (Physics 2D). Game-building agents read `API.md` (and a module file when the game uses that module), not the framework sources.
+- `API.md`: **generated** by `build api` from `bmf.h`: the signatures with their contract comments plus the types, enums, constants and macros a game uses (nothing else). It targets under 40k tokens (estimated as bytes / 2.07, calibrated against a real tokenizer count) so it fits in context next to game code; `build test` fails above the target. The sections of optional modules (a game may not use them) go to their own generated files, listed in API.md's contents with the file name, each under 20k tokens: `API-physics.md` (Physics 2D), `API-texgen.md` (generated textures), `API-audio.md` (procedural sounds), `API-simd.md` (4-lane SIMD). Game-building agents read `API.md` (and a module file when the game uses that module), not the framework sources.
 - Each module directory has a `README.md` header block, under 60 lines, listing invariants, data layout, hot paths and known limits. This is the module's "memory".
 - `docs/decisions.md`: append-only log. Format: `D-xx | date | decision | reason | supersedes`.
 

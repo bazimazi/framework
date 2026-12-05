@@ -5,7 +5,8 @@
 //
 // Differences from the HLSL forced by WGSL: f16tof32 is unpack2x16float (low half in .x, high in
 // .y); the sprite texture is read with textureSampleLevel at level 0 (the texture has one level,
-// so this equals HLSL's Sample, and it is allowed in non-uniform control flow).
+// so this equals HLSL's Sample, and it is allowed in non-uniform control flow; MSDF glyphs use
+// SampleLevel at level 0 on both).
 
 struct Frame {
     target_size: vec2f,           // pixels
@@ -21,6 +22,7 @@ const KIND_CAPSULE: u32 = 2u;
 const KIND_TRIANGLE: u32 = 3u;
 const KIND_SPRITE: u32 = 4u;
 const KIND_GLYPH: u32 = 5u;
+const KIND_MSDF: u32 = 6u;
 
 struct VsIn {
     @location(0) position: vec2f,
@@ -36,7 +38,7 @@ struct VsIn {
 struct VsOut {
     @builtin(position) position: vec4f,
     @location(0) color: vec4f,                                  // straight alpha
-    @location(1) uv: vec2f,                                     // SPRITE only
+    @location(1) uv: vec2f,                                     // SPRITE and MSDF
     @location(2) @interpolate(flat) shape_a: vec4f,
     @location(3) @interpolate(flat) shape_b: vec4f,
     @location(4) @interpolate(flat) stroke_softness: vec2f,
@@ -50,7 +52,8 @@ fn vs_main(input: VsIn, @builtin(vertex_index) vertex_id: u32) -> VsOut {
     let stroke_softness = unpack2x16float(input.stroke_softness);
     let stroke = stroke_softness.x;
     let softness = stroke_softness.y;
-    let pad = 1.0 + softness;
+    var pad = 1.0 + softness;
+    if (kind == KIND_MSDF) { pad = 0.0; }
     var output: VsOut;
     output.uv = vec2f(0.5, 0.5);
     var pixel: vec2f;
@@ -75,7 +78,7 @@ fn vs_main(input: VsIn, @builtin(vertex_index) vertex_id: u32) -> VsOut {
         output.shape_a = vec4f(input.position, input.extra.xy);
         output.shape_b = vec4f(input.extra.zw, 0.0, 0.0);
     } else {
-        // RECT, CIRCLE, SPRITE: centered box of `size` plus padding, rotated.
+        // RECT, CIRCLE, SPRITE, MSDF: centered box of `size` plus padding, rotated.
         let local = (corner - 0.5) * (input.size + 2.0 * pad);
         let s = sin(input.rotation);
         let c = cos(input.rotation);
@@ -85,12 +88,15 @@ fn vs_main(input: VsIn, @builtin(vertex_index) vertex_id: u32) -> VsOut {
             output.shape_a = vec4f(input.position, 0.0, 0.0);
             output.shape_b = vec4f(half_size.x, 0.0, 0.0, 0.0);
         } else {
-            var corner_radius = unpack2x16float(input.kind_corner).y;
-            if (kind == KIND_SPRITE) { corner_radius = 0.0; }
+            let corner_field = unpack2x16float(input.kind_corner).y;
+            var corner_radius = 0.0;
+            if (kind == KIND_RECT) { corner_radius = corner_field; }
+            var msdf_range = 0.0;
+            if (kind == KIND_MSDF) { msdf_range = corner_field; }
             output.shape_a = vec4f(input.position, c, s);
-            output.shape_b = vec4f(half_size, corner_radius, 0.0);
+            output.shape_b = vec4f(half_size, corner_radius, msdf_range);
         }
-        if (kind == KIND_SPRITE) {
+        if (kind == KIND_SPRITE || kind == KIND_MSDF) {
             // uv follows the unpadded rect; the padding extrapolates (clamped by the sampler).
             var t = vec2f(0.5, 0.5);
             if (input.size.x > 0.0 && input.size.y > 0.0) { t = local / input.size + 0.5; }
@@ -144,6 +150,13 @@ fn distance_triangle(p: vec2f, p0: vec2f, p1: vec2f, p2: vec2f) -> f32 {
 
 @fragment
 fn ps_main(input: VsOut) -> @location(0) vec4f {
+    if (input.kind == KIND_MSDF) {
+        // Font glyph: median of the three distance channels (0.5 = the outline), scaled to target pixels.
+        let field = textureSampleLevel(sprite_texture, sprite_sampler, input.uv, 0.0).rgb;
+        let median = max(min(field.r, field.g), min(max(field.r, field.g), field.b));
+        let glyph_alpha = input.color.a * saturate((median - 0.5) * input.shape_b.w + 0.5);
+        return vec4f(input.color.rgb * glyph_alpha, glyph_alpha);
+    }
     let p = input.position.xy;   // pixel center, target pixels
     var d: f32;
     if (input.kind == KIND_CIRCLE) {

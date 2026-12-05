@@ -358,7 +358,123 @@ static void test_replay_errors(bmf_test* t) {
     // A file that is not a replay.
     bmf_check_eq_i64(t, bmf_platform_file_write_atomic(path, "not a replay at all", 19), BMF_OK, __FILE__, __LINE__, "write junk");
     replay_test_run(request);
-    bmf_check(t, core_test_contains(protocol_capture.text, "is not a .bmfr replay of version 1..2"), __FILE__, __LINE__, protocol_capture.text);
+    bmf_check(t, core_test_contains(protocol_capture.text, "is not a .bmfr replay of version 1..3"), __FILE__, __LINE__, protocol_capture.text);
+    bmf_protocol_end();
+    bmf_core_stop();
+    bmf_platform_file_delete(path);
+}
+
+// ---------------------------------------------------------------- replay.restart (task 2-06)
+// A save round trip in one recording: a game that reads its save in init and writes it at tick 3
+// runs with --save FILE (none yet), `restart` re-runs init, which now loads what the run wrote;
+// the tick goes on, the presentation block is rebuilt, a second restart counts. The replay then
+// verifies with the save file deleted (the restart record carries the state after init), the
+// block is rebuilt there too, and `restart` is refused while a replay plays.
+typedef struct restart_test_state { i32 ticks; i32 loaded; i32 inits; i32 level_used; } restart_test_state;
+typedef struct restart_test_block { i32 seen; i32 loaded; } restart_test_block;
+static const bmf_field RESTART_TEST_FIELDS[] = {
+    { "ticks", BMF_FIELD_I32, offsetof(restart_test_state, ticks), 1, 0 },
+    { "loaded", BMF_FIELD_I32, offsetof(restart_test_state, loaded), 1, 0 },
+    { "inits", BMF_FIELD_I32, offsetof(restart_test_state, inits), 1, 0 },
+    { "level_used", BMF_FIELD_I32, offsetof(restart_test_state, level_used), 1, 0 },
+};
+static const bmf_field RESTART_TEST_BLOCK_FIELDS[] = {
+    { "seen", BMF_FIELD_I32, offsetof(restart_test_block, seen), 1, 0 },
+    { "shown", BMF_FIELD_I32, offsetof(restart_test_block, loaded), 1, 0 },
+};
+static void restart_test_init(bmf_ctx* cx, void* state, u64 seed) {
+    restart_test_state* s = (restart_test_state*)state;
+    i32 value = 0;
+    s->loaded = bmf_save_read(cx, &value, (i32)sizeof value) == (i32)sizeof value ? value : -1;
+    s->inits = 1 + (i32)cx->tick;   // cx->tick is 0 in every init
+    bmf_arena_push(cx->level, 4096);   // as a bound sound would: the level arena starts empty again
+    s->level_used = (i32)cx->level->used;
+}
+static void restart_test_tick(bmf_ctx* cx, void* state, const bmf_input* in) {
+    restart_test_state* s = (restart_test_state*)state;
+    s->ticks++;
+    if (s->ticks == 3) {
+        i32 value = 30 + s->loaded;
+        bmf_save_write(cx, &value, (i32)sizeof value);
+    }
+}
+static void restart_test_present(bmf_ctx* cx, const void* state, void* present, const bmf_input* in) {
+    restart_test_block* p = (restart_test_block*)present;
+    p->seen++;
+    p->loaded = ((const restart_test_state*)state)->loaded;
+}
+static void restart_test_draw(bmf_ctx* cx, const void* state, f32 alpha) {}
+
+static void restart_test_begin(bmf_test* t, const char* save_path) {
+    bmf_game_desc game;
+    bmf_memset(&game, 0, sizeof game);
+    game.api_version = BMF_API_VERSION;
+    game.name = "restart_test";
+    game.state_size = (i32)sizeof(restart_test_state);
+    game.fields = RESTART_TEST_FIELDS;
+    game.field_count = 4;
+    game.state_layout_hash = bmf_fields_hash(game.fields, game.field_count);
+    game.init = restart_test_init;
+    game.tick = restart_test_tick;
+    game.draw = restart_test_draw;
+    game.present_size = (i32)sizeof(restart_test_block);
+    game.present_fields = RESTART_TEST_BLOCK_FIELDS;
+    game.present_field_count = 2;
+    game.present = restart_test_present;
+    char error[BMF_CORE_ERROR_MAX];
+    bmf_core_options options;
+    bmf_memset(&options, 0, sizeof options);
+    options.time_scale = 1.0f;
+    options.control = 1;
+    options.headless = 1;
+    options.save_path = save_path;
+    bmf_check_eq_i64(t, bmf_core_start(&game, &options, error, (i32)sizeof error), BMF_OK, __FILE__, __LINE__, error);
+    bmf_protocol_begin(protocol_test_output, 0);
+}
+
+static void test_replay_restart(bmf_test* t) {
+    char path[1200], save[1200], request[1300];
+    replay_test_path(path, (i32)sizeof path, "replay_restart.bmfr");
+    replay_test_path(save, (i32)sizeof save, "replay_restart.sav");
+    bmf_platform_file_delete(save);
+    restart_test_begin(t, save);
+    bmf_fmt_buf(request, (i32)sizeof request, "record start %s", path);
+    replay_test_run(request);
+    protocol_expect(t, "expect loaded -1", "{\"ok\":1,\"path\":\"loaded\",\"value\":-1}\n", __LINE__);
+    replay_test_run("step 5");                                   // tick 3 writes 29
+    protocol_expect(t, "restart", "{\"ok\":1,\"tick\":5,\"restarts\":1}\n", __LINE__);
+    protocol_expect(t, "expect loaded 29", "{\"ok\":1,\"path\":\"loaded\",\"value\":29}\n", __LINE__);
+    protocol_expect(t, "expect ticks 0", "{\"ok\":1,\"path\":\"ticks\",\"value\":0}\n", __LINE__);
+    protocol_expect(t, "expect inits 1", "{\"ok\":1,\"path\":\"inits\",\"value\":1}\n", __LINE__);
+    protocol_expect(t, "expect level_used 4096", "{\"ok\":1,\"path\":\"level_used\",\"value\":4096}\n", __LINE__);
+    protocol_expect(t, "get tick", "{\"ok\":1,\"path\":\"tick\",\"value\":5}\n", __LINE__);
+    protocol_expect(t, "expect seen 1", "{\"ok\":1,\"path\":\"seen\",\"value\":1}\n", __LINE__);   // rebuilt: zeroed, present once
+    protocol_expect(t, "expect shown 29", "{\"ok\":1,\"path\":\"shown\",\"value\":29}\n", __LINE__);
+    replay_test_run("step 4");                                   // tick 3 of the new run writes 59
+    protocol_expect(t, "restart", "{\"ok\":1,\"tick\":9,\"restarts\":2}\n", __LINE__);
+    protocol_expect(t, "expect loaded 59", "{\"ok\":1,\"path\":\"loaded\",\"value\":59}\n", __LINE__);
+    replay_test_run("step 2");
+    protocol_expect(t, "expect seen 3", "{\"ok\":1,\"path\":\"seen\",\"value\":3}\n", __LINE__);
+    u64 live_hash = bmf_core_state_hash();
+    replay_test_run("record stop");
+    bmf_check(t, core_test_contains(protocol_capture.text, "{\"ok\":1,\"ticks\":11,"), __FILE__, __LINE__, protocol_capture.text);
+    bmf_protocol_end();
+    bmf_core_stop();
+
+    // Played back without the save file: the restart records carry the loaded values.
+    bmf_platform_file_delete(save);
+    restart_test_begin(t, 0);
+    bmf_fmt_buf(request, (i32)sizeof request, "replay %s", path);
+    replay_test_run(request);
+    protocol_expect(t, "restart", "{\"ok\":0,\"error\":\"not_supported\",\"detail\":\"a replay is playing: restart drives the state only in a live run\"}\n", __LINE__);
+    replay_test_run("step 6");
+    protocol_expect(t, "get loaded", "{\"ok\":1,\"path\":\"loaded\",\"value\":29}\n", __LINE__);
+    protocol_expect(t, "get seen", "{\"ok\":1,\"path\":\"seen\",\"value\":2}\n", __LINE__);   // rebuilt at the restart, then one tick
+    protocol_capture.length = 0;
+    replay_test_run("step 5");
+    bmf_check(t, core_test_contains(protocol_capture.text, "{\"event\":\"replay\",\"verify\":\"ok\",\"ticks\":11,"), __FILE__, __LINE__, protocol_capture.text);
+    bmf_check(t, bmf_core_state_hash() == live_hash, __FILE__, __LINE__, "the replayed end state hashes as the live one");
+    protocol_expect(t, "get shown", "{\"ok\":1,\"path\":\"shown\",\"value\":59}\n", __LINE__);
     bmf_protocol_end();
     bmf_core_stop();
     bmf_platform_file_delete(path);

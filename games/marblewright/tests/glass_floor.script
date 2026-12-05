@@ -1,0 +1,32 @@
+# Level 2 "Glass Floor", opened with the keyboard: break the glass stopper, bridge the gap with
+# a long and a short plank, GO.
+seed 0
+size 640x360
+step 5
+press right
+step 2
+expect menu_cursor 1
+press confirm
+step 2
+expect level 1
+pointer 0 9.2 11.3 down
+step 1
+pointer 0 9.2 11.3 up
+step 1
+expect removals 1
+pointer 0 15.15 3.3 down
+step 1
+pointer 0 15.15 3.3 up
+step 1
+press tool2
+step 2
+pointer 0 18.27 3.3 down
+step 1
+pointer 0 18.27 3.3 up
+step 1
+expect piece_count 2
+press go
+step 600
+expect won true
+expect wins 1
+expect lost false

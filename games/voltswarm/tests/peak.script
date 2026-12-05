@@ -1,0 +1,116 @@
+# voltswarm: peak-entity combat. The run starts at wave 10 (`set start_wave`) with 99 hit points
+# (`set hp`) so it lasts; fire held (auto-aim), the drone flies a square (right, up, left, down; 30 ticks each) and dashes every 60
+# ticks (novas fire when the shard meter is full). About 950 live entities at the peak (enemies,
+# enemy and player bullets, shards). perf.budget plays this replay.
+seed 11
+size 320x180
+set start_wave 10
+press start 1
+step 2
+set hp 99
+expect wave 10
+press fire 1500
+axis move 1 0 30
+press dash 1
+step 30
+axis move 0 1 30
+step 30
+axis move -1 0 30
+press dash 1
+step 30
+axis move 0 -1 30
+step 30
+axis move 1 0 30
+press dash 1
+step 30
+axis move 0 1 30
+step 30
+axis move -1 0 30
+press dash 1
+step 30
+axis move 0 -1 30
+step 30
+axis move 1 0 30
+press dash 1
+step 30
+axis move 0 1 30
+step 30
+axis move -1 0 30
+press dash 1
+step 30
+axis move 0 -1 30
+step 30
+axis move 1 0 30
+press dash 1
+step 30
+axis move 0 1 30
+step 30
+axis move -1 0 30
+press dash 1
+step 30
+axis move 0 -1 30
+step 30
+axis move 1 0 30
+press dash 1
+step 30
+axis move 0 1 30
+step 30
+axis move -1 0 30
+press dash 1
+step 30
+axis move 0 -1 30
+step 30
+golden swarm
+axis move 1 0 30
+press dash 1
+step 30
+axis move 0 1 30
+step 30
+axis move -1 0 30
+press dash 1
+step 30
+axis move 0 -1 30
+step 30
+axis move 1 0 30
+press dash 1
+step 30
+axis move 0 1 30
+step 30
+axis move -1 0 30
+press dash 1
+step 30
+axis move 0 -1 30
+step 30
+axis move 1 0 30
+press dash 1
+step 30
+axis move 0 1 30
+step 30
+axis move -1 0 30
+press dash 1
+step 30
+axis move 0 -1 30
+step 30
+axis move 1 0 30
+press dash 1
+step 30
+axis move 0 1 30
+step 30
+axis move -1 0 30
+press dash 1
+step 30
+axis move 0 -1 30
+step 30
+axis move 1 0 30
+press dash 1
+step 30
+axis move 0 1 30
+step 30
+axis move -1 0 30
+press dash 1
+step 30
+axis move 0 -1 30
+step 30
+expect phase 1
+expect wave 10
+golden peak

@@ -116,6 +116,16 @@ static void test_draw2d_text_submit(bmf_test* t) {
     bmf_check_eq_u64(t, draw2d.keys[0], (u64)(draw2d.white.id >> BMF_HANDLE_GENERATION_BITS) << BMF_DRAW_KEY_TEXTURE_SHIFT, __FILE__, __LINE__,
                      "text batches with the shapes (white texture)");
 
+    // MIDDLE (2-10 friction): one line is lifted by 26 units (cap top 4 and baseline 48 averaged),
+    // two lines by (64 + 52) / 2 = 58; the horizontal alignment still applies.
+    i32 middle_first = draw2d.count;
+    bmf_draw_text(0, at, 64.0f, 0.0f, 0xFFFFFFFFu, BMF_TEXT_ALIGN_LEFT | BMF_TEXT_ALIGN_MIDDLE, bmf_str_from_cstr("-"));
+    bmf_draw_text(0, at, 64.0f, 0.0f, 0xFFFFFFFFu, BMF_TEXT_ALIGN_CENTER | BMF_TEXT_ALIGN_MIDDLE, bmf_str_from_cstr("-\n-"));
+    bmf_check(t, d[middle_first].position.x == 16.0f && d[middle_first].position.y == 50.0f - 26.0f, __FILE__, __LINE__, "MIDDLE, one line: 26 px up");
+    bmf_check(t, d[middle_first + 1].position.x == 10.0f - 16.0f + 6.0f && d[middle_first + 1].position.y == 50.0f - 58.0f && d[middle_first + 2].position.y == 50.0f + 64.0f - 58.0f,
+              __FILE__, __LINE__, "CENTER | MIDDLE, two lines: 58 px up, centered");
+    draw2d.count = middle_first;   // the checks below count from here
+
     // Alignment per line, line advance, '\r', explicit stroke.
     bmf_draw_text(0, at, 64.0f, 2.0f, 0xFFFFFFFFu, BMF_TEXT_ALIGN_CENTER, bmf_str_from_cstr("--\n-"));
     bmf_check_eq_i64(t, draw2d.count, 4, __FILE__, __LINE__, "three more instances");
@@ -332,3 +342,35 @@ static void test_draw2d_bench_text(bmf_test* t) {
     bmf_gpu_texture_destroy(target);
     draw2d_test_shutdown();
 }
+
+// ---------------------------------------------------------------- draw2d.text_box (2-12 friction)
+// Word wrap: "aa bb cc" in the width of "aa bb" is two lines (the space at the wrap dropped), 1.5
+// x size apart; the instances equal drawing each line with bmf_draw_text; a word wider than the
+// width stays whole; "\n" still breaks; without wrapping the box is bmf_text_measure's.
+static void test_draw2d_text_box(bmf_test* t) {
+    draw2d_test_init_null(0);
+    bmf_draw2d_view view = { 512, 512, 1.0f };
+    bmf_draw2d_begin_frame(draw2d_test_frame_arena(), view);
+    bmf_camera screen = bmf_camera_screen_default();
+    bmf_draw_camera_push(0, &screen);
+    bmf_v2 at = bmf_v2_make(10.0f, 20.0f);
+    f32 width = bmf_text_measure(64.0f, bmf_str_from_cstr("aa bb")).x;
+    bmf_v2 box = bmf_text_measure_box(64.0f, width, 1.5f, bmf_str_from_cstr("aa bb cc"));
+    bmf_check(t, box.x == width && box.y == 96.0f + 64.0f, __FILE__, __LINE__, "two lines: the widest, 1.5 x 64 apart");
+    bmf_v2 drawn = bmf_draw_text_box(0, at, 64.0f, 0.0f, 0xFFFFFFFFu, BMF_TEXT_ALIGN_LEFT, width, 1.5f, bmf_str_from_cstr("aa bb cc"));
+    i32 wrapped = draw2d.count;
+    bmf_draw_text(0, at, 64.0f, 0.0f, 0xFFFFFFFFu, BMF_TEXT_ALIGN_LEFT, bmf_str_from_cstr("aa bb"));
+    bmf_draw_text(0, bmf_v2_make(10.0f, 20.0f + 96.0f), 64.0f, 0.0f, 0xFFFFFFFFu, BMF_TEXT_ALIGN_LEFT, bmf_str_from_cstr("cc"));
+    bmf_check(t, drawn.x == box.x && drawn.y == box.y && draw2d.count == 2 * wrapped &&
+              bmf_memcmp(draw2d.instances, draw2d.instances + wrapped, (i64)wrapped * (i64)sizeof(bmf_draw_instance)) == 0,
+              __FILE__, __LINE__, "the same instances as the two lines drawn one by one");
+    bmf_v2 long_word = bmf_text_measure_box(64.0f, 10.0f, 0.0f, bmf_str_from_cstr("abcdefgh ij"));
+    bmf_check(t, long_word.x == bmf_text_measure(64.0f, bmf_str_from_cstr("abcdefgh")).x && long_word.y == 128.0f, __FILE__, __LINE__,
+              "a word wider than the width stays whole on its line");
+    bmf_v2 breaks = bmf_text_measure_box(64.0f, 1000.0f, 0.0f, bmf_str_from_cstr("one\ntwo three\n"));
+    bmf_v2 plain = bmf_text_measure(64.0f, bmf_str_from_cstr("one\ntwo three\n"));
+    bmf_check(t, breaks.x == plain.x && breaks.y == plain.y, __FILE__, __LINE__, "no wrap needed: bmf_text_measure's box");
+    draw2d_test_begin_frame_pixels();   // drop the frame
+    draw2d_test_shutdown();
+}
+

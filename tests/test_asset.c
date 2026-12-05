@@ -51,13 +51,17 @@ static void test_asset_load(bmf_test* t) {
             if (sprite.page == 0) first_page_texture = sprite.texture;
             else sprites_ok &= sprite.texture.id != first_page_texture.id;   // one texture per page
         }
-        if (is_sound)
+        if (is_sound) {   // sounds: PCM16 in place; music: ADPCM blocks in place (task 2-30)
+            b32 music = e[i].type == BMF_PAK_TYPE_MUSIC;
+            const void* data = music ? (const void*)sound.adpcm : (const void*)sound.samples;
             sounds_ok &= sound.frame_count == (i32)e[i].params.sound.frame_count && sound.channel_count == (i32)e[i].params.sound.channel_count &&
-                         sound.sample_rate == 48000 && bmf_memcmp(sound.samples, asset_test_pak + e[i].offset, (i64)e[i].size) == 0;
+                         sound.sample_rate == 48000 && (music ? sound.samples == 0 : sound.adpcm == 0) && data != 0 &&
+                         bmf_memcmp(data, asset_test_pak + e[i].offset, (i64)e[i].size) == 0;
+        }
     }
     bmf_check(t, kinds_ok, __FILE__, __LINE__, "textures answer bmf_asset_sprite, sounds and music bmf_asset_sound");
     bmf_check(t, sprites_ok, __FILE__, __LINE__, "sprite rects and uvs from the table, a texture per page");
-    bmf_check(t, sounds_ok, __FILE__, __LINE__, "sound samples in place");
+    bmf_check(t, sounds_ok, __FILE__, __LINE__, "sound samples and music blocks in place");
     bmf_asset_sprite_info sprite;
     bmf_mixer_sound sound;
     bmf_check(t, !bmf_asset_sprite(0, &sprite) && !bmf_asset_sprite(10, &sprite) && !bmf_asset_sound(0, &sound) && !bmf_asset_sound(10, &sound),
@@ -97,7 +101,7 @@ static void test_asset_load(bmf_test* t) {
                  bmf_asset_count() == 0, __FILE__, __LINE__, error[0] ? error : "a pak over a bound sound id must fail to open");
     bmf_core_stop();
     core_test_sound.bind_sound = 0;
-    bmf_mixer_sound unbound = { 0, 0, 0, 0 };
+    bmf_mixer_sound unbound = { 0, 0, 0, 0, 0 };
     bmf_core_sound_set(1, unbound);
     bmf_gpu_shutdown();
 }
@@ -117,19 +121,21 @@ static void test_asset_corrupt(bmf_test* t) {
     bmf_check_eq_i64(t, bmf_asset_validate(asset_test_pak, size, error, (i32)sizeof error), BMF_OK, __FILE__, __LINE__, "the baked pak is valid");
     const bmf_pak_header* h = (const bmf_pak_header*)asset_test_pak;
     i32 asset_count = (i32)(h->entry_count - h->page_count);
-    i32 first_page = asset_count, first_sound = 0, first_texture = 3;
-    enum { CASES = 18 };
+    i32 first_page = asset_count, first_sound = 0, first_music = 2, first_texture = 3;
+    enum { CASES = 20 };
     static const char* const names[CASES] = {
         "unchanged", "shorter than the header", "bad magic", "next version", "truncated by 64 bytes", "entry count too large",
         "id out of order", "a page entry typed as a sound", "a texture with a blob", "sound blob not aligned",
         "sound blob past the end", "page width 0", "page size not width * height * 4", "sound with 3 channels",
         "sound at 44100 Hz", "texture on a missing page", "texture rect past the page edge", "one pixel byte changed (hash)",
+        "music blob a block short", "music frames a block more",
     };
     static const char* const expected[CASES] = {
-        "", "shorter than the 64-byte pak header", "not a pak", "pak version 3", "the header says", "does not fit",
+        "", "shorter than the 64-byte pak header", "not a pak", "pak version 5", "the header says", "does not fit",
         "id 99, expected", "is not allowed there", "a texture has no blob", "not 64-byte aligned",
         "not 64-byte aligned inside", "pixels a side", "pixels a side", "expected 1 or 2 channels",
         "expected 1 or 2 channels", "is not inside page", "is not inside page", "content hash",
+        "music of 500 frames, 2 channels, 48000 Hz with 264 bytes", "music of 756 frames, 2 channels, 48000 Hz with 528 bytes (expected 1 or 2 channels at 48000 Hz, ADPCM blocks",
     };
     for (i32 c = 0; c < CASES; c++) {
         bmf_memcpy(asset_test_copy, asset_test_pak, size);
@@ -155,6 +161,8 @@ static void test_asset_corrupt(bmf_test* t) {
         case 15: ce[first_texture].params.texture.page = 99; break;
         case 16: ce[first_texture].params.texture.x = ce[first_page + (i32)ce[first_texture].params.texture.page].params.page.width; break;
         case 17: asset_test_copy[ce[first_page].offset + 7] ^= 0x40; rehash = 0; break;
+        case 18: ce[first_music].size -= 264; break;
+        case 19: ce[first_music].params.sound.frame_count += 256; break;
         default: break;
         }
         if (rehash && c > 1) asset_test_rehash(asset_test_copy, size);

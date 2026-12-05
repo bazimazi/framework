@@ -1,0 +1,31 @@
+# voltswarm: touch play. A tap starts the run and switches the window-anchored touch controls on
+# (320 x 180 view: stick at 46,134, fire at 274,134, dash at 218,155, screen pixels). The stick
+# drives the drone right into the supply drop's power cell (triple shot), then the fire button
+# fires a triple volley with auto-aim.
+seed 9
+size 320x180
+pointer 0 160 60 down
+step 1
+pointer 0 160 60 up
+step 2
+expect touch_mode 1
+expect phase 1
+pointer 1 46 134 down
+step 1
+pointer 1 76 134 move
+step 40
+expect power_pickups 1
+pointer 1 76 134 up
+step 1
+pointer 2 274 134 down
+step 150
+expect power_pickups 1
+golden triple
+pointer 2 274 134 up
+step 2
+pointer 3 218 155 down
+step 2
+pointer 3 218 155 up
+step 4
+expect dashes 1
+golden dash

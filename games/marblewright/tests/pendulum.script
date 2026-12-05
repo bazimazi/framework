@@ -1,0 +1,32 @@
+# Level 6 "Pendulum": a plank under the arc, GO, then cut the rope on the upswing.
+seed 0
+size 640x360
+step 5
+press down
+step 2
+press right
+step 2
+expect menu_cursor 5
+press confirm
+step 2
+expect level 5
+press rotate_right
+step 2
+expect angle_step -1
+pointer 0 22.5 10.6 down
+step 1
+pointer 0 22.5 10.6 up
+step 1
+expect piece_count 1
+press go
+step 120
+pointer 0 12 16.3 down
+step 1
+pointer 0 12 16.3 up
+step 1
+expect cuts 1
+step 30
+golden flight
+step 600
+expect won true
+expect wins 1

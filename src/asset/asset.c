@@ -12,6 +12,9 @@ static struct {
     bmf_gpu_texture pages[BMF_ASSET_MAX_PAGES];
 } asset;
 
+// A pak float is usable: not NaN, not infinite, below 1e30 in size.
+static inline b32 asset_finite(f32 x) { return x > -1e30f && x < 1e30f; }
+
 bmf_err bmf_asset_validate(const u8* data, i64 size, char* error, i32 error_capacity) {
     BMF_ASSERT((data || size == 0) && size >= 0 && error && error_capacity > 0);
     error[0] = 0;
@@ -50,7 +53,8 @@ bmf_err bmf_asset_validate(const u8* data, i64 size, char* error, i32 error_capa
             return BMF_ERR_INVALID;
         }
         b32 type_ok = is_page ? e.type == BMF_PAK_TYPE_PAGE
-                              : (e.type == BMF_PAK_TYPE_TEXTURE || e.type == BMF_PAK_TYPE_SOUND || e.type == BMF_PAK_TYPE_MUSIC);
+                              : (e.type == BMF_PAK_TYPE_TEXTURE || e.type == BMF_PAK_TYPE_SOUND || e.type == BMF_PAK_TYPE_MUSIC ||
+                                 e.type == BMF_PAK_TYPE_FONT);
         if (!type_ok) {
             bmf_fmt_buf(error, error_capacity, "entry %i (id %u): type %u is not allowed there", i, e.id, e.type);
             return BMF_ERR_INVALID;
@@ -66,6 +70,18 @@ bmf_err bmf_asset_validate(const u8* data, i64 size, char* error, i32 error_capa
             bmf_fmt_buf(error, error_capacity, "entry %i (id %u): blob [%lu, +%lu) is not 64-byte aligned inside [%lu, %li)", i, e.id, e.offset, e.size, table_end, size);
             return BMF_ERR_INVALID;
         }
+        if (e.type == BMF_PAK_TYPE_FONT) {   // its glyphs and kerning are checked against the pages below
+            u32 glyphs = e.params.font.glyph_count, pairs = e.params.font.kerning_count;
+            f32 ppem = e.params.font.pixels_per_em, range = e.params.font.distance_range;
+            if (glyphs < 1 || glyphs > 65535 || e.size != (u64)glyphs * sizeof(bmf_pak_glyph) + (u64)pairs * sizeof(bmf_pak_kerning) ||
+                !(ppem > 0.0f && ppem < 4096.0f) || !(range > 0.0f && range < 4096.0f) || !asset_finite(e.params.font.ascent) ||
+                !asset_finite(e.params.font.descent) || !asset_finite(e.params.font.line_gap) || !asset_finite(e.params.font.cap_height)) {
+                bmf_fmt_buf(error, error_capacity, "entry %i (id %u): font of %u glyphs and %u kerning pairs with %lu bytes, or metrics out of range",
+                            i, e.id, glyphs, pairs, e.size);
+                return BMF_ERR_INVALID;
+            }
+            continue;
+        }
         if (e.type == BMF_PAK_TYPE_PAGE) {
             u32 w = e.params.page.width, h_pixels = e.params.page.height;
             if (w < 1 || h_pixels < 1 || w > BMF_GPU_MAX_TEXTURE_SIZE || h_pixels > BMF_GPU_MAX_TEXTURE_SIZE || e.size != (u64)w * h_pixels * 4) {
@@ -74,14 +90,61 @@ bmf_err bmf_asset_validate(const u8* data, i64 size, char* error, i32 error_capa
                 return BMF_ERR_INVALID;
             }
         } else {
+            // Sounds are PCM16 (2 bytes a sample); music is ADPCM blocks (task 2-30, audio/adpcm.h).
             u32 frames = e.params.sound.frame_count, channels = e.params.sound.channel_count;
-            if (frames < 1 || (channels != 1 && channels != 2) || e.params.sound.sample_rate != 48000 || e.size != (u64)frames * channels * 2) {
-                bmf_fmt_buf(error, error_capacity, "entry %i (id %u): sound of %u frames, %u channels, %u Hz with %lu bytes (expected 1 or 2 channels at 48000 Hz, 2 bytes a sample)",
+            b32 music = e.type == BMF_PAK_TYPE_MUSIC;
+            b32 shape_ok = frames >= 1 && frames <= 0x7FFFFFFFu && (channels == 1 || channels == 2) && e.params.sound.sample_rate == 48000;
+            u64 expected_size = !shape_ok ? 0 : music ? (u64)bmf_adpcm_size((i32)frames, (i32)channels) : (u64)frames * channels * 2;
+            if (!shape_ok || e.size != expected_size) {
+                bmf_fmt_buf(error, error_capacity, music ? "entry %i (id %u): music of %u frames, %u channels, %u Hz with %lu bytes (expected 1 or 2 channels at 48000 Hz, ADPCM blocks of 256 frames, 132 bytes a channel)"
+                                                         : "entry %i (id %u): sound of %u frames, %u channels, %u Hz with %lu bytes (expected 1 or 2 channels at 48000 Hz, 2 bytes a sample)",
                             i, e.id, frames, channels, e.params.sound.sample_rate, e.size);
                 return BMF_ERR_INVALID;
             }
             if (e.id >= BMF_CORE_MAX_SOUNDS) {
                 bmf_fmt_buf(error, error_capacity, "entry %i: sound id %u is not below %i", i, e.id, (i32)BMF_CORE_MAX_SOUNDS);
+                return BMF_ERR_INVALID;
+            }
+        }
+    }
+    for (i32 i = 0; i < asset_count; i++) {   // font tables (task 2-20)
+        bmf_pak_entry e;
+        bmf_memcpy(&e, table + (i64)i * (i64)sizeof e, (i64)sizeof e);
+        if (e.type != BMF_PAK_TYPE_FONT) continue;
+        i32 glyph_count = (i32)e.params.font.glyph_count, pair_count = (i32)e.params.font.kerning_count;
+        const u8* blob = data + e.offset;
+        for (i32 g = 0; g < glyph_count; g++) {
+            bmf_pak_glyph glyph;
+            bmf_memcpy(&glyph, blob + (i64)g * (i64)sizeof glyph, (i64)sizeof glyph);
+            u32 previous = 0;
+            if (g > 0) bmf_memcpy(&previous, blob + (i64)(g - 1) * (i64)sizeof glyph, 4);
+            b32 last = g == glyph_count - 1;
+            b32 order_ok = last ? glyph.codepoint == BMF_PAK_GLYPH_REPLACEMENT
+                                : (glyph.codepoint < BMF_PAK_GLYPH_REPLACEMENT && (g == 0 || glyph.codepoint > previous));
+            b32 numbers_ok = asset_finite(glyph.advance) && asset_finite(glyph.left) && asset_finite(glyph.bottom) && asset_finite(glyph.right) &&
+                             asset_finite(glyph.top);
+            b32 cell_ok = glyph.width == 0 || glyph.page < (u32)page_count;
+            if (cell_ok && glyph.width > 0) {
+                bmf_pak_entry p;
+                bmf_memcpy(&p, table + (i64)(asset_count + (i32)glyph.page) * (i64)sizeof p, (i64)sizeof p);
+                cell_ok = glyph.height > 0 && (u32)glyph.x + glyph.width <= p.params.page.width && (u32)glyph.y + glyph.height <= p.params.page.height;
+            }
+            if (!order_ok || !numbers_ok || !cell_ok) {
+                bmf_fmt_buf(error, error_capacity, "entry %i (id %u): glyph %i (U+%04x) %s", i, e.id, g, glyph.codepoint,
+                            !order_ok ? "is out of code point order (the replacement glyph 0xFFFFFFFF last)"
+                            : !numbers_ok ? "has a metric that is not finite" : "has a cell outside its atlas page");
+                return BMF_ERR_INVALID;
+            }
+        }
+        const u8* pairs = blob + (i64)glyph_count * (i64)sizeof(bmf_pak_glyph);
+        for (i32 k = 0; k < pair_count; k++) {
+            bmf_pak_kerning pair, previous = { 0, 0.0f };
+            bmf_memcpy(&pair, pairs + (i64)k * 8, 8);
+            if (k > 0) bmf_memcpy(&previous, pairs + (i64)(k - 1) * 8, 8);
+            if ((k > 0 && pair.pair <= previous.pair) || (i32)(pair.pair >> 16) >= glyph_count || (i32)(pair.pair & 0xFFFFu) >= glyph_count ||
+                !asset_finite(pair.value)) {
+                bmf_fmt_buf(error, error_capacity, "entry %i (id %u): kerning pair %i (0x%08x) is out of order, names no glyph or is not finite",
+                            i, e.id, k, pair.pair);
                 return BMF_ERR_INVALID;
             }
         }
@@ -151,7 +214,8 @@ static bmf_err asset_open(const u8* data, i64 size, b32 create_textures, char* e
     for (i32 i = 0; i < asset.asset_count; i++) {
         const bmf_pak_entry* e = &asset.entries[i];
         if (e->type != BMF_PAK_TYPE_SOUND && e->type != BMF_PAK_TYPE_MUSIC) continue;
-        bmf_mixer_sound sound = { (const i16*)(data + e->offset), (i32)e->params.sound.frame_count, (i32)e->params.sound.channel_count, 48000 };
+        bmf_mixer_sound sound;
+        bmf_asset_sound(e->id, &sound);
         bmf_core_sound_set(e->id, sound);
     }
     return BMF_OK;
@@ -185,7 +249,7 @@ bmf_err bmf_asset_open_file(const char* path, b32 create_textures, char* error, 
 
 void bmf_asset_close(void) {
     if (!asset.open) return;
-    bmf_mixer_sound none = { 0, 0, 0, 0 };
+    bmf_mixer_sound none = { 0, 0, 0, 0, 0 };
     for (i32 i = 0; i < asset.asset_count; i++)
         if (asset.entries[i].type == BMF_PAK_TYPE_SOUND || asset.entries[i].type == BMF_PAK_TYPE_MUSIC) bmf_core_sound_set(asset.entries[i].id, none);
     for (i32 p = 0; p < asset.page_count && asset.textures; p++) bmf_gpu_texture_destroy(asset.pages[p]);
@@ -231,12 +295,35 @@ b32 bmf_asset_sprite(u32 id, bmf_asset_sprite_info* out) {
     return 1;
 }
 
+b32 bmf_asset_font(u32 id, bmf_asset_font_info* out) {
+    BMF_ASSERT(out);
+    if (!asset.open || id < 1 || id > (u32)asset.asset_count) return 0;
+    const bmf_pak_entry* e = &asset.entries[id - 1];
+    if (e->type != BMF_PAK_TYPE_FONT) return 0;
+    out->glyphs = (const bmf_pak_glyph*)(asset.data + e->offset);
+    out->glyph_count = (i32)e->params.font.glyph_count;
+    out->kerning = (const bmf_pak_kerning*)(asset.data + e->offset + (u64)e->params.font.glyph_count * sizeof(bmf_pak_glyph));
+    out->kerning_count = (i32)e->params.font.kerning_count;
+    out->pixels_per_em = e->params.font.pixels_per_em;
+    out->distance_range = e->params.font.distance_range;
+    out->ascent = e->params.font.ascent;
+    out->descent = e->params.font.descent;
+    out->line_gap = e->params.font.line_gap;
+    out->cap_height = e->params.font.cap_height;
+    out->pages = asset.pages;
+    out->page_entries = &asset.entries[asset.asset_count];
+    out->textures = asset.textures;
+    return 1;
+}
+
 b32 bmf_asset_sound(u32 id, bmf_mixer_sound* out) {
     BMF_ASSERT(out);
     if (!asset.open || id < 1 || id > (u32)asset.asset_count) return 0;
     const bmf_pak_entry* e = &asset.entries[id - 1];
     if (e->type != BMF_PAK_TYPE_SOUND && e->type != BMF_PAK_TYPE_MUSIC) return 0;
-    out->samples = (const i16*)(asset.data + e->offset);
+    b32 music = e->type == BMF_PAK_TYPE_MUSIC;   // ADPCM blocks (task 2-30); sounds are PCM16
+    out->samples = music ? 0 : (const i16*)(asset.data + e->offset);
+    out->adpcm = music ? asset.data + e->offset : 0;
     out->frame_count = (i32)e->params.sound.frame_count;
     out->channel_count = (i32)e->params.sound.channel_count;
     out->sample_rate = 48000;

@@ -16,19 +16,19 @@ typedef struct protocol_test_state {
 } protocol_test_state;
 
 static const bmf_field PROTOCOL_TEST_FIELDS[] = {
-    { "ticks", BMF_T_I32, offsetof(protocol_test_state, ticks), 1, 0 },
-    { "jump.down", BMF_T_I32, offsetof(protocol_test_state, jump_down), 1, 0 },
-    { "jump.presses", BMF_T_I32, offsetof(protocol_test_state, jump_presses), 1, 0 },
-    { "jump.releases", BMF_T_I32, offsetof(protocol_test_state, jump_releases), 1, 0 },
-    { "move", BMF_T_V2, offsetof(protocol_test_state, move), 1, 0 },
-    { "aim", BMF_T_V2, offsetof(protocol_test_state, aim), 1, 0 },
-    { "aim.down", BMF_T_I32, offsetof(protocol_test_state, aim_down), 1, 0 },
-    { "count", BMF_T_I32, offsetof(protocol_test_state, count), 1, 0 },
-    { "values", BMF_T_F32, offsetof(protocol_test_state, values), 4, "count" },
+    { "ticks", BMF_FIELD_I32, offsetof(protocol_test_state, ticks), 1, 0 },
+    { "jump.down", BMF_FIELD_I32, offsetof(protocol_test_state, jump_down), 1, 0 },
+    { "jump.presses", BMF_FIELD_I32, offsetof(protocol_test_state, jump_presses), 1, 0 },
+    { "jump.releases", BMF_FIELD_I32, offsetof(protocol_test_state, jump_releases), 1, 0 },
+    { "move", BMF_FIELD_V2, offsetof(protocol_test_state, move), 1, 0 },
+    { "aim", BMF_FIELD_V2, offsetof(protocol_test_state, aim), 1, 0 },
+    { "aim.down", BMF_FIELD_I32, offsetof(protocol_test_state, aim_down), 1, 0 },
+    { "count", BMF_FIELD_I32, offsetof(protocol_test_state, count), 1, 0 },
+    { "values", BMF_FIELD_F32, offsetof(protocol_test_state, values), 4, "count" },
 };
 
 static const bmf_action PROTOCOL_TEST_ACTIONS[] = {
-    { "jump", BMF_ACTION_BUTTON, { BMF_KEY_SPACE } },
+    { "jump", BMF_ACTION_BUTTON, { BMF_KEY_SPACE, BMF_MOUSE_RIGHT, BMF_MOUSE_WHEEL_UP } },
     { "move", BMF_ACTION_AXIS2, { BMF_KEYS_WASD } },
     { "aim", BMF_ACTION_POINTER, { 0 } },
 };
@@ -144,7 +144,7 @@ static void test_protocol_commands(bmf_test* t) {
     bmf_game_desc game = protocol_test_game();
     protocol_test_start(t, &game);
 
-    protocol_expect(t, "hello", "{\"ok\":1,\"bmf\":0,\"game\":\"protocol_test\",\"tick_rate\":60}\n", __LINE__);
+    protocol_expect(t, "hello", "{\"ok\":1,\"bmf\":1,\"game\":\"protocol_test\",\"tick_rate\":60}\n", __LINE__);
     protocol_expect(t, "", "", __LINE__);                       // not a request: no response
     protocol_expect(t, "   \t ", "", __LINE__);
     protocol_expect(t, "# step 100", "", __LINE__);
@@ -225,15 +225,15 @@ static void test_protocol_commands(bmf_test* t) {
     bmf_check(t, !bmf_protocol_running(), __FILE__, __LINE__, "paused after pause");
 
     // Argument and command errors.
-    protocol_expect(t, "\xEF\xBB\xBFhello", "{\"ok\":1,\"bmf\":0,\"game\":\"protocol_test\",\"tick_rate\":60}\n", __LINE__);   // a BOM is skipped
+    protocol_expect(t, "\xEF\xBB\xBFhello", "{\"ok\":1,\"bmf\":1,\"game\":\"protocol_test\",\"tick_rate\":60}\n", __LINE__);   // a BOM is skipped
     protocol_expect(t, "help",
         "{\"ok\":1,\"commands\":[\"help\",\"hello\",\"step N (N >= 0)\",\"run\",\"pause\",\"press ACTION [TICKS >= 1]\",\"axis ACTION X Y [TICKS >= 1]\","
-        "\"pointer I(0..3) X Y down|up|move [world|screen]\",\"key NAME down|up\",\"get PATH\",\"set PATH VALUE...\",\"expect PATH VALUE (VALUE as get prints it)\",\"dump [PREFIX]\",\"watch PATH\",\"unwatch PATH\","
-        "\"reload\",\"quit\",\"shot PATH.png [W H]\",\"audio\",\"record start PATH | record stop\",\"replay PATH\",\"snap save|load NAME\",\"hash\",\"profile N (N >= 0)\",\"mem\","
+        "\"pointer I(0..3) X Y down|up|move [world|screen] [touch|mouse|mouse_right]\",\"key NAME down|up\",\"wheel DX DY (notches, +y up)\",\"get PATH\",\"set PATH VALUE...\",\"expect PATH VALUE (VALUE as get prints it)\",\"dump [PREFIX]\",\"watch PATH\",\"unwatch PATH\","
+        "\"reload\",\"quit\",\"shot PATH.png [W H]\",\"audio | audio export ID PATH (a sound as a 16-bit WAV file) | audio preset NAME (its bmf_sfx_desc)\",\"record start PATH | record stop\",\"replay PATH\",\"snap save|load NAME\",\"restart (init again with the same seed, flags and save file; the tick goes on)\",\"hash\",\"profile N (N >= 0)\",\"mem\","
         "\"log [debug|info|warn|error]\",\"phys query ray X Y DX DY [FIELD] | phys query point X Y [FIELD] | phys query aabb MINX MINY MAXX MAXY [FIELD] | phys draw on [FIELD] | phys draw off\"]}\n", __LINE__);
     protocol_expect(t, "help me", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: help\"}\n", __LINE__);
     protocol_expect(t, "stpe 1", "{\"ok\":0,\"error\":\"unknown_command\",\"detail\":\"no command 'stpe'; did you mean 'step'?\"}\n", __LINE__);
-    protocol_expect(t, "frobnicate", "{\"ok\":0,\"error\":\"unknown_command\",\"detail\":\"no command 'frobnicate' (help, hello, step, run, pause, press, axis, pointer, key, get, set, expect, dump, watch, unwatch, hash, snap, shot, audio, record, replay, profile, mem, log, phys, reload, quit)\"}\n", __LINE__);
+    protocol_expect(t, "frobnicate", "{\"ok\":0,\"error\":\"unknown_command\",\"detail\":\"no command 'frobnicate' (help, hello, step, run, pause, press, axis, pointer, key, wheel, get, set, expect, dump, watch, unwatch, hash, snap, restart, shot, audio, record, replay, profile, mem, log, phys, reload, quit)\"}\n", __LINE__);
     protocol_expect(t, "step", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: step N (N >= 0)\"}\n", __LINE__);
     protocol_expect(t, "step -1", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: step N (N >= 0)\"}\n", __LINE__);
     protocol_expect(t, "step x", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: step N (N >= 0)\"}\n", __LINE__);
@@ -244,9 +244,9 @@ static void test_protocol_commands(bmf_test* t) {
     protocol_expect(t, "press move", "{\"ok\":0,\"error\":\"unknown_action\",\"detail\":\"'move' is not a button action\"}\n", __LINE__);
     protocol_expect(t, "axis jump 1 0", "{\"ok\":0,\"error\":\"unknown_action\",\"detail\":\"'jump' is not an axis2 action\"}\n", __LINE__);
     protocol_expect(t, "axis move nan 0", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: axis ACTION X Y [TICKS >= 1]\"}\n", __LINE__);
-    protocol_expect(t, "pointer 4 0 0 down", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: pointer I(0..3) X Y down|up|move [world|screen]\"}\n", __LINE__);
-    protocol_expect(t, "pointer 0 0 0 sideways", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: pointer I(0..3) X Y down|up|move [world|screen]\"}\n", __LINE__);
-    protocol_expect(t, "pointer 0 0 0 down sky", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: pointer I(0..3) X Y down|up|move [world|screen]\"}\n", __LINE__);
+    protocol_expect(t, "pointer 4 0 0 down", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: pointer I(0..3) X Y down|up|move [world|screen] [touch|mouse|mouse_right]\"}\n", __LINE__);
+    protocol_expect(t, "pointer 0 0 0 sideways", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: pointer I(0..3) X Y down|up|move [world|screen] [touch|mouse|mouse_right]\"}\n", __LINE__);
+    protocol_expect(t, "pointer 0 0 0 down sky", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: pointer I(0..3) X Y down|up|move [world|screen] [touch|mouse|mouse_right]\"}\n", __LINE__);
     protocol_expect(t, "key nokey down", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"no key 'nokey' (names like a, 1, space, left_shift, f12)\"}\n", __LINE__);
     protocol_expect(t, "key space sideways", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: key NAME down|up\"}\n", __LINE__);
     protocol_expect(t, "watch nothere", "{\"ok\":0,\"error\":\"unknown_path\",\"detail\":\"no field 'nothere' (dump lists the fields)\"}\n", __LINE__);
@@ -271,7 +271,7 @@ static void test_protocol_commands(bmf_test* t) {
 
     // phys query (1B-09): this game has no physics field; malformed requests answer with the usage.
     const char* phys_usage = "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: phys query ray X Y DX DY [FIELD] | phys query point X Y [FIELD] | phys query aabb MINX MINY MAXX MAXY [FIELD] | phys draw on [FIELD] | phys draw off\"}\n";
-    protocol_expect(t, "phys query ray 0 0 1 0", "{\"ok\":0,\"error\":\"unknown_path\",\"detail\":\"the game has no physics field (BMF_T_PHYS)\"}\n", __LINE__);
+    protocol_expect(t, "phys query ray 0 0 1 0", "{\"ok\":0,\"error\":\"unknown_path\",\"detail\":\"the game has no physics field (BMF_FIELD_PHYS)\"}\n", __LINE__);
     protocol_expect(t, "phys query point 0 0 world", "{\"ok\":0,\"error\":\"unknown_path\",\"detail\":\"no physics field 'world'\"}\n", __LINE__);
     protocol_expect(t, "phys query ray 0 0 1", phys_usage, __LINE__);
     protocol_expect(t, "phys query cone 0 0", phys_usage, __LINE__);
@@ -298,7 +298,7 @@ static void test_protocol_commands(bmf_test* t) {
 
 // ---------------------------------------------------------------- protocol.large_response
 typedef struct protocol_big_state { u8 bytes[400000]; } protocol_big_state;
-static const bmf_field PROTOCOL_BIG_FIELDS[] = { { "bytes", BMF_T_U8, 0, 400000, 0 } };
+static const bmf_field PROTOCOL_BIG_FIELDS[] = { { "bytes", BMF_FIELD_U8, 0, 400000, 0 } };
 static void protocol_big_init(bmf_ctx* cx, void* state, u64 seed) { bmf_memset(state, 255, sizeof(protocol_big_state)); }
 
 static void test_protocol_large_response(bmf_test* t) {
@@ -325,8 +325,8 @@ typedef struct protocol_phys_state {
 } protocol_phys_state;
 
 static const bmf_field PROTOCOL_PHYS_FIELDS[] = {
-    { "a", BMF_T_PHYS, offsetof(protocol_phys_state, a.world), 1, 0 },
-    { "b", BMF_T_PHYS, offsetof(protocol_phys_state, b.world), 1, 0 },
+    { "a", BMF_FIELD_PHYS, offsetof(protocol_phys_state, a.world), 1, 0 },
+    { "b", BMF_FIELD_PHYS, offsetof(protocol_phys_state, b.world), 1, 0 },
 };
 
 static void protocol_phys_init(bmf_ctx* cx, void* state, u64 seed) {
@@ -339,7 +339,7 @@ static void protocol_phys_init(bmf_ctx* cx, void* state, u64 seed) {
     bmf_phys_init(&s->a.world, sizeof s->a, &d);
     bmf_phys_init(&s->b.world, sizeof s->b, &d);
     bmf_phys_body_desc bd = bmf_phys_body_desc_default();
-    bd.type = BMF_PHYS_STATIC;
+    bd.type = BMF_PHYS_BODY_STATIC;
     bmf_phys_shape_desc sd = bmf_phys_shape_desc_default();
     sd.geometry = bmf_phys_geometry_polygon(bmf_phys_polygon_make_box(0.5f, 0.5f));
     bmf_phys_shape_create(&s->a.world, bmf_phys_body_create(&s->a.world, &bd), &sd);
@@ -370,6 +370,46 @@ static void test_protocol_phys_query(bmf_test* t) {
     protocol_test_finish();
 }
 
+// ---------------------------------------------------------------- protocol.mouse (2-11 friction)
+// `pointer 0 X Y down|up|move [world|screen] mouse|mouse_right` drives the mouse itself: pointer 0
+// with id 1 (kept while it hovers after the release) and the mouse button bindings (jump is also
+// bound to BMF_MOUSE_RIGHT). The mouse is only pointer 0.
+static void test_protocol_mouse(bmf_test* t) {
+    bmf_game_desc game = protocol_test_game();
+    protocol_test_start(t, &game);
+    protocol_expect(t, "pointer 0 2 1 down mouse", "{\"ok\":1}\n", __LINE__);
+    protocol_expect(t, "step 1", "{\"ok\":1,\"tick\":1}\n", __LINE__);
+    protocol_expect(t, "dump aim", "{\"ok\":1,\"fields\":{\"aim\":[2,1],\"aim.down\":1}}\n", __LINE__);
+    protocol_expect(t, "pointer 0 3 1 up mouse", "{\"ok\":1}\n", __LINE__);
+    protocol_expect(t, "step 2", "{\"ok\":1,\"tick\":3}\n", __LINE__);
+    protocol_expect(t, "dump aim", "{\"ok\":1,\"fields\":{\"aim\":[3,1],\"aim.down\":0}}\n", __LINE__);   // hovering: still pointer 0
+    bmf_input in;
+    bmf_input_sample_tick(&in);
+    bmf_check(t, in.pointer[0].id == 1 && !in.pointer[0].down, __FILE__, __LINE__, "the hovering mouse keeps id 1 in slot 0");
+    protocol_expect(t, "pointer 0 3 1 down mouse_right", "{\"ok\":1}\n", __LINE__);
+    protocol_expect(t, "step 1", "{\"ok\":1,\"tick\":4}\n", __LINE__);
+    protocol_expect(t, "dump jump", "{\"ok\":1,\"fields\":{\"jump.down\":1,\"jump.presses\":1,\"jump.releases\":0}}\n", __LINE__);
+    protocol_expect(t, "dump aim", "{\"ok\":1,\"fields\":{\"aim\":[3,1],\"aim.down\":0}}\n", __LINE__);   // the right button is no pointer press
+    protocol_expect(t, "pointer 0 3 1 up mouse_right screen", "{\"ok\":1}\n", __LINE__);
+    protocol_expect(t, "step 1", "{\"ok\":1,\"tick\":5}\n", __LINE__);
+    protocol_expect(t, "get jump.down", "{\"ok\":1,\"path\":\"jump.down\",\"value\":0}\n", __LINE__);
+    // wheel (2-12 friction): jump is also bound to BMF_MOUSE_WHEEL_UP; two notches are two presses
+    // on consecutive taps, a half notch waits for the other half, a notch down presses nothing here.
+    protocol_expect(t, "wheel 0 2", "{\"ok\":1}\n", __LINE__);
+    protocol_expect(t, "step 4", "{\"ok\":1,\"tick\":9}\n", __LINE__);
+    protocol_expect(t, "dump jump", "{\"ok\":1,\"fields\":{\"jump.down\":0,\"jump.presses\":3,\"jump.releases\":3}}\n", __LINE__);
+    protocol_expect(t, "wheel 0 0.5", "{\"ok\":1}\n", __LINE__);
+    protocol_expect(t, "step 1", "{\"ok\":1,\"tick\":10}\n", __LINE__);
+    protocol_expect(t, "get jump.presses", "{\"ok\":1,\"path\":\"jump.presses\",\"value\":3}\n", __LINE__);
+    protocol_expect(t, "wheel 0 0.5", "{\"ok\":1}\n", __LINE__);
+    protocol_expect(t, "wheel 0 -1", "{\"ok\":1}\n", __LINE__);
+    protocol_expect(t, "step 2", "{\"ok\":1,\"tick\":12}\n", __LINE__);
+    protocol_expect(t, "get jump.presses", "{\"ok\":1,\"path\":\"jump.presses\",\"value\":4}\n", __LINE__);
+    protocol_expect(t, "wheel 0 x", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: wheel DX DY (notches, +y up)\"}\n", __LINE__);
+    protocol_expect(t, "pointer 1 0 0 down mouse", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"the mouse is pointer 0 (id 1)\"}\n", __LINE__);
+    protocol_test_finish();
+}
+
 // ---------------------------------------------------------------- protocol.audio (task 1B-62)
 // The game plays sound 7 (bound to a 0.1 s tone) and sound 8 (unbound) in its first tick.
 static void protocol_audio_tick(bmf_ctx* cx, void* state, const bmf_input* in) {
@@ -393,10 +433,10 @@ static void test_protocol_audio(bmf_test* t) {
     protocol_test_start(t, &game);
     protocol_expect(t, "audio", "{\"ok\":1,\"mode\":\"closed\",\"device_rate\":0,\"device_channels\":0,\"period_frames\":0,\"buffer_frames\":0,"
                     "\"frames_rendered\":0,\"underruns\":0,\"opens\":0,\"voices_playing\":0,\"plays\":0,\"voices_stolen\":0,\"plays_dropped\":0,"
-                    "\"commands_dropped\":0,\"sfx_played\":0,\"sfx_silent\":0,\"sfx_dropped\":0}\n", __LINE__);
+                    "\"commands_dropped\":0,\"music_blocks\":0,\"sfx_played\":0,\"sfx_silent\":0,\"sfx_dropped\":0}\n", __LINE__);
     static i16 tone[4800];
     for (i32 i = 0; i < 4800; i++) tone[i] = (i16)((i / 50) % 2 ? 8000 : -8000);
-    bmf_mixer_sound sound = { tone, 4800, 1, 48000 };
+    bmf_mixer_sound sound = { tone, 4800, 1, 48000, 0 };
     bmf_core_sound_set(7, sound);
     bmf_core_audio_open(1);   // the null device: the audio thread renders in real time and discards
     protocol_expect(t, "step 1", "{\"ok\":1,\"tick\":1}\n", __LINE__);
@@ -413,11 +453,55 @@ static void test_protocol_audio(bmf_test* t) {
     char message[1400];
     bmf_fmt_buf(message, (i32)sizeof message, "audio after a bound and an unbound sfx: %s", text);
     bmf_check(t, protocol_audio_has(text, "\"mode\":\"null\"") && protocol_audio_has(text, "\"period_frames\":480") &&
-              protocol_audio_has(text, "\"plays\":1,") && protocol_audio_has(text, "\"plays_dropped\":0,\"commands_dropped\":0,\"sfx_played\":2,\"sfx_silent\":1,\"sfx_dropped\":0}") &&
+              protocol_audio_has(text, "\"plays\":1,") && protocol_audio_has(text, "\"plays_dropped\":0,\"commands_dropped\":0,\"music_blocks\":0,\"sfx_played\":2,\"sfx_silent\":1,\"sfx_dropped\":0}") &&
               !protocol_audio_has(text, "\"frames_rendered\":0,"), __FILE__, __LINE__, message);
     bmf_test_note(t, text);
+
+    // audio export (task 2-05): the bound tone as a mono 16-bit 48 kHz WAV, byte for byte; the
+    // response names the codec and hashes the samples (task 2-30).
+    char expected_export[400];
+    bmf_fmt_buf(expected_export, (i32)sizeof expected_export,
+                "{\"ok\":1,\"path\":\"out/test/protocol_audio.wav\",\"id\":7,\"frames\":4800,\"channels\":1,\"sample_rate\":48000,\"bytes\":9644,"
+                "\"codec\":\"pcm16\",\"pcm_hash\":\"%016lx\"}\n", bmf_hash(tone, 9600, 0));
+    protocol_expect(t, "audio export 7 out/test/protocol_audio.wav", expected_export, __LINE__);
+    bmf_arena* arena = bmf_core_memory()->frame.base ? &bmf_core_memory()->frame : 0;
+    bmf_str file = { 0, 0 };
+    b32 read = arena && bmf_platform_file_read("out/test/protocol_audio.wav", arena, &file) == BMF_OK;
+    static const u8 header[44] = { 'R', 'I', 'F', 'F', 0xA4, 0x25, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 1, 0,
+                                   0x80, 0xBB, 0, 0, 0x00, 0x77, 1, 0, 2, 0, 16, 0, 'd', 'a', 't', 'a', 0x80, 0x25, 0, 0 };
+    bmf_check(t, read && file.len == 9644 && bmf_memcmp(file.ptr, header, 44) == 0 && bmf_memcmp(file.ptr + 44, tone, 9600) == 0,
+              __FILE__, __LINE__, "the WAV file: RIFF header, then the samples");
+    if (arena) bmf_arena_reset(arena);
+    // Music (task 2-30): an ADPCM sound exports its decoded samples, decoded block by block.
+    static u8 adpcm[19 * BMF_ADPCM_CHANNEL_BYTES];
+    static i16 decoded[19 * BMF_ADPCM_BLOCK_FRAMES];
+    bmf_adpcm_encode(tone, 4800, 1, adpcm);
+    for (i32 b = 0; b < 19; b++) bmf_adpcm_decode_block(adpcm, 4800, 1, b, decoded + b * BMF_ADPCM_BLOCK_FRAMES);
+    bmf_mixer_sound music = { 0, 4800, 1, 48000, adpcm };
+    bmf_core_sound_set(9, music);
+    bmf_fmt_buf(expected_export, (i32)sizeof expected_export,
+                "{\"ok\":1,\"path\":\"out/test/protocol_music.wav\",\"id\":9,\"frames\":4800,\"channels\":1,\"sample_rate\":48000,\"bytes\":9644,"
+                "\"codec\":\"adpcm4\",\"pcm_hash\":\"%016lx\"}\n", bmf_hash(decoded, 9600, 0));
+    protocol_expect(t, "audio export 9 out/test/protocol_music.wav", expected_export, __LINE__);
+    read = arena && bmf_platform_file_read("out/test/protocol_music.wav", arena, &file) == BMF_OK;
+    bmf_check(t, read && file.len == 9644 && bmf_memcmp(file.ptr, header, 44) == 0 && bmf_memcmp(file.ptr + 44, decoded, 9600) == 0,
+              __FILE__, __LINE__, "the music WAV file: the same header, then the decoded samples");
+    if (arena) bmf_arena_reset(arena);
+    bmf_mixer_sound unbound = { 0, 0, 0, 0, 0 };
+    bmf_core_sound_set(9, unbound);
+    protocol_expect(t, "audio export 8 out/test/x.wav",
+                    "{\"ok\":0,\"error\":\"bad_value\",\"detail\":\"no sound under id 8 (asset ids from assets.h, bound ids from bmf_sfx_bind)\"}\n", __LINE__);
+    protocol_expect(t, "audio export 7", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: audio | audio export ID PATH (a sound as a 16-bit WAV file) | audio preset NAME (its bmf_sfx_desc)\"}\n", __LINE__);
+    // audio preset (2-10 friction): every field of a preset, as bmf_sfx_preset returns it.
+    protocol_capture.length = 0;
+    bmf_protocol_execute(bmf_str_from_cstr("audio preset jump"));
+    bmf_check(t, protocol_audio_has(protocol_capture.text, "{\"ok\":1,\"preset\":\"jump\",\"wave\":\"") &&
+              protocol_audio_has(protocol_capture.text, "\"repeat\":") && protocol_audio_has(protocol_capture.text, "\"seed\":"),
+              __FILE__, __LINE__, protocol_capture.text);
+    protocol_expect(t, "audio preset tuba", "{\"ok\":0,\"error\":\"bad_value\",\"detail\":\"no preset 'tuba' (jump, coin, hit, explosion, power_up, ...: bmf_sfx_preset_name)\"}\n", __LINE__);
+
     bmf_core_audio_close();
-    bmf_mixer_sound none = { 0, 0, 0, 0 };
+    bmf_mixer_sound none = { 0, 0, 0, 0, 0 };
     bmf_core_sound_set(7, none);
     protocol_test_finish();
 }
@@ -497,7 +581,7 @@ static void test_protocol_process(bmf_test* t) {
     u32 code = protocol_test_spawn("--headless --control --no-gpu", script, length, out, (i32)sizeof out);
     const char* expected =
         "{\"event\":\"start\",\"game\":\"protocol_test\",\"tick_rate\":60,\"seed\":0,\"mode\":\"headless\",\"gpu\":\"null\",\"assets\":0,\"link\":\"static\"}\n"
-        "{\"ok\":1,\"bmf\":0,\"game\":\"protocol_test\",\"tick_rate\":60}\n"
+        "{\"ok\":1,\"bmf\":1,\"game\":\"protocol_test\",\"tick_rate\":60}\n"
         "{\"ok\":1,\"tick\":3}\n"
         "{\"ok\":1}\n"
         "{\"ok\":1,\"path\":\"jump.presses\",\"value\":0}\n"
@@ -506,7 +590,7 @@ static void test_protocol_process(bmf_test* t) {
         "{\"ok\":1,\"path\":\"jump.releases\",\"value\":1}\n"
         "{\"ok\":1,\"fields\":{\"jump.down\":0,\"jump.presses\":1,\"jump.releases\":1}}\n"
         "{\"ok\":0,\"error\":\"line_too_long\",\"detail\":\"a request line is at most 4095 bytes\"}\n"
-        "{\"ok\":0,\"error\":\"unknown_command\",\"detail\":\"no command 'bogus' (help, hello, step, run, pause, press, axis, pointer, key, get, set, expect, dump, watch, unwatch, hash, snap, shot, audio, record, replay, profile, mem, log, phys, reload, quit)\"}\n"
+        "{\"ok\":0,\"error\":\"unknown_command\",\"detail\":\"no command 'bogus' (help, hello, step, run, pause, press, axis, pointer, key, wheel, get, set, expect, dump, watch, unwatch, hash, snap, restart, shot, audio, record, replay, profile, mem, log, phys, reload, quit)\"}\n"
         "{\"ok\":1}\n"
         "{\"event\":\"quit\",\"tick\":5,";   // frames depends on how lines were batched
     char message[2048];
@@ -531,4 +615,119 @@ static void test_protocol_process(bmf_test* t) {
     code = protocol_test_spawn("--control --tick-rate 7", "", 0, out, (i32)sizeof out);
     bmf_check(t, code == 1 && bmf_str_find(bmf_str_from_cstr(out), bmf_str_from_cstr("\"error\":\"bad_args\""), 0) >= 0, __FILE__, __LINE__, out);
 #endif
+}
+
+// ---------------------------------------------------------------- protocol.hardware_gpu (task 2-06)
+// `--headless --hardware-gpu` runs on the device a hardware request gets (WARP where the machine
+// has no hardware adapter); plain `--headless` on WARP. The adapter comes from `profile`'s report.
+static void test_protocol_hardware_gpu(bmf_test* t) {
+#if BMF_OS_WINDOWS
+    gpu_d3d11_test_init(t, 0, 0, 0, 0);   // what a hardware request gets in this process
+    char expected[160], message[2048];
+    bmf_fmt_buf(expected, (i32)sizeof expected, "\"adapter\":\"%s\",\"software\":%i", gpu_d3d11.adapter_name, gpu_d3d11.warp ? 1 : 0);
+    bmf_gpu_shutdown();
+    static char out[16384];
+    u32 code = protocol_test_spawn("--headless --hardware-gpu --control", "profile 2\nquit\n", 15, out, (i32)sizeof out);
+    bmf_fmt_buf(message, (i32)sizeof message, "expected %s; exit %u, output:\n%s", expected, code, out);
+    bmf_check(t, code == 0 && bmf_str_find(bmf_str_from_cstr(out), bmf_str_from_cstr(expected), 0) >= 0, __FILE__, __LINE__, message);
+    code = protocol_test_spawn("--headless --control", "profile 2\nquit\n", 15, out, (i32)sizeof out);
+    bmf_check(t, code == 0 && bmf_str_find(bmf_str_from_cstr(out), bmf_str_from_cstr("\"adapter\":\"Microsoft Basic Render Driver\",\"software\":1"), 0) >= 0,
+              __FILE__, __LINE__, out);
+    bmf_test_note(t, expected);
+#endif
+}
+
+// ---------------------------------------------------------------- protocol.present (task 2-01)
+// A game with a presentation block: the present callback runs once after init (2-05: zeroed block,
+// empty input) and after every tick with the new state;
+// draw sees it as cx->present; the protocol reads and writes it (get, set, dump); a set there is
+// not hashed; snap save/load restores it; a tick that reads it crashes in a debug build.
+typedef struct present_test_state { i32 ticks; i32 value; } present_test_state;
+typedef struct present_test_block { i32 seen; i32 last_value; f32 smooth; } present_test_block;
+static const bmf_field PRESENT_TEST_FIELDS[] = {
+    { "ticks", BMF_FIELD_I32, offsetof(present_test_state, ticks), 1, 0 },
+    { "value", BMF_FIELD_I32, offsetof(present_test_state, value), 1, 0 },
+};
+static const bmf_field PRESENT_TEST_BLOCK_FIELDS[] = {
+    { "seen", BMF_FIELD_I32, offsetof(present_test_block, seen), 1, 0 },
+    { "last_value", BMF_FIELD_I32, offsetof(present_test_block, last_value), 1, 0 },
+    { "smooth", BMF_FIELD_F32, offsetof(present_test_block, smooth), 1, 0 },
+};
+static struct { i32 draw_seen; b32 tick_reads; const void* leaked; } present_test;
+static void present_test_init(bmf_ctx* cx, void* state, u64 seed) {}
+static void present_test_tick(bmf_ctx* cx, void* state, const bmf_input* in) {
+    present_test_state* s = (present_test_state*)state;
+    s->ticks++;
+    s->value += 3;
+    if (present_test.tick_reads) present_test.draw_seen = ((const present_test_block*)present_test.leaked)->seen;   // planted: reads the block in tick
+}
+static void present_test_present(bmf_ctx* cx, const void* state, void* present, const bmf_input* in) {
+    const present_test_state* s = (const present_test_state*)state;
+    present_test_block* p = (present_test_block*)present;
+    p->seen++;
+    p->last_value = s->value;
+    p->smooth += ((f32)s->value - p->smooth) * 0.5f;
+    present_test.leaked = present;
+}
+static void present_test_draw(bmf_ctx* cx, const void* state, f32 alpha) {
+    if (cx->present) present_test.draw_seen = ((const present_test_block*)cx->present)->seen;
+}
+static bmf_game_desc present_test_game(void) {
+    bmf_game_desc game;
+    bmf_memset(&game, 0, sizeof game);
+    game.api_version = BMF_API_VERSION;
+    game.name = "present_test";
+    game.state_size = (i32)sizeof(present_test_state);
+    game.fields = PRESENT_TEST_FIELDS;
+    game.field_count = 2;
+    game.state_layout_hash = bmf_fields_hash(game.fields, game.field_count);
+    game.init = present_test_init;
+    game.tick = present_test_tick;
+    game.draw = present_test_draw;
+    game.present_size = (i32)sizeof(present_test_block);
+    game.present_fields = PRESENT_TEST_BLOCK_FIELDS;
+    game.present_field_count = 3;
+    game.present = present_test_present;
+    return game;
+}
+
+static void test_protocol_present(bmf_test* t) {
+    char error[BMF_CORE_ERROR_MAX];
+    bmf_game_desc game = present_test_game();
+    bmf_core_options options;
+    bmf_memset(&options, 0, sizeof options);
+    options.time_scale = 1.0f;
+    options.control = 1;
+    bmf_check_eq_i64(t, bmf_core_start(&game, &options, error, (i32)sizeof error), BMF_OK, __FILE__, __LINE__, error);
+    bmf_protocol_begin(protocol_test_output, 0);
+    protocol_expect(t, "get seen", "{\"ok\":1,\"path\":\"seen\",\"value\":1}\n", __LINE__);   // present ran after init
+    protocol_expect(t, "step 4", "{\"ok\":1,\"tick\":4}\n", __LINE__);
+    protocol_expect(t, "get seen", "{\"ok\":1,\"path\":\"seen\",\"value\":5}\n", __LINE__);
+    protocol_expect(t, "get last_value", "{\"ok\":1,\"path\":\"last_value\",\"value\":12}\n", __LINE__);
+    protocol_expect(t, "dump", "{\"ok\":1,\"fields\":{\"tick\":4,\"ticks\":4,\"value\":12},\"present\":{\"seen\":5,\"last_value\":12,\"smooth\":9.1875}}\n", __LINE__);
+    u64 hash = bmf_core_state_hash();
+    protocol_expect(t, "set smooth 2.5", "{\"ok\":1,\"path\":\"smooth\",\"value\":2.5}\n", __LINE__);
+    bmf_check(t, bmf_core_state_hash() == hash, __FILE__, __LINE__, "a set in the presentation block does not change the state hash");
+    protocol_expect(t, "snap save a", "{\"ok\":1,\"name\":\"a\",\"tick\":4}\n", __LINE__);
+    protocol_expect(t, "step 2", "{\"ok\":1,\"tick\":6}\n", __LINE__);
+    protocol_expect(t, "snap load a", "{\"ok\":1,\"name\":\"a\",\"tick\":4}\n", __LINE__);
+    protocol_expect(t, "get smooth", "{\"ok\":1,\"path\":\"smooth\",\"value\":2.5}\n", __LINE__);
+    bmf_core_draw(0.0f);
+    bmf_check_eq_i64(t, present_test.draw_seen, 5, __FILE__, __LINE__, "draw sees the block as cx->present (the snapshot's copy)");
+    protocol_expect(t, "get nothere", "{\"ok\":0,\"error\":\"unknown_path\",\"detail\":\"no field 'nothere' (dump lists the fields)\"}\n", __LINE__);
+    bmf_protocol_end();
+    bmf_core_stop();
+}
+
+// A tick that reads the presentation block crashes in a debug build (expected crash).
+static void test_protocol_present_read_in_tick(bmf_test* t) {
+    char error[BMF_CORE_ERROR_MAX];
+    bmf_game_desc game = present_test_game();
+    bmf_core_options options;
+    bmf_memset(&options, 0, sizeof options);
+    options.time_scale = 1.0f;
+    bmf_check_eq_i64(t, bmf_core_start(&game, &options, error, (i32)sizeof error), BMF_OK, __FILE__, __LINE__, error);
+    bmf_core_step(1);                 // present ran once: the block's address is known
+    present_test.tick_reads = 1;
+    bmf_core_step(1);                 // the planted read in tick
 }

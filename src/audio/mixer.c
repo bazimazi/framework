@@ -27,7 +27,7 @@ static b32 mixer_push(bmf_mixer* m, const bmf_mixer_command* command) {
 
 u32 bmf_mixer_play(bmf_mixer* m, const bmf_mixer_play_desc* desc) {
     const bmf_mixer_sound* s = &desc->sound;
-    BMF_ASSERT(s->samples != 0 && s->frame_count >= 1 && "bmf_mixer_play: the sound has no samples");
+    BMF_ASSERT((s->samples != 0) != (s->adpcm != 0) && s->frame_count >= 1 && "bmf_mixer_play: the sound needs samples or adpcm blocks (one of them)");
     BMF_ASSERT((s->channel_count == 1 || s->channel_count == 2) && "bmf_mixer_play: channel_count must be 1 or 2");
     BMF_ASSERT(s->sample_rate >= 8000 && s->sample_rate <= 192000 && "bmf_mixer_play: sample_rate must be 8000..192000");
     BMF_ASSERT(desc->gain >= 0.0f && desc->gain <= 1.0f && "bmf_mixer_play: gain must be 0..1");
@@ -161,10 +161,12 @@ static void mixer_apply_play(bmf_mixer* m, const bmf_mixer_command* command) {
     }
     bmf_memset(slot, 0, (i64)sizeof *slot);
     slot->samples = desc->sound.samples;
+    slot->adpcm = desc->sound.adpcm;
     slot->frame_count = desc->sound.frame_count;
     slot->channel_count = desc->sound.channel_count;
     slot->sample_rate = desc->sound.sample_rate;
     slot->handle = command->handle;
+    if (m->block_handle == command->handle) m->block_handle = 0;   // handles repeat after 2^32 plays: never reuse a block of another sound
     slot->sequence = m->next_sequence++;
     slot->step = mixer_step(desc->sound.sample_rate, desc->pitch);
     slot->bus = (i32)desc->bus;
@@ -250,6 +252,67 @@ static void mixer_voice_mix(bmf_mixer_voice* v, f32* bus, i32 frames) {
     }
 }
 
+// Fills the block buffer with block `block` of the ADPCM voice v, plus the frame after its last:
+// the next block's stored first frame, frame 0 when the block is the last of a looping sound,
+// silence otherwise (the same frames a PCM voice interpolates towards).
+static void mixer_block_fill(bmf_mixer* m, const bmf_mixer_voice* v, i32 block) {
+    i32 channels = v->channel_count;
+    i32 frames = bmf_adpcm_decode_block(v->adpcm, v->frame_count, channels, block, m->block_frames);
+    i16* after = m->block_frames + frames * channels;
+    if (block + 1 < bmf_adpcm_block_count(v->frame_count)) bmf_adpcm_first_frame(v->adpcm, channels, block + 1, after);
+    else if (v->loop) bmf_adpcm_first_frame(v->adpcm, channels, 0, after);
+    else for (i32 c = 0; c < channels; c++) after[c] = 0;
+    m->block_handle = v->handle;
+    m->block_index = block;
+    bmf_atomic_store_i64(&m->stats.adpcm_blocks, m->stats.adpcm_blocks + 1);
+}
+
+// mixer_voice_mix for an ADPCM voice: the same loop, reading frames i and i + 1 from the block
+// buffer, which is refilled when i enters another block (or another voice used it meanwhile).
+// Frame i + 1 of a block's last frame is the buffer's extra frame, so no frame needs a test.
+static void mixer_voice_mix_adpcm(bmf_mixer* m, bmf_mixer_voice* v, f32* bus, i32 frames) {
+    const f32 sample_scale = 1.0f / 32768.0f;
+    const u64 end = (u64)(u32)v->frame_count << 32;
+    const i16* buffer = m->block_frames;
+    for (i32 f = 0; f < frames; f++) {
+        if (v->position >= end) {
+            if (!v->loop) { v->handle = 0; return; }
+            v->position %= end;
+        }
+        u32 index = (u32)(v->position >> 32);
+        i32 block = (i32)(index / (u32)BMF_ADPCM_BLOCK_FRAMES);
+        if (m->block_handle != v->handle || m->block_index != block) mixer_block_fill(m, v, block);
+        u32 local = index % (u32)BMF_ADPCM_BLOCK_FRAMES;
+        f32 fraction = (f32)((u32)v->position >> 8) * (1.0f / 16777216.0f);   // top 24 bits: exact in f32
+        f32 out_left, out_right;
+        if (v->channel_count == 1) {
+            f32 a = (f32)buffer[local];
+            f32 b = (f32)buffer[local + 1];
+            f32 x = (a + (b - a) * fraction) * sample_scale;
+            out_left = x * v->left;
+            out_right = x * v->right;
+        } else {
+            f32 a_left = (f32)buffer[2 * local], a_right = (f32)buffer[2 * local + 1];
+            f32 b_left = (f32)buffer[2 * local + 2], b_right = (f32)buffer[2 * local + 3];
+            out_left = (a_left + (b_left - a_left) * fraction) * sample_scale * v->left;
+            out_right = (a_right + (b_right - a_right) * fraction) * sample_scale * v->right;
+        }
+        bus[2 * f] += out_left;
+        bus[2 * f + 1] += out_right;
+        if (v->ramp_frames > 0) {
+            v->left += v->left_step;
+            v->right += v->right_step;
+            v->ramp_frames -= 1;
+            if (v->ramp_frames == 0) {
+                v->left = v->target_left;
+                v->right = v->target_right;
+                if (v->stopping) { v->handle = 0; return; }
+            }
+        }
+        v->position += v->step;
+    }
+}
+
 // Passes |x| <= knee unchanged; above, knee + (1 - knee) * u / (1 + u) with u the excess over
 // the knee in units of (1 - knee): continuous value and slope at the knee, below 1 for all x.
 static inline f32 mixer_soft_clip(f32 x, i64* clipped) {
@@ -283,7 +346,9 @@ void bmf_mixer_render(bmf_mixer* m, f32* out, i32 frame_count) {
         for (i32 i = 0; i < BMF_MIXER_SLOT_COUNT; i++) {
             bmf_mixer_voice* v = &m->voices[i];
             if (v->handle == 0) continue;
-            mixer_voice_mix(v, v->bus == BMF_MIXER_BUS_MUSIC ? music : sfx, frames);
+            f32* bus = v->bus == BMF_MIXER_BUS_MUSIC ? music : sfx;
+            if (v->adpcm) mixer_voice_mix_adpcm(m, v, bus, frames);
+            else mixer_voice_mix(v, bus, frames);
         }
         bmf_mixer_ramp* master_gain = &m->bus_gain[BMF_MIXER_BUS_MASTER];
         bmf_mixer_ramp* music_gain = &m->bus_gain[BMF_MIXER_BUS_MUSIC];

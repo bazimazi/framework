@@ -18,8 +18,8 @@ typedef struct math_state {
 } math_state;
 
 static const bmf_field math_fields[] = {
-    { "hashes", BMF_T_U64, offsetof(math_state, hashes), MATH_FUNCTIONS, 0 },
-    { "samples", BMF_T_I64, offsetof(math_state, samples), 1, 0 },
+    { "hashes", BMF_FIELD_U64, offsetof(math_state, hashes), MATH_FUNCTIONS, 0 },
+    { "samples", BMF_FIELD_I64, offsetof(math_state, samples), 1, 0 },
 };
 
 // Integer mixer: input bit patterns from the sample index (no floats involved).

@@ -39,7 +39,7 @@ static void circles_init(bmf_ctx* cx, void* state, u64 seed) {
     bmf_phys_world* w = &s->phys.world;
     // The container: a floor and two walls on one static body.
     bmf_phys_body_desc ground = bmf_phys_body_desc_default();
-    ground.type = BMF_PHYS_STATIC;
+    ground.type = BMF_PHYS_BODY_STATIC;
     bmf_handle ground_body = bmf_phys_body_create(w, &ground);
     bmf_phys_shape_desc wall = bmf_phys_shape_desc_default();
     wall.geometry = bmf_phys_geometry_polygon(bmf_phys_polygon_make_offset_box(16.0f, 1.0f, bmf_v2_make(0.0f, -1.0f), 0.0f));
@@ -67,8 +67,8 @@ static void circles_tick(bmf_ctx* cx, void* state, const bmf_input* in) {
 static void circles_draw(bmf_ctx* cx, const void* state, f32 alpha) {}
 
 static const bmf_field circles_fields[] = {
-    { "ticks", BMF_T_I32, offsetof(circles_state, ticks), 1, 0 },
-    { "phys", BMF_T_PHYS, offsetof(circles_state, phys.world), 1, 0 },
+    { "ticks", BMF_FIELD_I32, offsetof(circles_state, ticks), 1, 0 },
+    { "phys", BMF_FIELD_PHYS, offsetof(circles_state, phys.world), 1, 0 },
 };
 
 static const bmf_game_desc circles_game = {

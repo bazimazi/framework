@@ -8,7 +8,8 @@
 // queue, and device-removed detection.
 // 1A-14b: buffers (dynamic: Map WRITE_DISCARD on the first write of a frame, NO_OVERWRITE after;
 // default: UpdateSubresource1), textures with their views, samplers.
-// 1A-14c: pipelines, draws and readback.
+// 1A-14c: pipelines, draws and readback. 2-02: scissor rectangles (always enabled in the rasterizer
+// state; begin_pass sets the whole target, a draw sets RSSetScissorRects only when it changes).
 //
 // Device requirements: the D3D11.1 runtime (ID3D11DeviceContext1) and the D3D11_OPTIONS
 // ConstantBufferOffsetting and MapNoOverwriteOnDynamicConstantBuffer (uniform bindings with
@@ -112,6 +113,11 @@ typedef struct gpu_d3d11_state {
     i32 readback_width;
     i32 readback_height;
     b32 readback_bgra;                    // swap R and B into RGBA
+
+    // Timing (task 2-40): per ring slot (gpu.h BMF_GPU_TIMING_FRAMES) a TIMESTAMP_DISJOINT query
+    // around the frame and two TIMESTAMP queries per timed pass. All 0 when timing is off.
+    ID3D11Query* timing_disjoint[BMF_GPU_TIMING_FRAMES];
+    ID3D11Query* timing_stamps[BMF_GPU_TIMING_FRAMES][BMF_GPU_TIMING_PASSES * 2];
 } gpu_d3d11_state;
 
 static gpu_d3d11_state gpu_d3d11;
@@ -273,6 +279,11 @@ static void gpu_d3d11_release_all(void) {
     for (i32 i = 0; i < BMF_GPU_MAX_PIPELINES; i++) gpu_d3d11_pipeline_release(&gpu_d3d11.pipelines[i]);
     for (i32 i = 0; i < BMF_GPU_MAX_BINDSETS; i++) gpu_d3d11_bindset_release(&gpu_d3d11.bindsets[i]);
     if (gpu_d3d11.readback_staging) gpu_d3d11.readback_staging->lpVtbl->Release(gpu_d3d11.readback_staging);
+    for (i32 slot = 0; slot < BMF_GPU_TIMING_FRAMES; slot++) {
+        if (gpu_d3d11.timing_disjoint[slot]) gpu_d3d11.timing_disjoint[slot]->lpVtbl->Release(gpu_d3d11.timing_disjoint[slot]);
+        for (i32 i = 0; i < BMF_GPU_TIMING_PASSES * 2; i++)
+            if (gpu_d3d11.timing_stamps[slot][i]) gpu_d3d11.timing_stamps[slot][i]->lpVtbl->Release(gpu_d3d11.timing_stamps[slot][i]);
+    }
     if (gpu_d3d11.frame_latency_waitable) CloseHandle(gpu_d3d11.frame_latency_waitable);
     if (gpu_d3d11.swapchain) gpu_d3d11.swapchain->lpVtbl->Release(gpu_d3d11.swapchain);
     if (gpu_d3d11.info_queue) {
@@ -675,6 +686,7 @@ static void gpu_d3d11_pipeline_create(i32 slot, const bmf_gpu_pipeline_desc* des
                         : desc->cull == BMF_GPU_CULL_FRONT ? (u32)WIN32_D3D11_CULL_FRONT : (u32)WIN32_D3D11_CULL_NONE;
     rasterizer.FrontCounterClockwise = 1;
     rasterizer.DepthClipEnable = 1;
+    rasterizer.ScissorEnable = 1;   // always on: begin_pass sets the whole target, draws change it (task 2-02)
     hr = device->lpVtbl->CreateRasterizerState(device, &rasterizer, &pipeline->rasterizer_state);
     gpu_d3d11_check_create(hr, "CreateRasterizerState", desc->label);
 
@@ -786,6 +798,14 @@ static void gpu_d3d11_draw(i32 pipeline_slot, i32 bindset_slot, const i32* verte
     context->lpVtbl->DrawInstanced(context, (u32)desc->vertex_count, (u32)desc->instance_count, (u32)desc->first_vertex, (u32)desc->first_instance);
 }
 
+// Sets the scissor rectangle for the following draws of the pass (the frontend calls it only when
+// the rectangle changes; off arrives as the whole target). Rasterizer states have ScissorEnable
+// on, so it is never a separate state change.
+static void gpu_d3d11_scissor(const bmf_gpu_scissor* scissor) {
+    RECT rect = { scissor->x, scissor->y, scissor->x + scissor->w, scissor->y + scissor->h };
+    gpu_d3d11.context->lpVtbl->RSSetScissorRects(gpu_d3d11.context, 1, &rect);
+}
+
 // ---------------------------------------------------------------- readback
 // Copies the texture to a new staging texture (the GPU copy is queued; read_end waits for it).
 static void gpu_d3d11_read_begin(i32 slot, i32 width, i32 height, bmf_gpu_format format) {
@@ -886,7 +906,7 @@ static void gpu_d3d11_end_frame(b32 present) {
     gpu_d3d11_drain_messages();
 }
 
-// Binds the pass targets with a full-target viewport and applies the clears. `depth_slot` is -1
+// Binds the pass targets with a full-target viewport and scissor and applies the clears. `depth_slot` is -1
 // for no depth target.
 static void gpu_d3d11_begin_pass(i32 color_slot, i32 depth_slot, i32 width, i32 height, const bmf_gpu_pass_desc* desc) {
     ID3D11DeviceContext* context = gpu_d3d11.context;
@@ -902,12 +922,72 @@ static void gpu_d3d11_begin_pass(i32 color_slot, i32 depth_slot, i32 width, i32 
     context->lpVtbl->OMSetRenderTargets(context, 1, &color_view, depth_view);
     D3D11_VIEWPORT viewport = { 0.0f, 0.0f, (f32)width, (f32)height, 0.0f, 1.0f };
     context->lpVtbl->RSSetViewports(context, 1, &viewport);
+    RECT whole = { 0, 0, width, height };   // the scissor is off at pass start (always enabled in the rasterizer state)
+    context->lpVtbl->RSSetScissorRects(context, 1, &whole);
     if (desc->color_load == BMF_GPU_LOAD_CLEAR) {
         f32 color[4] = { desc->clear_color.x, desc->clear_color.y, desc->clear_color.z, desc->clear_color.w };
         context->lpVtbl->ClearRenderTargetView(context, color_view, color);
     }
     if (depth_view && desc->depth_load == BMF_GPU_LOAD_CLEAR)
         context->lpVtbl->ClearDepthStencilView(context, depth_view, WIN32_D3D11_CLEAR_DEPTH | WIN32_D3D11_CLEAR_STENCIL, desc->clear_depth, 0);
+}
+
+// ---------------------------------------------------------------- timing (task 2-40)
+// Creates every query of the ring (64 x 9 small objects, about 1 ms on WARP). Returns 0, with
+// none left, when the device cannot make them (then gpu.c reports timing as unavailable).
+static b32 gpu_d3d11_timing_init(void) {
+    D3D11_QUERY_DESC disjoint_desc = { WIN32_D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
+    D3D11_QUERY_DESC stamp_desc = { WIN32_D3D11_QUERY_TIMESTAMP, 0 };
+    b32 ok = 1;
+    for (i32 slot = 0; slot < BMF_GPU_TIMING_FRAMES && ok; slot++) {
+        ok = gpu_d3d11.device->lpVtbl->CreateQuery(gpu_d3d11.device, &disjoint_desc, &gpu_d3d11.timing_disjoint[slot]) >= 0;
+        for (i32 i = 0; i < BMF_GPU_TIMING_PASSES * 2 && ok; i++)
+            ok = gpu_d3d11.device->lpVtbl->CreateQuery(gpu_d3d11.device, &stamp_desc, &gpu_d3d11.timing_stamps[slot][i]) >= 0;
+    }
+    if (ok) return 1;
+    for (i32 slot = 0; slot < BMF_GPU_TIMING_FRAMES; slot++) {
+        if (gpu_d3d11.timing_disjoint[slot]) gpu_d3d11.timing_disjoint[slot]->lpVtbl->Release(gpu_d3d11.timing_disjoint[slot]);
+        gpu_d3d11.timing_disjoint[slot] = 0;
+        for (i32 i = 0; i < BMF_GPU_TIMING_PASSES * 2; i++) {
+            if (gpu_d3d11.timing_stamps[slot][i]) gpu_d3d11.timing_stamps[slot][i]->lpVtbl->Release(gpu_d3d11.timing_stamps[slot][i]);
+            gpu_d3d11.timing_stamps[slot][i] = 0;
+        }
+    }
+    gpu_d3d11_drain_messages();
+    return 0;
+}
+
+// The frame's disjoint query brackets all of its passes (Begin in begin_frame, End in end_frame).
+static void gpu_d3d11_timing_frame_begin(i32 slot) { gpu_d3d11.context->lpVtbl->Begin(gpu_d3d11.context, gpu_d3d11.timing_disjoint[slot]); }
+static void gpu_d3d11_timing_frame_end(i32 slot) { gpu_d3d11.context->lpVtbl->End(gpu_d3d11.context, gpu_d3d11.timing_disjoint[slot]); }
+
+// A timestamp query has only End: the GPU writes its clock when it reaches this point.
+static void gpu_d3d11_timing_stamp(i32 slot, i32 index) { gpu_d3d11.context->lpVtbl->End(gpu_d3d11.context, gpu_d3d11.timing_stamps[slot][index]); }
+
+// Reads the frame in `slot`: its disjoint query first (frequency, and whether the clock was
+// reliable), then 2 * pass_count stamps. GetData answers S_FALSE while the GPU has not got there;
+// DONOTFLUSH unless `flush` (a report waiting outside the frame loop), so the frame loop never
+// adds a flush. Returns a GPU_TIMING_READ_* value (gpu.h).
+static i32 gpu_d3d11_timing_read(i32 slot, i32 pass_count, u64* ticks, u64* frequency, b32 flush) {
+    ID3D11DeviceContext* context = gpu_d3d11.context;
+    u32 flags = flush ? 0u : (u32)WIN32_D3D11_ASYNC_GETDATA_DONOTFLUSH;
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint;
+    bmf_memset(&disjoint, 0, sizeof disjoint);
+    HRESULT hr = context->lpVtbl->GetData(context, gpu_d3d11.timing_disjoint[slot], &disjoint, (u32)sizeof disjoint, flags);
+    gpu_d3d11_check_device_lost(hr, "GetData (timestamp disjoint)");
+    if (hr == WIN32_S_FALSE) return GPU_TIMING_READ_PENDING;
+    if (hr < 0) return GPU_TIMING_READ_INVALID;
+    // Read every stamp even of a disjoint frame: a query whose result was never taken makes the
+    // debug layer warn when it is used again.
+    b32 all = 1;
+    for (i32 i = 0; i < pass_count * 2; i++) {
+        hr = context->lpVtbl->GetData(context, gpu_d3d11.timing_stamps[slot][i], &ticks[i], (u32)sizeof ticks[i], flags);
+        gpu_d3d11_check_device_lost(hr, "GetData (timestamp)");
+        if (hr == WIN32_S_FALSE) return GPU_TIMING_READ_PENDING;   // rare: the disjoint query ends after the stamps
+        if (hr < 0) all = 0;
+    }
+    *frequency = disjoint.Frequency;
+    return disjoint.Disjoint || !all ? GPU_TIMING_READ_INVALID : GPU_TIMING_READ_OK;
 }
 
 #if defined(BMF_BUILD_TESTS)

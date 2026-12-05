@@ -18,6 +18,11 @@ bmf_wgpu_bindset_create
 bmf_wgpu_destroy
 bmf_wgpu_submit
 bmf_wgpu_read_end
+bmf_wgpu_timing_init
+bmf_wgpu_timing_read
 bmf_js_audio_status
 bmf_js_audio_push
 bmf_js_fullscreen
+bmf_js_store_read
+bmf_js_store_write
+bmf_js_vibrate

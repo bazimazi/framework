@@ -1,0 +1,17 @@
+# Effects (fx/view.ts, Game.ts feel): the first landing of seed 3 is a perfect on tick 31
+# (stars, ring, "Perfect" text, white flash, the ball's jelly squash); later a dash (sparks, ring,
+# afterimages, the trail). Particles use their own deterministic RNG in the state, so the shots
+# replay exactly. Task 1B-51 stage F.
+seed 3
+size 960x540
+press dash 1
+step 1
+step 37
+expect stats.perfects 1
+golden perfect
+step 60
+press dash 1
+axis steer 1 0 1
+step 5
+expect stats.dashes 1
+golden dash

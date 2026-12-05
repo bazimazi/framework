@@ -14,7 +14,8 @@
 //   finally   restitution (points that approached faster than the threshold and carried load),
 //             impulses back into the contacts (warm start next step), continuous collision
 //             (phys_toi.c), transforms and AABBs, then islands at rest long enough sleep.
-// Sleeping bodies are skipped everywhere (no integration, constraints only with an awake body).
+// Sleeping bodies are skipped everywhere (no integration, constraints only with an awake body): the
+// body loops walk a list of the moving bodies built once per step after the wake.
 // Bounces: a restitution point still apart (s > 0) is reflected inside the substep that closes its
 // gap (phys_solve_contacts, phys_finish_bounces), so a bounce loses no travel time; the step-end
 // restitution handles points that were already touching (resting, pushed).
@@ -25,7 +26,11 @@
 // speed) with the soft mass and impulse scales of a spring of contact_hertz (capped at a quarter
 // of the substep rate) and contact_damping_ratio; contacts with a static or kinematic body use
 // twice the stiffness. Normal impulses accumulate clamped at >= 0; friction is Coulomb, clamped
-// to +-friction * normal impulse, along the tangent (normal rotated -90 degrees).
+// to +-friction * normal impulse, along the tangent (normal rotated -90 degrees). Rolling
+// resistance (2-06, pairs with a circle or capsule whose rolling_resistance > 0 only, a list of
+// their own) is an angular impulse on the relative spin after each contact pass, clamped to
+// +-(rolling_resistance x radius) * the contact's normal impulse, accumulated over the substeps of
+// one step (warm started within the step, not across).
 // Only IEEE basic operations and sqrt: deterministic.
 // bmf-lint: sim
 
@@ -69,15 +74,25 @@ typedef struct phys_constraint {
     phys_constraint_point points[BMF_PHYS_MAX_MANIFOLD_POINTS];
 } phys_constraint;
 
+// Rolling resistance (2-06): one per contact constraint whose pair has a circle or capsule with
+// rolling_resistance > 0, in constraint order, in a dense list of its own (empty in most worlds:
+// then the solver does exactly what it did before, and the contact constraints keep their size).
+typedef struct phys_rolling_constraint {
+    i32 constraint;             // index in the contact constraints
+    f32 lever;                  // the larger rolling_resistance x radius of the pair's circles and capsules
+    f32 mass;                   // 1 / (inv_inertia_a + inv_inertia_b), 0 when neither turns
+    f32 impulse;                // accumulated over this step's substeps (not carried to the next step)
+} phys_rolling_constraint;
+
 static inline f32 phys_cross(bmf_v2 a, bmf_v2 b) { return a.x * b.y - a.y * b.x; }
 static inline bmf_v2 phys_cross_sv(f32 s, bmf_v2 v) { return bmf_v2_make(-s * v.y, s * v.x); }   // s x v
 
-// Velocities and positions of the bodies in one step (applied to the world at the end).
-static void phys_integrate_velocities(bmf_phys_world* w, f32 h) {
-    const bmf_pool_slot* slots = phys_body_slots(w);
-    for (i32 i = 0; i < w->bodies.live_count; i++) {
-        i32 b = bmf_pool_dense_slot(slots, i);
-        if ((phys_body_flags(w)[b] & (BODY_TYPE_MASK | BODY_ASLEEP)) != BMF_PHYS_DYNAMIC) continue;   // awake dynamic only
+// Velocities and positions of the moving bodies (awake dynamic and kinematic, dense order; see
+// phys_solve) in one step (applied to the world at the end).
+static void phys_integrate_velocities(bmf_phys_world* w, const i32* moving, i32 moving_count, f32 h) {
+    for (i32 i = 0; i < moving_count; i++) {
+        i32 b = moving[i];
+        if ((phys_body_flags(w)[b] & BODY_TYPE_MASK) != BMF_PHYS_BODY_DYNAMIC) continue;   // awake dynamic only
         const phys_mass* m = &phys_masses(w)[b];
         const phys_body_params* p = &phys_params(w)[b];
         bmf_v2 acceleration = bmf_v2_add(bmf_v2_scale(w->gravity, p->gravity_scale), bmf_v2_scale(phys_forces(w)[b], m->inv_mass));
@@ -88,11 +103,9 @@ static void phys_integrate_velocities(bmf_phys_world* w, f32 h) {
     }
 }
 
-static void phys_integrate_positions(bmf_phys_world* w, f32 h) {
-    const bmf_pool_slot* slots = phys_body_slots(w);
-    for (i32 i = 0; i < w->bodies.live_count; i++) {
-        i32 b = bmf_pool_dense_slot(slots, i);
-        if ((phys_body_flags(w)[b] & BODY_TYPE_MASK) == BMF_PHYS_STATIC || (phys_body_flags(w)[b] & BODY_ASLEEP)) continue;
+static void phys_integrate_positions(bmf_phys_world* w, const i32* moving, i32 moving_count, f32 h) {
+    for (i32 i = 0; i < moving_count; i++) {
+        i32 b = moving[i];
         phys_centers(w)[b] = bmf_v2_add(phys_centers(w)[b], bmf_v2_scale(phys_velocities(w)[b], h));
         bmf_rot q = phys_transforms(w)[b].rotation;
         f32 turn = h * phys_angular_velocities(w)[b];
@@ -114,7 +127,17 @@ static inline f32 phys_shape_radius(const bmf_phys_geometry* g) {
     }
 }
 
-static i32 phys_prepare(bmf_phys_world* w, phys_constraint* constraints, f32 h) {
+// rolling_resistance x radius of a circle or capsule shape (slot s); 0 for every other shape.
+static inline f32 phys_rolling_lever(const bmf_phys_world* w, i32 s) {
+    f32 resistance = phys_materials(w)[s].rolling_resistance;
+    if (resistance == 0.0f) return 0.0f;
+    const bmf_phys_geometry* g = &phys_geometries(w)[s];
+    if (g->type == BMF_PHYS_SHAPE_CIRCLE) return resistance * g->circle.radius;
+    if (g->type == BMF_PHYS_SHAPE_CAPSULE) return resistance * g->capsule.radius;
+    return 0.0f;
+}
+
+static i32 phys_prepare(bmf_phys_world* w, phys_constraint* constraints, f32 h, phys_rolling_constraint* rolling, i32* rolling_count) {
     phys_soft soft = phys_make_soft(bmf_fminf(w->contact_hertz, 0.25f / h), w->contact_damping_ratio, h);
     phys_soft static_soft = phys_make_soft(2.0f * bmf_fminf(w->contact_hertz, 0.25f / h), w->contact_damping_ratio, h);
     i32 count = 0;
@@ -122,7 +145,7 @@ static i32 phys_prepare(bmf_phys_world* w, phys_constraint* constraints, f32 h) 
         const phys_contact* contact = &phys_contacts(w)[k];
         if ((contact->flags & PHYS_CONTACT_SENSOR) || contact->manifold.point_count == 0) continue;   // speculative points count too
         u32 flags_a = phys_body_flags(w)[phys_shape_bodies(w)[contact->shape_a]], flags_b = phys_body_flags(w)[phys_shape_bodies(w)[contact->shape_b]];
-        if ((flags_a & (BODY_TYPE_MASK | BODY_ASLEEP)) != BMF_PHYS_DYNAMIC && (flags_b & (BODY_TYPE_MASK | BODY_ASLEEP)) != BMF_PHYS_DYNAMIC) continue;   // nothing awake
+        if ((flags_a & (BODY_TYPE_MASK | BODY_ASLEEP)) != BMF_PHYS_BODY_DYNAMIC && (flags_b & (BODY_TYPE_MASK | BODY_ASLEEP)) != BMF_PHYS_BODY_DYNAMIC) continue;   // nothing awake
         phys_constraint* c = &constraints[count++];
         c->contact = k;
         c->body_a = phys_shape_bodies(w)[contact->shape_a];
@@ -139,6 +162,15 @@ static i32 phys_prepare(bmf_phys_world* w, phys_constraint* constraints, f32 h) 
         b32 dynamic_pair = c->inv_mass_a > 0.0f && c->inv_mass_b > 0.0f;
         c->soft = dynamic_pair ? soft : static_soft;
         c->point_count = contact->manifold.point_count;
+        f32 lever = bmf_fmaxf(phys_rolling_lever(w, contact->shape_a), phys_rolling_lever(w, contact->shape_b));
+        if (lever > 0.0f) {
+            phys_rolling_constraint* r = &rolling[(*rolling_count)++];
+            f32 k_rolling = c->inv_inertia_a + c->inv_inertia_b;
+            r->constraint = count - 1;
+            r->lever = lever;
+            r->mass = k_rolling > 0.0f ? 1.0f / k_rolling : 0.0f;
+            r->impulse = 0.0f;
+        }
         bmf_v2 center_a = phys_centers(w)[c->body_a], center_b = phys_centers(w)[c->body_b];
         bmf_rot qa = phys_transforms(w)[c->body_a].rotation, qb = phys_transforms(w)[c->body_b].rotation;
         bmf_v2 va = phys_velocities(w)[c->body_a], vb = phys_velocities(w)[c->body_b];
@@ -273,6 +305,36 @@ static void phys_solve_contacts(bmf_phys_world* w, phys_constraint* constraints,
     }
 }
 
+// Rolling resistance, after the contacts of a pass (and its warm start after theirs): an angular
+// impulse against the relative spin of the pair, at most lever x the constraint's normal impulse
+// (its points that did not bounce). Friction ties a rolling ball's spin to its speed, so braking
+// the spin slows the ball.
+static void phys_warm_start_rolling(bmf_phys_world* w, const phys_constraint* constraints, const phys_rolling_constraint* rolling, i32 count) {
+    for (i32 k = 0; k < count; k++) {
+        const phys_rolling_constraint* r = &rolling[k];
+        const phys_constraint* c = &constraints[r->constraint];
+        phys_angular_velocities(w)[c->body_a] -= c->inv_inertia_a * r->impulse;
+        phys_angular_velocities(w)[c->body_b] += c->inv_inertia_b * r->impulse;
+    }
+}
+
+static void phys_solve_rolling(bmf_phys_world* w, const phys_constraint* constraints, phys_rolling_constraint* rolling, i32 count) {
+    for (i32 k = 0; k < count; k++) {
+        phys_rolling_constraint* r = &rolling[k];
+        const phys_constraint* c = &constraints[r->constraint];
+        f32 normal_impulse = 0.0f;
+        for (i32 i = 0; i < c->point_count; i++)
+            if (!c->points[i].bounced) normal_impulse += c->points[i].normal_impulse;
+        f32 relative_spin = phys_angular_velocities(w)[c->body_b] - phys_angular_velocities(w)[c->body_a];
+        f32 max_impulse = r->lever * normal_impulse;
+        f32 new_impulse = bmf_clampf(r->impulse - r->mass * relative_spin, -max_impulse, max_impulse);
+        f32 impulse = new_impulse - r->impulse;
+        r->impulse = new_impulse;
+        phys_angular_velocities(w)[c->body_a] -= c->inv_inertia_a * impulse;
+        phys_angular_velocities(w)[c->body_b] += c->inv_inertia_b * impulse;
+    }
+}
+
 // After a substep's positions: bounced points get their outgoing normal speed.
 static void phys_finish_bounces(bmf_phys_world* w, phys_constraint* constraints, i32 count) {
     for (i32 k = 0; k < count; k++) {
@@ -316,30 +378,62 @@ void phys_solve(bmf_phys_world* w, f32 dt, bmf_arena* arena) {
     i32 substeps = w->substeps;
     f32 h = dt / (f32)substeps;
     f32 inv_h = 1.0f / h;
-    // Islands (1B-10): wake every island an awake body (or a moving kinematic one) touches.
-    i32* islands = phys_islands_build(w, arena);
-    phys_islands_wake(w, islands, arena);
+    const bmf_pool_slot* slots = phys_body_slots(w);
+    // Islands (1B-10): wake every island an awake body (or a moving kinematic one) touches. With no
+    // active body nothing can wake (and nothing is awake to sleep): no islands.
+    b32 any_active = 0;
+    for (i32 i = 0; i < w->bodies.live_count && !any_active; i++) any_active = phys_body_active(w, bmf_pool_dense_slot(slots, i));
+    i32* islands = 0;
+    if (any_active) {
+        bmf_zone_begin(BMF_ZONE_PHYS_ISLANDS);
+        islands = phys_islands_build(w, arena);
+        phys_islands_wake(w, islands, arena);
+        bmf_zone_end(BMF_ZONE_PHYS_ISLANDS);
+    }
+    bmf_zone_begin(BMF_ZONE_PHYS_SOLVER);   // the moving list, constraint setup, substeps, restitution
+    // The moving bodies after the wake (awake dynamic, and kinematic even at rest: its rotation is
+    // renormalized like a moving one's), dense order: the only ones integrated, swept and given new
+    // boxes. Sleeping and static bodies cost this one pass (forces: see the end).
+    i32* moving = (i32*)bmf_arena_push(arena, (i64)(w->bodies.live_count > 0 ? w->bodies.live_count : 1) * (i64)sizeof(i32));
+    i32 moving_count = 0, awake_count = 0;
+    b32 resting_force = 0;   // a body outside the list holds a force or torque (bits: -0 counts)
+    for (i32 i = 0; i < w->bodies.live_count; i++) {
+        i32 b = bmf_pool_dense_slot(slots, i);
+        u32 flags = phys_body_flags(w)[b];
+        if ((flags & BODY_TYPE_MASK) == BMF_PHYS_BODY_STATIC || (flags & BODY_ASLEEP)) {
+            bmf_v2 force = phys_forces(w)[b];
+            resting_force |= (bmf_f32_bits(force.x) | bmf_f32_bits(force.y) | bmf_f32_bits(phys_torques(w)[b])) != 0;
+            continue;
+        }
+        moving[moving_count++] = b;
+        awake_count += (flags & BODY_TYPE_MASK) == BMF_PHYS_BODY_DYNAMIC;
+    }
     phys_constraint* constraints = (phys_constraint*)bmf_arena_push(arena, (i64)(w->contact_count > 0 ? w->contact_count : 1) * (i64)sizeof(phys_constraint));
-    i32 count = phys_prepare(w, constraints, h);
+    phys_rolling_constraint* rolling = (phys_rolling_constraint*)bmf_arena_push(arena, (i64)(w->contact_count > 0 ? w->contact_count : 1) * (i64)sizeof(phys_rolling_constraint));
+    i32 rolling_count = 0;
+    i32 count = awake_count > 0 ? phys_prepare(w, constraints, h, rolling, &rolling_count) : 0;   // a constraint needs an awake dynamic body
     i32 joint_count = 0;
     phys_joint_constraint* joints = phys_joints_prepare(w, h, arena, &joint_count);
-    // The step-start poses, for continuous collision.
+    // The step-start poses of the moving bodies, for continuous collision.
     bmf_v2* start_centers = (bmf_v2*)bmf_arena_push(arena, (i64)w->max_bodies * (i64)sizeof(bmf_v2));
     bmf_rot* start_rotations = (bmf_rot*)bmf_arena_push(arena, (i64)w->max_bodies * (i64)sizeof(bmf_rot));
-    bmf_memcpy(start_centers, phys_centers(w), (i64)w->max_bodies * (i64)sizeof(bmf_v2));
-    for (i32 i = 0; i < w->bodies.live_count; i++) {
-        i32 b = bmf_pool_dense_slot(phys_body_slots(w), i);
+    for (i32 i = 0; i < moving_count; i++) {
+        i32 b = moving[i];
+        start_centers[b] = phys_centers(w)[b];
         start_rotations[b] = phys_transforms(w)[b].rotation;
     }
     for (i32 step = 0; step < substeps; step++) {
-        phys_integrate_velocities(w, h);
+        phys_integrate_velocities(w, moving, moving_count, h);
         phys_joints_warm_start(w, joints, joint_count);
         phys_warm_start(w, constraints, count);
+        phys_warm_start_rolling(w, constraints, rolling, rolling_count);
         phys_solve_contacts(w, constraints, count, h, inv_h, 1);
+        phys_solve_rolling(w, constraints, rolling, rolling_count);
         phys_joints_solve(w, joints, joint_count, h, inv_h, 1);
-        phys_integrate_positions(w, h);
+        phys_integrate_positions(w, moving, moving_count, h);
         phys_finish_bounces(w, constraints, count);
         phys_solve_contacts(w, constraints, count, h, inv_h, 0);    // relax
+        phys_solve_rolling(w, constraints, rolling, rolling_count);
         phys_joints_solve(w, joints, joint_count, h, inv_h, 0);
     }
     phys_apply_restitution(w, constraints, count);
@@ -351,16 +445,33 @@ void phys_solve(bmf_phys_world* w, f32 dt, bmf_arena* arena) {
             contact->manifold.points[i].tangent_impulse = c->points[i].tangent_impulse;
         }
     }
-    phys_continuous(w, start_centers, start_rotations, dt, arena);
-    const bmf_pool_slot* slots = phys_body_slots(w);
-    for (i32 i = 0; i < w->bodies.live_count; i++) {
-        i32 b = bmf_pool_dense_slot(slots, i);
+    bmf_zone_end(BMF_ZONE_PHYS_SOLVER);
+    if (awake_count > 0) {   // sweeps awake dynamic bodies only
+        bmf_zone_begin(BMF_ZONE_PHYS_TOI);
+        phys_continuous(w, moving, moving_count, start_centers, start_rotations, dt, arena);
+        bmf_zone_end(BMF_ZONE_PHYS_TOI);
+    }
+    for (i32 i = 0; i < moving_count; i++) {
+        i32 b = moving[i];
         phys_forces(w)[b] = bmf_v2_make(0.0f, 0.0f);
         phys_torques(w)[b] = 0.0f;
-        if ((phys_body_flags(w)[b] & BODY_TYPE_MASK) == BMF_PHYS_STATIC || (phys_body_flags(w)[b] & BODY_ASLEEP)) continue;
         bmf_rot q = phys_transforms(w)[b].rotation;
         phys_transforms(w)[b].position = bmf_v2_sub(phys_centers(w)[b], bmf_rot_apply(q, phys_local_centers(w)[b]));
         phys_update_aabbs(w, b);
     }
-    phys_islands_sleep(w, islands, dt, arena);   // islands at rest long enough sleep
+    // Forces are cleared on every body each step. Only dynamic bodies take forces, and the setters
+    // wake them, so a body outside the list holds one only when put to sleep after a force in the
+    // same tick (bmf_phys_body_set_awake): then every body is cleared, as always.
+    if (resting_force) {
+        for (i32 i = 0; i < w->bodies.live_count; i++) {
+            i32 b = bmf_pool_dense_slot(slots, i);
+            phys_forces(w)[b] = bmf_v2_make(0.0f, 0.0f);
+            phys_torques(w)[b] = 0.0f;
+        }
+    }
+    if (awake_count > 0) {   // islands at rest long enough sleep
+        bmf_zone_begin(BMF_ZONE_PHYS_SLEEP);
+        phys_islands_sleep(w, islands, moving, moving_count, dt, arena);
+        bmf_zone_end(BMF_ZONE_PHYS_SLEEP);
+    }
 }

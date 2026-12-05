@@ -19,6 +19,10 @@
 //       0x04 path_length:u16 value_length:u16 path value   an expectation (protocol `expect`,
 //                                              version 2, task 1B-63): between ticks, field PATH
 //                                              had the value text VALUE (as `get` prints it)
+//       0x05 0:u32 state_size:u32 RLE(state)   the run restarted between ticks (protocol `restart`,
+//                                              version 3, task 2-06): the whole state after init;
+//                                              the player loads it and rebuilds the presentation
+//                                              block (no init, no save file needed). The tick goes on
 //   checkpoints       checkpoint_count x (tick:i64, state_hash:u64, field_hash:u64 x field_count)
 //                     at the start, every checkpoint_interval ticks and at the end. state_hash is
 //                     bmf_core_state_hash; field_hash[i] hashes field i's bytes (full capacity).
@@ -32,7 +36,7 @@
 // as possible, every checkpoint checked, exit code 0 on match, 1 on a mismatch), and the protocol's
 // `replay PATH` (the following `step`s take their input from the file).
 //
-// Versions: 2 adds record 0x04; version 1 files (no 0x04 records) still play.
+// Versions: 2 adds record 0x04, 3 record 0x05; older files (without them) still play.
 //
 // Verification: at every expectation record the player compares the field's value text and stops
 // at the first difference (the tick is the ticks completed, as in `expect`'s recording):
@@ -57,7 +61,7 @@
 #include "../bmf.h"
 
 enum {
-    BMF_REPLAY_VERSION = 2,                      // written; 1..2 are read (1 has no expectation records)
+    BMF_REPLAY_VERSION = 3,                      // written; 1..3 are read (1 has no expectation records, 1..2 no restarts)
     BMF_REPLAY_CHECKPOINT_INTERVAL = 60,         // ticks
     BMF_REPLAY_STREAM_RESERVE = 256 << 20,       // bytes of record stream per recorder (about 50 days of idle 60 Hz input)
     BMF_REPLAY_CHECKPOINT_RESERVE = 64 << 20,    // bytes of checkpoints per recorder
@@ -116,6 +120,9 @@ void bmf_replay_after_tick(void);
 // The state was written between ticks (bytes [offset, offset + size) of the state block):
 // recorders store the bytes as a state record. O(size).
 void bmf_replay_note_state_write(i32 offset, i32 size);
+// The run restarted between ticks (bmf_core_restart): recorders store the whole state block as a
+// restart record (0x05). O(state).
+void bmf_replay_note_restart(void);
 // Field `path` has the value text `value` now (protocol `expect`, checked by the caller): recorders
 // store an expectation record that --verify checks at the same point. Paths over
 // BMF_REPLAY_EXPECT_PATH_MAX or values over BMF_REPLAY_EXPECT_VALUE_MAX bytes are not recorded

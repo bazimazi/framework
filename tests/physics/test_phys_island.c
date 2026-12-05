@@ -26,9 +26,9 @@ static i32 island_test_step_until_asleep(bmf_phys_world* w, i32 max_ticks) {
 // ---------------------------------------------------------------- physics.island.pile_sleeps
 static void test_phys_island_pile_sleeps(bmf_test* t) {
     bmf_phys_world* w = solver_test_init();
-    solver_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, -1.0f), 0.0f, 16.0f, 1.0f, 0.6f, 0.0f);
-    solver_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(-16.0f, 20.0f), 0.0f, 1.0f, 21.0f, 0.6f, 0.0f);
-    solver_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(16.0f, 20.0f), 0.0f, 1.0f, 21.0f, 0.6f, 0.0f);
+    solver_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), 0.0f, 16.0f, 1.0f, 0.6f, 0.0f);
+    solver_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(-16.0f, 20.0f), 0.0f, 1.0f, 21.0f, 0.6f, 0.0f);
+    solver_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(16.0f, 20.0f), 0.0f, 1.0f, 21.0f, 0.6f, 0.0f);
     bmf_phys_body_desc bd = bmf_phys_body_desc_default();
     bmf_phys_shape_desc sd = bmf_phys_shape_desc_default();
     sd.geometry = bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), 0.25f);
@@ -58,10 +58,10 @@ static void test_phys_island_pile_sleeps(bmf_test* t) {
 // ---------------------------------------------------------------- physics.island.wake
 static void test_phys_island_wake(bmf_test* t) {
     bmf_phys_world* w = joint_test_init();
-    island_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, -1.0f), 30.0f, 1.0f);
+    island_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), 30.0f, 1.0f);
     bmf_handle stack[5], other[3];
-    for (i32 i = 0; i < 5; i++) stack[i] = island_test_box(w, BMF_PHYS_DYNAMIC, bmf_v2_make(0.0f, 0.5f + (f32)i), 0.5f, 0.5f);
-    for (i32 i = 0; i < 3; i++) other[i] = island_test_box(w, BMF_PHYS_DYNAMIC, bmf_v2_make(10.0f, 0.5f + (f32)i), 0.5f, 0.5f);
+    for (i32 i = 0; i < 5; i++) stack[i] = island_test_box(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(0.0f, 0.5f + (f32)i), 0.5f, 0.5f);
+    for (i32 i = 0; i < 3; i++) other[i] = island_test_box(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(10.0f, 0.5f + (f32)i), 0.5f, 0.5f);
     i32 slept = island_test_step_until_asleep(w, 300);
     bmf_v2 rest_top = bmf_phys_body_position(w, stack[4]);
     // 1. A ball dropped on the stack wakes all of it the step it touches; the other stack sleeps on.
@@ -75,25 +75,25 @@ static void test_phys_island_wake(bmf_test* t) {
     b32 other_slept = 1;
     for (i32 tick = 0; tick < 120 && stack_awake_when_hit < 0; tick++) {
         bmf_phys_step(w, 1.0f / 60.0f);
-        b32 bottom_awake = bmf_phys_body_is_awake(w, stack[0]);
+        b32 bottom_awake = bmf_phys_body_awake(w, stack[0]);
         if (bottom_awake) {
             stack_awake_when_hit = 1;
-            for (i32 i = 0; i < 5; i++) stack_awake_when_hit &= bmf_phys_body_is_awake(w, stack[i]);
+            for (i32 i = 0; i < 5; i++) stack_awake_when_hit &= bmf_phys_body_awake(w, stack[i]);
         }
-        for (i32 i = 0; i < 3; i++) other_slept &= !bmf_phys_body_is_awake(w, other[i]);
+        for (i32 i = 0; i < 3; i++) other_slept &= !bmf_phys_body_awake(w, other[i]);
     }
     i32 slept_again = island_test_step_until_asleep(w, 600);
     f32 settled = bmf_v2_length(bmf_v2_sub(bmf_phys_body_position(w, stack[4]), rest_top));
     // 2. A setter wakes the body at once and its island on the next step.
     bmf_phys_body_set_velocity(w, other[2], bmf_v2_make(0.5f, 0.0f));
-    b32 setter_wakes = bmf_phys_body_is_awake(w, other[2]) && !bmf_phys_body_is_awake(w, other[0]);
+    b32 setter_wakes = bmf_phys_body_awake(w, other[2]) && !bmf_phys_body_awake(w, other[0]);
     bmf_phys_step(w, 1.0f / 60.0f);
-    b32 island_follows = bmf_phys_body_is_awake(w, other[0]) && bmf_phys_body_is_awake(w, other[1]);
+    b32 island_follows = bmf_phys_body_awake(w, other[0]) && bmf_phys_body_awake(w, other[1]);
     island_test_step_until_asleep(w, 600);
     // 3. Destroying the bottom box wakes what rested on it: the stack falls.
     f32 top_before = bmf_phys_body_position(w, stack[4]).y;
     bmf_phys_body_destroy(w, stack[0]);
-    b32 destroy_wakes = bmf_phys_body_is_awake(w, stack[1]);
+    b32 destroy_wakes = bmf_phys_body_awake(w, stack[1]);
     for (i32 tick = 0; tick < 60; tick++) bmf_phys_step(w, 1.0f / 60.0f);
     f32 fell = top_before - bmf_phys_body_position(w, stack[4]).y;
     char note[300];
@@ -112,7 +112,7 @@ static void test_phys_island_wake(bmf_test* t) {
 // bodies sleeps and wakes whole when one link is pushed.
 static void test_phys_island_wake_more(bmf_test* t) {
     bmf_phys_world* w = joint_test_init();
-    island_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, -1.0f), 40.0f, 1.0f);
+    island_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), 40.0f, 1.0f);
     // Frozen in the air.
     bmf_phys_body_desc fly_desc = bmf_phys_body_desc_default();
     fly_desc.position = bmf_v2_make(-20.0f, 10.0f);
@@ -130,16 +130,16 @@ static void test_phys_island_wake_more(bmf_test* t) {
     b32 stopped = bmf_phys_body_velocity(w, fly).y == 0.0f;
     bmf_phys_body_set_awake(w, fly, 1);
     // A kinematic platform, a box on it; both settle, the box sleeps; then the platform moves.
-    bmf_handle platform = island_test_box(w, BMF_PHYS_KINEMATIC, bmf_v2_make(10.0f, 0.5f), 2.0f, 0.25f);
-    bmf_handle rider = island_test_box(w, BMF_PHYS_DYNAMIC, bmf_v2_make(10.0f, 1.25f), 0.5f, 0.5f);
+    bmf_handle platform = island_test_box(w, BMF_PHYS_BODY_KINEMATIC, bmf_v2_make(10.0f, 0.5f), 2.0f, 0.25f);
+    bmf_handle rider = island_test_box(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(10.0f, 1.25f), 0.5f, 0.5f);
     // A chain of 4 links hanging from a static anchor, at rest.
     bmf_phys_body_desc anchor_desc = bmf_phys_body_desc_default();
-    anchor_desc.type = BMF_PHYS_STATIC;
+    anchor_desc.type = BMF_PHYS_BODY_STATIC;
     anchor_desc.position = bmf_v2_make(-5.0f, 10.0f);
     bmf_handle previous = bmf_phys_body_create(w, &anchor_desc);
     bmf_handle links[4];
     for (i32 i = 0; i < 4; i++) {
-        links[i] = island_test_box(w, BMF_PHYS_DYNAMIC, bmf_v2_make(-5.0f, 9.75f - 0.5f * (f32)i), 0.0625f, 0.25f);
+        links[i] = island_test_box(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(-5.0f, 9.75f - 0.5f * (f32)i), 0.0625f, 0.25f);
         bmf_phys_joint_desc d = joint_test_desc(w, BMF_PHYS_JOINT_REVOLUTE, previous, links[i], bmf_v2_make(-5.0f, 10.0f - 0.5f * (f32)i));
         bmf_phys_joint_create(w, &d);
         previous = links[i];
@@ -147,10 +147,10 @@ static void test_phys_island_wake_more(bmf_test* t) {
     i32 slept = island_test_step_until_asleep(w, 900);
     bmf_phys_body_set_awake(w, rider, 1);   // woken at rest: its timer restarts, so it stays awake a while
     for (i32 tick = 0; tick < 10; tick++) bmf_phys_step(w, 1.0f / 60.0f);
-    b32 stays_awake = bmf_phys_body_is_awake(w, rider);
+    b32 stays_awake = bmf_phys_body_awake(w, rider);
     bmf_phys_body_set_velocity(w, platform, bmf_v2_make(1.0f, 0.0f));
     bmf_phys_step(w, 1.0f / 60.0f);
-    b32 rider_woke = bmf_phys_body_is_awake(w, rider);
+    b32 rider_woke = bmf_phys_body_awake(w, rider);
     for (i32 tick = 0; tick < 59; tick++) bmf_phys_step(w, 1.0f / 60.0f);
     f32 carried = bmf_phys_body_position(w, rider).x - 10.0f;
     bmf_phys_body_set_velocity(w, platform, bmf_v2_make(0.0f, 0.0f));
@@ -162,8 +162,8 @@ static void test_phys_island_wake_more(bmf_test* t) {
     bmf_phys_set_gravity(w, bmf_v2_make(0.0f, -10.0f));
     island_test_step_until_asleep(w, 900);
     // A static shelf teleported away from under a sleeping box: the box wakes and falls.
-    bmf_handle shelf = island_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(25.0f, 5.0f), 1.0f, 0.25f);
-    bmf_handle shelved = island_test_box(w, BMF_PHYS_DYNAMIC, bmf_v2_make(25.0f, 5.75f), 0.5f, 0.5f);
+    bmf_handle shelf = island_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(25.0f, 5.0f), 1.0f, 0.25f);
+    bmf_handle shelved = island_test_box(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(25.0f, 5.75f), 0.5f, 0.5f);
     island_test_step_until_asleep(w, 900);
     bmf_phys_body_set_transform(w, shelf, bmf_v2_make(35.0f, 5.0f), 0.0f);
     for (i32 tick = 0; tick < 30; tick++) bmf_phys_step(w, 1.0f / 60.0f);
@@ -172,7 +172,7 @@ static void test_phys_island_wake_more(bmf_test* t) {
     bmf_phys_body_apply_impulse(w, links[3], bmf_v2_make(0.2f, 0.0f), bmf_phys_body_world_center(w, links[3]));
     bmf_phys_step(w, 1.0f / 60.0f);
     b32 chain_woke = 1;
-    for (i32 i = 0; i < 4; i++) chain_woke &= bmf_phys_body_is_awake(w, links[i]);
+    for (i32 i = 0; i < 4; i++) chain_woke &= bmf_phys_body_awake(w, links[i]);
     char note[480];
     bmf_fmt_buf(note, (i32)sizeof note, "frozen at y %f (10), falling to %f after waking, stopped by set_awake(0) %i; all asleep after %i, woken rider awake 10 steps later %i; platform woke the rider %i and carried it %f m in 1 s; "
                 "asleep again after %i; same gravity quiet %i, new gravity woke all %i; shelf moved away: box at y %f (5.75 before); pushed link woke the chain %i",
@@ -185,8 +185,8 @@ static void test_phys_island_wake_more(bmf_test* t) {
 // ---------------------------------------------------------------- physics.island.deterministic
 static u64 island_test_run(void) {
     bmf_phys_world* w = joint_test_init();
-    island_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, -1.0f), 30.0f, 1.0f);
-    for (i32 i = 0; i < 12; i++) island_test_box(w, BMF_PHYS_DYNAMIC, bmf_v2_make((f32)(i % 4) * 3.0f, 0.5f + (f32)(i / 4) * 1.1f), 0.5f, 0.5f);
+    island_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), 30.0f, 1.0f);
+    for (i32 i = 0; i < 12; i++) island_test_box(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make((f32)(i % 4) * 3.0f, 0.5f + (f32)(i / 4) * 1.1f), 0.5f, 0.5f);
     island_test_step_until_asleep(w, 600);
     bmf_phys_body_apply_impulse(w, bmf_phys_body_at(w, 5), bmf_v2_make(3.0f, 2.0f), bmf_phys_body_world_center(w, bmf_phys_body_at(w, 5)));
     for (i32 tick = 0; tick < 400; tick++) bmf_phys_step(w, 1.0f / 60.0f);
@@ -206,8 +206,8 @@ static void test_phys_island_deterministic(bmf_test* t) {
 // ground keeps swinging (the box's own timer runs out long before) for the whole 5 s.
 static void test_phys_island_moving_member(bmf_test* t) {
     bmf_phys_world* w = joint_test_init();
-    island_test_box(w, BMF_PHYS_STATIC, bmf_v2_make(0.0f, -1.0f), 10.0f, 1.0f);
-    bmf_handle base = island_test_box(w, BMF_PHYS_DYNAMIC, bmf_v2_make(0.0f, 1.0f), 1.0f, 1.0f);
+    island_test_box(w, BMF_PHYS_BODY_STATIC, bmf_v2_make(0.0f, -1.0f), 10.0f, 1.0f);
+    bmf_handle base = island_test_box(w, BMF_PHYS_BODY_DYNAMIC, bmf_v2_make(0.0f, 1.0f), 1.0f, 1.0f);
     bmf_phys_body_desc bob_desc = bmf_phys_body_desc_default();
     bob_desc.position = bmf_v2_make(1.0f, 1.5f);
     bmf_handle bob = bmf_phys_body_create(w, &bob_desc);
@@ -220,11 +220,11 @@ static void test_phys_island_moving_member(bmf_test* t) {
     i32 bob_asleep_ticks = 0;
     for (i32 tick = 0; tick < 300; tick++) {
         bmf_phys_step(w, 1.0f / 60.0f);
-        bob_asleep_ticks += !bmf_phys_body_is_awake(w, bob);
+        bob_asleep_ticks += !bmf_phys_body_awake(w, bob);
     }
     char note[160];
     bmf_fmt_buf(note, (i32)sizeof note, "pendulum on a resting box, 5 s: bob asleep for %i ticks, base awake %i, bob speed %f m/s at the end",
-                bob_asleep_ticks, bmf_phys_body_is_awake(w, base), (f64)bmf_v2_length(bmf_phys_body_velocity(w, bob)));
-    bmf_check(t, bob_asleep_ticks == 0 && bmf_phys_body_is_awake(w, base), __FILE__, __LINE__, note);
+                bob_asleep_ticks, bmf_phys_body_awake(w, base), (f64)bmf_v2_length(bmf_phys_body_velocity(w, bob)));
+    bmf_check(t, bob_asleep_ticks == 0 && bmf_phys_body_awake(w, base), __FILE__, __LINE__, note);
     bmf_test_note(t, note);
 }

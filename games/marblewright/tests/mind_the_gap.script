@@ -1,0 +1,44 @@
+# Level 3 "Mind the Gap" (key 3 on the level select): three planks at -15 degrees make a ramp
+# from the high shelf to the cup's ledge. Includes a misplaced plank taken back and a denied
+# placement on top of a wall.
+seed 0
+size 640x360
+step 5
+press tool3
+step 2
+expect level 2
+pointer 0 21.6 8.1 down
+step 1
+pointer 0 21.6 8.1 up
+step 1
+expect piece_count 0
+pointer 0 6 6 down
+step 1
+pointer 0 6 6 up
+step 1
+expect piece_count 1
+pointer 0 6 6 down
+step 1
+pointer 0 6 6 up
+step 1
+expect piece_count 0
+expect removals 1
+pointer 0 10.03 11.68 down
+step 1
+pointer 0 10.03 11.68 up
+step 1
+pointer 0 13.93 10.38 down
+step 1
+pointer 0 13.93 10.38 up
+step 1
+press tool2
+step 2
+pointer 0 16.96 9.32 down
+step 1
+pointer 0 16.96 9.32 up
+step 1
+expect piece_count 3
+press go
+step 600
+expect won true
+expect wins 1

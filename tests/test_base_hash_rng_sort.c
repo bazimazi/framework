@@ -140,3 +140,49 @@ static void test_sort_matches_insertion_and_is_stable(bmf_test* t) {
     bmf_insertion_sort_u32(rk32, 0, 1000);
     bmf_check_eq_mem(t, k32, rk32, 4000, __FILE__, __LINE__, "keys-only sort");
 }
+
+// ---------------------------------------------------------------- base.sort.varying_digits (2-06)
+// bmf_sort_u64_varying_digits gives exactly bmf_sort_u64's keys and payloads: keys that vary only
+// in the bytes of a random mask (every one of the 255 non-empty byte masks once, then random
+// ones), one key differing from all others (at index 1 and the last), all keys equal, a single
+// varying bit (each of the 64), draw2d-like keys; sizes around the insertion-sort cut and large; with and without payload.
+static void test_sort_varying_digits(bmf_test* t) {
+    enum { MAX_N = 5000 };
+    static u64 a[MAX_N], b[MAX_N], ta[MAX_N], tb[MAX_N];
+    static u32 pa[MAX_N], pb[MAX_N], tpa[MAX_N], tpb[MAX_N];
+    static const i32 sizes[7] = { 0, 1, 32, 33, 100, 1000, MAX_N };
+    u64 x = 4242;
+    i32 cases = 0, wrong = 0;
+    for (i32 shape = 0; shape < 300; shape++) {
+        u64 base = hrs_xorshift(&x);
+        u64 byte_mask = 0;   // the bytes that may differ from base
+        u32 bits = shape < 255 ? (u32)shape + 1 : (u32)(hrs_xorshift(&x) & 0xFF);
+        for (i32 d = 0; d < 8; d++) if (bits >> d & 1u) byte_mask |= 0xFFull << (d * 8);
+        for (i32 si = 0; si < 7; si++) {
+            i32 n = sizes[si];
+            if (shape >= 20 && n == MAX_N) continue;   // the large size for a few shapes only (debug build time)
+            for (i32 kind = 0; kind < 6; kind++) {
+                for (i32 i = 0; i < n; i++) {
+                    u64 r = hrs_xorshift(&x);
+                    u64 key = kind == 0 ? base ^ (r & byte_mask)                             // random in the mask
+                            : kind == 1 ? (i == 1 ? base ^ byte_mask : base)                 // one key differs, at index 1
+                            : kind == 2 ? (i == n - 1 ? base ^ byte_mask : base)             // ... at the last index
+                            : kind == 3 ? base                                               // all equal
+                            : kind == 5 ? base ^ (r & 1) << (shape % 64)                     // a single bit varies
+                            : (u64)(r % 4) << 56 | (r >> 8 & 1) << 52 | (u64)(r % 3) << 20 | (u64)(i & 0xFFFF);   // draw-like
+                    a[i] = b[i] = key;
+                    pa[i] = pb[i] = (u32)i;
+                }
+                b32 with_payload = (shape + kind) % 2 == 0;
+                bmf_sort_u64(a, with_payload ? pa : 0, n, ta, with_payload ? tpa : 0);
+                bmf_sort_u64_varying_digits(b, with_payload ? pb : 0, n, tb, with_payload ? tpb : 0);
+                cases++;
+                if (bmf_memcmp(a, b, (i64)n * 8) != 0 || (with_payload && bmf_memcmp(pa, pb, (i64)n * 4) != 0)) wrong++;
+            }
+        }
+    }
+    char note[96];
+    bmf_fmt_buf(note, (i32)sizeof note, "%i cases", cases);
+    bmf_test_note(t, note);
+    bmf_check_eq_i64(t, wrong, 0, __FILE__, __LINE__, "bmf_sort_u64_varying_digits differs from bmf_sort_u64");
+}

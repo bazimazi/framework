@@ -127,7 +127,7 @@ static void test_draw2d_submit_fields(bmf_test* t) {
     bmf_check(t, d[0].rotation == -0.5f, __FILE__, __LINE__, "rect rotation is negated (CCW on screen = negative in y-down pixels)");
     bmf_check_eq_u64(t, d[0].color, 0x11223344u, __FILE__, __LINE__, "rect color");
     bmf_check_eq_u64(t, d[0].kind_corner, BMF_DRAW_KIND_RECT, __FILE__, __LINE__, "rect kind, no corner");
-    bmf_check_eq_u64(t, k[0], 3ull << 56 | white_slot << 40, __FILE__, __LINE__, "rect key: layer 3, white texture");
+    bmf_check_eq_u64(t, k[0], 3ull << 56 | white_slot << BMF_DRAW_KEY_TEXTURE_SHIFT, __FILE__, __LINE__, "rect key: layer 3, white texture");
 
     bmf_check_eq_u64(t, d[1].kind_corner, BMF_DRAW_KIND_RECT | 0x4500u << 16, __FILE__, __LINE__, "rounded rect: corner 5.0 as f16 0x4500");
     bmf_check(t, d[2].size.x == 6.0f && d[2].size.y == 6.0f && d[2].kind_corner == BMF_DRAW_KIND_CIRCLE && d[2].stroke_softness == 0,
@@ -140,7 +140,7 @@ static void test_draw2d_submit_fields(bmf_test* t) {
               __FILE__, __LINE__, "triangle: a, then b and c in extra");
     bmf_check(t, d[6].kind_corner == BMF_DRAW_KIND_SPRITE && d[6].extra.x == 0.25f && d[6].extra.y == 0.5f && d[6].extra.z == 0.75f &&
               d[6].extra.w == 0.75f && d[6].rotation == -1.0f, __FILE__, __LINE__, "sprite: uv rect as u0 v0 u1 v1");
-    bmf_check_eq_u64(t, k[6], 255ull << 56 | sprite_slot << 40, __FILE__, __LINE__, "sprite key: layer 255, its texture slot");
+    bmf_check_eq_u64(t, k[6], 255ull << 56 | sprite_slot << BMF_DRAW_KEY_TEXTURE_SHIFT, __FILE__, __LINE__, "sprite key: layer 255, its texture slot");
     draw2d_test_begin_frame_pixels();   // drop the frame without flushing
     bmf_gpu_texture_destroy(texture);
     draw2d_test_shutdown();
@@ -213,6 +213,48 @@ static void test_draw2d_batches_null(bmf_test* t) {
     bmf_gpu_stats after = bmf_gpu_get_stats();
     bmf_check(t, after.bindsets == 0 && after.pipelines == 0 && after.buffers == 0 && after.samplers == 0 && after.textures == 0,
               __FILE__, __LINE__, "draw2d shutdown destroyed every GPU object it made");
+    bmf_gpu_shutdown();
+}
+
+// Additive blend (1B-51): ADD submissions sort after NORMAL ones of their layer and draw with
+// their own pipeline; every frame starts NORMAL; shutdown destroys both pipelines.
+static void test_draw2d_blend_null(bmf_test* t) {
+    draw2d_test_init_null(0);
+    bmf_v2 p = bmf_v2_make(10.0f, 10.0f), s = bmf_v2_make(4.0f, 4.0f);
+    bmf_gpu_texture target = draw2d_test_target(64, 64);
+    draw2d_test_begin_frame_pixels();
+    bmf_draw_circle(1, p, 3.0f, 0xFF0000FFu);
+    bmf_draw_set_blend(BMF_DRAW_BLEND_ADD);
+    bmf_draw_circle(1, p, 3.0f, 0x00FF00FFu);
+    bmf_draw_rect(0, p, s, 0.0f, 0x0000FFFFu);           // layer 0: drawn before all of layer 1
+    bmf_draw_set_blend(BMF_DRAW_BLEND_NORMAL);
+    bmf_draw_rect(1, p, s, 0.0f, 0xFFFFFFFFu);
+    bmf_check(t, (u32)(draw2d.keys[1] >> BMF_DRAW_KEY_PIPELINE_SHIFT & 0xFu) == 1 && (u32)(draw2d.keys[3] >> BMF_DRAW_KEY_PIPELINE_SHIFT & 0xFu) == 0,
+              __FILE__, __LINE__, "the blend is the key's pipeline field");
+    bmf_gpu_begin_frame();
+    draw2d_test_begin_pass(target, (bmf_v4){ 0.0f, 0.0f, 0.0f, 1.0f });
+    bmf_draw2d_flush(64, 64, BMF_GPU_FORMAT_RGBA8_UNORM);
+    bmf_gpu_end_pass();
+    bmf_gpu_end_frame();
+    // Sorted: layer 0 add rect | layer 1: normal circle, normal rect | layer 1: add circle = 3 runs.
+    bmf_gpu_stats gpu = bmf_gpu_get_stats();
+    bmf_check_eq_i64(t, gpu.draws, 3, __FILE__, __LINE__, "3 runs: add (layer 0), normal (layer 1), add (layer 1)");
+    bmf_check_eq_i64(t, gpu.pipeline_changes, 3, __FILE__, __LINE__, "the pipeline changes per run");
+    bmf_check_eq_i64(t, gpu.pipelines, 2, __FILE__, __LINE__, "two pipelines: premultiplied and additive");
+
+    bmf_draw_set_blend(BMF_DRAW_BLEND_ADD);
+    draw2d_test_begin_frame_pixels();
+    bmf_draw_circle(0, p, 3.0f, 0xFFFFFFFFu);
+    bmf_check(t, (u32)(draw2d.keys[0] >> BMF_DRAW_KEY_PIPELINE_SHIFT & 0xFu) == 0, __FILE__, __LINE__, "a new frame starts NORMAL");
+    bmf_gpu_begin_frame();
+    draw2d_test_begin_pass(target, (bmf_v4){ 0.0f, 0.0f, 0.0f, 1.0f });
+    bmf_draw2d_flush(64, 64, BMF_GPU_FORMAT_RGBA8_UNORM);
+    bmf_gpu_end_pass();
+    bmf_gpu_end_frame();
+    bmf_gpu_texture_destroy(target);
+    bmf_draw2d_shutdown();
+    bmf_gpu_stats after = bmf_gpu_get_stats();
+    bmf_check(t, after.pipelines == 0, __FILE__, __LINE__, "both pipelines destroyed");
     bmf_gpu_shutdown();
 }
 
@@ -689,4 +731,332 @@ static void test_draw2d_d3d11_camera_pixels(bmf_test* t) {
     bmf_gpu_texture_destroy(texture);
     bmf_draw2d_shutdown();
     bmf_gpu_shutdown();
+}
+
+// ---------------------------------------------------------------- clips (task 2-02)
+// The clip box of a layer's current clip index (0 = none: all zero).
+static bmf_gpu_scissor draw2d_test_layer_clip(i32 layer) {
+    i32 index = draw2d.layer_clip[layer];
+    bmf_gpu_scissor none = { 0, 0, 0, 0 };
+    return index > 0 ? draw2d.clips[index] : none;
+}
+
+// Null backend, view 128x128 (identity screen cameras), target 64x64. Part 1: one clip per
+// layer: rounding outward, clamping (to the view at set_clip, to the target at flush), empty and
+// off-target clips draw nothing, the same box on two layers is one index and one run.
+static void test_draw2d_clip_null(bmf_test* t) {
+    draw2d_test_init_null(0);
+    bmf_gpu_texture_desc texture_desc = { BMF_GPU_FORMAT_RGBA8_UNORM, BMF_GPU_TEXTURE_SAMPLED, 2, 2, 0, "sprite" };
+    bmf_gpu_texture texture = bmf_gpu_texture_create(&texture_desc);
+    bmf_gpu_texture target = draw2d_test_target(64, 64);
+    bmf_rect full = bmf_rect_make(0.0f, 0.0f, 1.0f, 1.0f);
+    bmf_v2 p = bmf_v2_make(20.0f, 20.0f), s = bmf_v2_make(8.0f, 8.0f);
+
+    draw2d_test_begin_frame_pixels();
+    bmf_draw_set_clip(1, bmf_rect_make(10.0f, 10.0f, 20.0f, 20.0f));   // A
+    bmf_draw_set_clip(2, bmf_rect_make(10.0f, 10.0f, 20.0f, 20.0f));   // A again: the same index, layers 1 and 2 share a run
+    bmf_draw_set_clip(4, bmf_rect_make(0.5f, 0.25f, 10.0f, 10.0f));    // B: rounded outward to (0, 0, 11, 11)
+    bmf_draw_set_clip(5, bmf_rect_make(100.0f, 100.0f, 10.0f, 10.0f)); // inside the view, outside the target: not drawn
+    bmf_draw_set_clip(6, bmf_rect_make(10.0f, 10.0f, 0.0f, 10.0f));    // empty: not drawn
+    bmf_draw_set_clip(7, bmf_rect_make(40.0f, 40.0f, 200.0f, 200.0f)); // C: clamped to the view, then to the target
+    bmf_draw_set_clip(9, bmf_rect_make(1.0f, 1.0f, 2.0f, 2.0f));
+    bmf_draw_clear_clip(9);                                             // cleared before drawing: layer 9 is unclipped
+    for (i32 layer = 0; layer <= 9; layer++) {
+        if (layer == 8) continue;
+        bmf_draw_rect(layer, p, s, 0.0f, 0xFFFFFFFFu);
+    }
+    bmf_draw_texture(7, texture, full, p, s, 0.0f, 0xFFFFFFFFu);      // a second run with clip C: no scissor change
+    bmf_gpu_scissor b = draw2d_test_layer_clip(4), c = draw2d_test_layer_clip(7);
+    bmf_check(t, b.x == 0 && b.y == 0 && b.w == 11 && b.h == 11, __FILE__, __LINE__, "B rounded outward to whole pixels");
+    bmf_check(t, c.x == 40 && c.w == 88 && c.h == 88, __FILE__, __LINE__, "C clamped to the 128x128 view");
+    bmf_check(t, draw2d.layer_clip[1] == 1 && draw2d.layer_clip[2] == 1 && draw2d.layer_clip[9] == 0 && draw2d.clip_count == 7,
+              __FILE__, __LINE__, "indices: A shared by layers 1 and 2, six boxes, layer 9 cleared");
+    bmf_gpu_begin_frame();
+    draw2d_test_begin_pass(target, (bmf_v4){ 0.0f, 0.0f, 0.0f, 1.0f });
+    bmf_draw2d_flush(64, 64, BMF_GPU_FORMAT_RGBA8_UNORM);
+    bmf_gpu_end_pass();
+    bmf_gpu_end_frame();
+    // Runs: L0 (off) | L1 + L2 (A) | L3 (off) | L4 (B) | L5, L6 (nothing visible) | L7 white (C) |
+    // L7 sprite (C) | L9 (off) = 7 draws. Scissor changes: A, off, B, C, off = 5 (a pass starts off).
+    bmf_draw2d_stats stats = bmf_draw2d_get_stats();
+    bmf_gpu_stats gpu = bmf_gpu_get_stats();
+    bmf_check_eq_i64(t, stats.instances, 10, __FILE__, __LINE__, "10 instances flushed (the invisible ones are uploaded too)");
+    bmf_check_eq_i64(t, stats.batches, 7, __FILE__, __LINE__, "7 batches");
+    bmf_check_eq_i64(t, gpu.draws, 7, __FILE__, __LINE__, "7 GPU draws");
+    bmf_check_eq_i64(t, gpu.instances, 8, __FILE__, __LINE__, "8 GPU instances (layers 5 and 6 are clipped away)");
+    bmf_check_eq_i64(t, gpu.scissor_changes, 5, __FILE__, __LINE__, "5 scissor changes");
+    bmf_check_eq_i64(t, gpu.bindset_changes, 3, __FILE__, __LINE__, "bind set changes: white, sprite, white");
+
+    // Part 2: stateful clips interleaved with draws on one layer, with blend ADD, and across
+    // layers. Boxes A = 1, B = 2, C = 3 in first-use order.
+    //   layer 1: a (none) | set A: b, sprite s | set B: c | clear: d | set A: e | ADD, set C: f
+    //   layer 2: set A: g;  layer 3: set A: h;  layer 4: i (none)
+    // Sorted (layer, blend, clip, texture): L1 N0 [a d] | N1 white [b e] | N1 sprite [s] | N2 [c] |
+    // ADD3 [f] | L2 + L3 N1 [g h] | L4 N0 [i] = 7 runs. Scissor: off, A, A, B, C, A, off = 5 changes.
+    bmf_rect box_a = bmf_rect_make(4.0f, 4.0f, 20.0f, 20.0f), box_b = bmf_rect_make(30.0f, 4.0f, 20.0f, 20.0f), box_c = bmf_rect_make(4.0f, 30.0f, 20.0f, 20.0f);
+    draw2d_test_begin_frame_pixels();
+    bmf_draw_rect(1, p, s, 0.0f, 0xFFFFFFFFu);                         // a
+    bmf_draw_set_clip(1, box_a);
+    bmf_draw_rect(1, p, s, 0.0f, 0xFFFFFFFFu);                         // b
+    bmf_draw_texture(1, texture, full, p, s, 0.0f, 0xFFFFFFFFu);       // s
+    bmf_draw_set_clip(1, box_b);
+    bmf_draw_rect(1, p, s, 0.0f, 0xFFFFFFFFu);                         // c
+    bmf_draw_clear_clip(1);
+    bmf_draw_rect(1, p, s, 0.0f, 0xFFFFFFFFu);                         // d
+    bmf_draw_set_clip(1, box_a);
+    bmf_draw_rect(1, p, s, 0.0f, 0xFFFFFFFFu);                         // e
+    bmf_draw_set_blend(BMF_DRAW_BLEND_ADD);
+    bmf_draw_set_clip(1, box_c);
+    bmf_draw_rect(1, p, s, 0.0f, 0xFFFFFFFFu);                         // f
+    bmf_draw_set_blend(BMF_DRAW_BLEND_NORMAL);
+    bmf_draw_set_clip(2, box_a);
+    bmf_draw_rect(2, p, s, 0.0f, 0xFFFFFFFFu);                         // g
+    bmf_draw_set_clip(3, box_a);
+    bmf_draw_rect(3, p, s, 0.0f, 0xFFFFFFFFu);                         // h
+    bmf_draw_rect(4, p, s, 0.0f, 0xFFFFFFFFu);                         // i
+    static const u32 expected_clips[10] = { 0, 1, 1, 2, 0, 1, 3, 1, 1, 0 };   // a b s c d e f g h i
+    i32 bad_keys = 0;
+    for (i32 i = 0; i < 10; i++) bad_keys += (u32)(draw2d.keys[i] >> BMF_DRAW_KEY_CLIP_SHIFT & 0xFFu) != expected_clips[i];
+    bmf_check_eq_i64(t, bad_keys, 0, __FILE__, __LINE__, "each submit keeps the clip index current at its call");
+    bmf_gpu_begin_frame();
+    draw2d_test_begin_pass(target, (bmf_v4){ 0.0f, 0.0f, 0.0f, 1.0f });
+    bmf_draw2d_flush(64, 64, BMF_GPU_FORMAT_RGBA8_UNORM);
+    bmf_gpu_end_pass();
+    bmf_gpu_end_frame();
+    gpu = bmf_gpu_get_stats();
+    bmf_check_eq_i64(t, gpu.draws, 7, __FILE__, __LINE__, "interleaved: 7 runs");
+    bmf_check_eq_i64(t, gpu.instances, 10, __FILE__, __LINE__, "interleaved: every instance drawn");
+    bmf_check_eq_i64(t, gpu.scissor_changes, 5, __FILE__, __LINE__, "interleaved: 5 scissor changes");
+    bmf_check_eq_i64(t, gpu.pipeline_changes, 3, __FILE__, __LINE__, "interleaved: normal, add, normal");
+    bmf_check_eq_i64(t, gpu.bindset_changes, 3, __FILE__, __LINE__, "interleaved: white, sprite, white");
+
+    // A new frame starts unclipped: the same shapes on layers 1 and 2 are one draw, no scissor.
+    draw2d_test_begin_frame_pixels();
+    bmf_draw_rect(1, p, s, 0.0f, 0xFFFFFFFFu);
+    bmf_draw_rect(2, p, s, 0.0f, 0xFFFFFFFFu);
+    bmf_gpu_begin_frame();
+    draw2d_test_begin_pass(target, (bmf_v4){ 0.0f, 0.0f, 0.0f, 1.0f });
+    bmf_draw2d_flush(64, 64, BMF_GPU_FORMAT_RGBA8_UNORM);
+    bmf_gpu_end_pass();
+    bmf_gpu_end_frame();
+    gpu = bmf_gpu_get_stats();
+    bmf_check(t, gpu.draws == 1 && gpu.scissor_changes == 0, __FILE__, __LINE__, "clips reset at begin_frame");
+
+    // Overflow: 255 distinct boxes fit; the 256th set_clip fails, the layer's next shapes are
+    // dropped and counted until clear_clip; a box already in the table still works.
+    draw2d_test_begin_frame_pixels();
+    for (i32 i = 0; i < 255; i++) bmf_draw_set_clip(0, bmf_rect_make((f32)(i % 100), (f32)(i / 100), 4.0f, 4.0f));
+    bmf_check(t, draw2d.clip_count == 256 && draw2d.layer_clip[0] == 255 && bmf_draw2d_get_stats().clip_overflows == 0, __FILE__, __LINE__,
+              "255 boxes fit");
+    bmf_draw_set_clip(0, bmf_rect_make(50.0f, 50.0f, 4.0f, 4.0f));
+    bmf_draw_rect(0, p, s, 0.0f, 0xFFFFFFFFu);
+    bmf_check(t, bmf_draw2d_get_stats().clip_overflows == 1 && bmf_draw2d_get_stats().dropped == 1 && draw2d.count == 0, __FILE__, __LINE__,
+              "the 256th box fails: the shape is dropped and counted");
+    bmf_draw_set_clip(0, bmf_rect_make(0.0f, 0.0f, 4.0f, 4.0f));       // box 1 again
+    bmf_draw_rect(0, p, s, 0.0f, 0xFFFFFFFFu);
+    bmf_draw_clear_clip(0);
+    bmf_draw_rect(0, p, s, 0.0f, 0xFFFFFFFFu);
+    bmf_check(t, draw2d.count == 2 && draw2d.layer_clip[0] == 0, __FILE__, __LINE__, "an existing box and clear_clip still work");
+
+    // A rotated world camera clips to the pixel box around the rotated rectangle: a 0.5 m square
+    // at the view center (64, 64), turned by pi/4, spans 64 +- 22.63 px -> [41, 87).
+    draw2d_test_begin_frame_pixels();
+    bmf_camera turned = bmf_camera_world_default();
+    turned.rotation = BMF_PI * 0.25f;
+    bmf_draw_camera_push(8, &turned);
+    bmf_draw_set_clip(8, bmf_rect_make(-0.25f, -0.25f, 0.5f, 0.5f));
+    bmf_gpu_scissor r = draw2d_test_layer_clip(8);
+    bmf_check(t, r.x == 41 && r.y == 41 && r.w == 46 && r.h == 46, __FILE__, __LINE__, "rotated camera: the pixel box around the corners");
+    draw2d_test_begin_frame_pixels();   // drop the frame
+    bmf_gpu_texture_destroy(target);
+    bmf_gpu_texture_destroy(texture);
+    draw2d_test_shutdown();
+}
+
+// bmf_draw_set_clear_color (2-11 friction): the frame pass's clear value, premultiplied; every
+// frame starts with the engine's background.
+static void test_draw2d_clear_color(bmf_test* t) {
+    draw2d_test_init_null(0);
+    draw2d_test_begin_frame_pixels();
+    bmf_v4 c = bmf_draw2d_clear_color();
+    bmf_check(t, c.x == 0.06f && c.y == 0.07f && c.z == 0.09f && c.w == 1.0f, __FILE__, __LINE__, "default background");
+    bmf_draw_set_clear_color(0xFF336680u);
+    c = bmf_draw2d_clear_color();
+    f32 k = 1.0f / 255.0f, a = 128.0f * k;
+    bmf_check(t, c.x == 255.0f * k * a && c.y == 51.0f * k * a && c.z == 102.0f * k * a && c.w == a, __FILE__, __LINE__,
+              "set: straight-alpha sRGB bytes, premultiplied");
+    draw2d_test_begin_frame_pixels();
+    c = bmf_draw2d_clear_color();
+    bmf_check(t, c.x == 0.06f && c.w == 1.0f, __FILE__, __LINE__, "a new frame starts with the default again");
+    draw2d_test_shutdown();
+}
+
+// The clip scene (WARP, 128x96, cleared black), in groups whose clip boxes do not overlap; screen
+// layers 1 and 2 carry several clips one after the other (stateful, like the blend):
+//   0: clip A = (8, 8, 48, 40) on layer 1: a rotated rect, a circle and text running past its
+//      edges; on layer 2 the same box: a line across (the same clip index as layer 1's);
+//   1: clip B = (64, 8, 56, 40), set on layer 1 after group 0's shapes: a rotated sprite and a
+//      ring partly outside;
+//   2: a world-space clip on layer 4 (default world camera: center (64, 48), 64 px/m): the rect
+//      (-0.5, -0.6875) 1 x 0.25 m = pixels (32, 76, 64, 16), with a rotated bar longer than it;
+//   3: clear_clip on layer 1, then unclipped text between them.
+static const i32 draw2d_test_clip_boxes[3][4] = { { 8, 8, 48, 40 }, { 64, 8, 56, 40 }, { 32, 76, 64, 16 } };
+
+static void draw2d_test_clip_scene(i32 group, b32 clipped, bmf_gpu_texture texture) {
+    if (group == 0) {
+        if (clipped) bmf_draw_set_clip(1, bmf_rect_make(8.0f, 8.0f, 48.0f, 40.0f));
+        if (clipped) bmf_draw_set_clip(2, bmf_rect_make(8.0f, 8.0f, 48.0f, 40.0f));
+        bmf_draw_rect(1, bmf_v2_make(30.0f, 26.0f), bmf_v2_make(70.0f, 12.0f), 0.6f, 0xE05050FFu);
+        bmf_draw_circle(1, bmf_v2_make(52.0f, 44.0f), 12.0f, 0x50C0E0C0u);
+        bmf_draw_text(1, bmf_v2_make(4.0f, 30.0f), 16.0f, 0.0f, 0xFFFFFFFFu, BMF_TEXT_ALIGN_LEFT, bmf_str_from_cstr("CLIPPED"));
+        bmf_draw_line(2, bmf_v2_make(0.0f, 4.0f), bmf_v2_make(62.0f, 52.0f), 3.0f, 0xF0E040FFu);
+    } else if (group == 1) {
+        if (clipped) bmf_draw_set_clip(1, bmf_rect_make(64.0f, 8.0f, 56.0f, 40.0f));
+        bmf_draw_texture(1, texture, bmf_rect_make(0.0f, 0.0f, 1.0f, 1.0f), bmf_v2_make(112.0f, 18.0f), bmf_v2_make(32.0f, 28.0f), 0.3f, 0xFFFFFFFFu);
+        bmf_draw_ring(1, bmf_v2_make(70.0f, 44.0f), 12.0f, 3.0f, 0x80FF80FFu);
+    } else if (group == 2) {
+        if (clipped) bmf_draw_set_clip(4, bmf_rect_make(-0.5f, -0.6875f, 1.0f, 0.25f));
+        bmf_draw_rect(4, bmf_v2_make(0.0f, -0.5625f), bmf_v2_make(1.6f, 0.12f), 0.25f, 0xC080FFFFu);
+    } else {
+        bmf_draw_clear_clip(1);
+        bmf_draw_text(1, bmf_v2_make(64.0f, 52.0f), 14.0f, 0.0f, 0xA0A0A0FFu, BMF_TEXT_ALIGN_CENTER, bmf_str_from_cstr("no clip"));
+    }
+}
+
+// Renders the clip scene's `group` (-1: all four) into `target` and reads it back.
+static const u8* draw2d_test_clip_render(bmf_test* t, bmf_gpu_texture target, i32 group, b32 clipped, bmf_gpu_texture texture) {
+    static u8 pixels[128 * 96 * 4];
+    bmf_draw2d_view view = { 128, 96, 1.0f };
+    bmf_draw2d_begin_frame(draw2d_test_frame_arena(), view);
+    bmf_camera screen = bmf_camera_screen_default();
+    bmf_draw_camera_push(1, &screen);
+    bmf_draw_camera_push(2, &screen);
+    if (group < 0) {
+        for (i32 g = 0; g < 4; g++) draw2d_test_clip_scene(g, clipped, texture);
+    } else {
+        draw2d_test_clip_scene(group, clipped, texture);
+    }
+    bmf_gpu_begin_frame();
+    draw2d_test_begin_pass(target, (bmf_v4){ 0.0f, 0.0f, 0.0f, 1.0f });
+    bmf_draw2d_flush(128, 96, BMF_GPU_FORMAT_RGBA8_UNORM);
+    bmf_gpu_end_pass();
+    bmf_gpu_end_frame();
+    bmf_check_eq_i64(t, bmf_gpu_texture_read_begin(target), BMF_OK, __FILE__, __LINE__, "read_begin");
+    bmf_check_eq_i64(t, bmf_gpu_texture_read_end(pixels, (i64)sizeof pixels), BMF_OK, __FILE__, __LINE__, "read_end");
+    return pixels;
+}
+
+// Exact pixels on WARP: each clipped group equals the same group drawn unclipped inside its clip
+// box and the black clear outside it (so shapes, text and the sprite are all cut, and the
+// unclipped image does reach outside every box). Then the whole scene is the golden draw2d.clip.
+static void test_draw2d_d3d11_clip(bmf_test* t) {
+    enum { W = 128, H = 96 };
+    gpu_d3d11_test_init(t, 0, 0, 0, 1);
+    bmf_draw2d_desc desc = { 0 };
+    bmf_draw2d_init(&desc);
+    static const u8 texels[16] = { 255, 80, 80, 255,   80, 255, 80, 255,   80, 80, 255, 255,   255, 255, 80, 255 };
+    bmf_gpu_texture_desc texture_desc = { BMF_GPU_FORMAT_RGBA8_UNORM, BMF_GPU_TEXTURE_SAMPLED, 2, 2, texels, "texels" };
+    bmf_gpu_texture texture = bmf_gpu_texture_create(&texture_desc);
+    bmf_gpu_texture target = draw2d_test_target(W, H);
+
+    static u8 unclipped[W * H * 4], expected[W * H * 4];
+    for (i32 group = 0; group < 3; group++) {
+        bmf_memcpy(unclipped, draw2d_test_clip_render(t, target, group, 0, texture), sizeof unclipped);
+        const i32* box = draw2d_test_clip_boxes[group];
+        i32 ink_outside = 0;
+        for (i32 y = 0; y < H; y++) {
+            for (i32 x = 0; x < W; x++) {
+                u8* e = &expected[(y * W + x) * 4];
+                const u8* u = &unclipped[(y * W + x) * 4];
+                b32 inside = x >= box[0] && x < box[0] + box[2] && y >= box[1] && y < box[1] + box[3];
+                if (inside) { bmf_memcpy(e, u, 4); continue; }
+                if (u[0] || u[1] || u[2]) ink_outside++;
+                e[0] = 0; e[1] = 0; e[2] = 0; e[3] = 255;
+            }
+        }
+        char what[96];
+        bmf_fmt_buf(what, (i32)sizeof what, "clip group %i: the unclipped image reaches outside the clip box", group);
+        bmf_check(t, ink_outside > 50, __FILE__, __LINE__, what);
+        bmf_fmt_buf(what, (i32)sizeof what, "clip group %i: clipped = unclipped inside the box, clear outside", group);
+        gpu_d3d11_test_compare(t, draw2d_test_clip_render(t, target, group, 1, texture), expected, W, H, 0, what, __LINE__);
+    }
+    const u8* actual = draw2d_test_clip_render(t, target, -1, 1, texture);
+    // Runs: L1 text (none), L1 white (A), L1 ring (B), L1 sprite (B), L2 line (A), L4 bar (world
+    // box) = 6 draws; scissor changes A, B, A, world box = 4 (the first run is unclipped).
+    bmf_check_eq_i64(t, bmf_draw2d_get_stats().batches, 6, __FILE__, __LINE__, "6 draws: three clip groups on layer 1");
+    bmf_check_eq_i64(t, bmf_gpu_get_stats().scissor_changes, 4, __FILE__, __LINE__, "scissor changes: A, B, A, world box");
+    test_golden_image(t, "draw2d.clip", actual, W, H);   // tests/golden/d3d11 (task 2-02)
+
+    bmf_gpu_texture_destroy(target);
+    bmf_gpu_texture_destroy(texture);
+    bmf_draw2d_shutdown();
+    bmf_gpu_shutdown();
+}
+
+// ---------------------------------------------------------------- draw2d.gather_avx2_twin (task 2-50)
+// draw2d_gather_avx2 against draw2d_gather (D-37 rule 7): the same bytes for n = 0..40, 1000,
+// 1001 and the default capacity (65 536), with orders identity, reversed, a random permutation,
+// one index repeated and random indices with repeats; instances are random bytes (NaN and
+// denormal patterns included: the copy must not touch them); nothing after sorted[n] is written.
+static void test_draw2d_gather_avx2_twin(bmf_test* t) {
+#if BMF_ARCH_X64
+    if (!bmf_cpu.avx2_supported) {
+        bmf_test_note(t, "no AVX2 on this CPU and OS: the twin is not run");
+        return;
+    }
+    bmf_arena* arena = draw2d_test_frame_arena();
+    i32 capacity = BMF_DRAW2D_DEFAULT_MAX_INSTANCES;
+    bmf_draw_instance* instances = (bmf_draw_instance*)bmf_arena_push_aligned(arena, (i64)capacity * 48, 64);
+    bmf_draw_instance* expected = (bmf_draw_instance*)bmf_arena_push_aligned(arena, ((i64)capacity + 2) * 48, 64);
+    bmf_draw_instance* actual = (bmf_draw_instance*)bmf_arena_push_aligned(arena, ((i64)capacity + 2) * 48, 64);
+    u32* order = (u32*)bmf_arena_push_aligned(arena, (i64)capacity * 4, 64);
+    u32 rng = 2050u;
+    u8* bytes = (u8*)instances;
+    for (i64 b = 0; b < (i64)capacity * 48; b++) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        bytes[b] = (u8)(rng >> 11);
+    }
+    i32 sizes[44];
+    i32 size_count = 0;
+    for (i32 n = 0; n <= 40; n++) sizes[size_count++] = n;
+    sizes[size_count++] = 1000;
+    sizes[size_count++] = 1001;
+    sizes[size_count++] = capacity;
+    i32 cases = 0, mismatches = 0;
+    char first[160] = { 0 };
+    for (i32 s = 0; s < size_count; s++) {
+        i32 n = sizes[s];
+        for (i32 kind = 0; kind < 5; kind++) {
+            for (i32 i = 0; i < n; i++) order[i] = (u32)i;
+            if (kind == 1) for (i32 i = 0; i < n; i++) order[i] = (u32)(n - 1 - i);
+            if (kind == 2) {
+                for (i32 i = n - 1; i > 0; i--) {   // Fisher-Yates
+                    rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                    i32 j = (i32)(rng % (u32)(i + 1));
+                    u32 swap = order[i]; order[i] = order[j]; order[j] = swap;
+                }
+            }
+            if (kind == 3) for (i32 i = 0; i < n; i++) order[i] = (u32)(capacity - 1);
+            if (kind == 4) for (i32 i = 0; i < n; i++) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; order[i] = rng % (u32)capacity; }
+            bmf_memset(expected, 0xA5, ((i64)n + 2) * 48);
+            bmf_memset(actual, 0xA5, ((i64)n + 2) * 48);
+            draw2d_gather(expected, instances, order, n);
+            draw2d_gather_avx2(actual, instances, order, n);
+            b32 same = bmf_memcmp(expected, actual, ((i64)n + 2) * 48) == 0;   // also the two untouched instances after n
+            if (!same && !first[0]) {
+                i64 at = 0;
+                while (((const u8*)expected)[at] == ((const u8*)actual)[at]) at++;
+                bmf_fmt_buf(first, (i32)sizeof first, "n %i, order kind %i: first different byte %li (instance %li, byte %li)", n, kind, at, at / 48, at % 48);
+            }
+            mismatches += !same;
+            cases++;
+        }
+    }
+    bmf_check(t, mismatches == 0, __FILE__, __LINE__, mismatches ? first : "all cases");
+    char note[96];
+    bmf_fmt_buf(note, (i32)sizeof note, "%i cases (n 0..40, 1000, 1001, %i): identical bytes", cases, capacity);
+    bmf_test_note(t, note);
+#else
+    bmf_test_note(t, "not x64: the baseline path only");
+#endif
 }
