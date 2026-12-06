@@ -1,7 +1,8 @@
-// Tests for src/platform/platform.h on win32 (task 1A-11): command-line splitting, file
-// round trips, atomic write, file-change polling, threads with atomics, futex semaphore, FPU state
-// in spawned threads, time and sleep, buffered stdio, DLL loading.
-// Temporary files go next to test.exe and are deleted by the test that made them.
+// Tests for src/platform/platform.h on win32 (task 1A-11) and Linux (task 3-22): command-line
+// splitting (win32) or the start data (Linux), file round trips, atomic write, file-change
+// polling, threads with atomics, futex semaphore, FPU state in spawned threads, time and sleep,
+// buffered stdio, library loading; on Linux also the vDSO clock and the signal handlers.
+// Temporary files go next to the runner exe and are deleted by the test that made them.
 
 // Full path "<exe dir><name>" into out.
 static void platform_test_path(char* out, i32 capacity, const char* name) {
@@ -10,6 +11,7 @@ static void platform_test_path(char* out, i32 capacity, const char* name) {
 }
 
 // ---------------------------------------------------------------- command line
+#if BMF_OS_WINDOWS
 static void test_platform_command_line_split(bmf_test* t) {
     // Expected results follow the Universal CRT (the same rules as CommandLineToArgvW for
     // arguments after the first). Each expected list is '|'-separated.
@@ -54,6 +56,108 @@ static void test_platform_command_line_split(bmf_test* t) {
     bmf_check(t, args.count >= 1 && bmf_str_ends_with(bmf_str_from_cstr(args.values[0]), bmf_str_from_cstr("test.exe")),
               __FILE__, __LINE__, "argv[0] is test.exe");
 }
+#endif
+
+#if BMF_OS_LINUX || BMF_OS_ANDROID
+// The start data _start read from the initial stack (task 3-21) and what bmf_platform_init found
+// in it (task 3-22): arguments, environment, the auxiliary vector's vDSO, the exe folder.
+static void test_platform_linux_start(bmf_test* t) {
+    bmf_platform_args args = bmf_platform_get_args();
+    bmf_check(t, args.count >= 1 && args.values[args.count] == 0, __FILE__, __LINE__, "argv ends with a null pointer");
+    bmf_check(t, bmf_str_ends_with(bmf_str_from_cstr(args.values[0]), bmf_str_from_cstr("test")) ||
+                 bmf_cstr_eq(args.values[0], "/proc/self/exe"), __FILE__, __LINE__, args.values[0]);
+    i32 environment = 0;
+    b32 has_path = 0;
+    for (const char* const* e = linux_core.environment; *e; e++) { environment++; has_path |= bmf_str_starts_with(bmf_str_from_cstr(*e), bmf_str_from_cstr("PATH=")); }
+    bmf_check(t, environment > 0 && has_path, __FILE__, __LINE__, "the environment follows argv (PATH is in it)");
+    i32 auxiliary = 0;
+    b32 page_size = 0;
+    for (const u64* a = linux_core.auxiliary; a[0] != 0; a += 2) { auxiliary++; page_size |= a[0] == 6 && a[1] == 4096; }   // AT_PAGESZ
+    bmf_check(t, auxiliary >= 10 && page_size, __FILE__, __LINE__, "the auxiliary vector follows the environment (AT_PAGESZ 4096)");
+    char dir[BMF_PLATFORM_PATH_MAX];
+    i32 n = bmf_platform_exe_dir(dir, (i32)sizeof dir);
+    bmf_check(t, n > 1 && dir[0] == '/' && dir[n - 1] == '/' && dir[n] == 0, __FILE__, __LINE__, dir);
+    bmf_check_eq_i64(t, bmf_platform_exe_dir(dir, 4), 0, __FILE__, __LINE__, "a folder that does not fit gives 0");
+    bmf_check(t, bmf_platform_cpu_count() >= 1 && bmf_platform_is_main_thread(), __FILE__, __LINE__, "cpu count, main thread");
+    char note[160];
+    bmf_fmt_buf(note, (i32)sizeof note, "%i arguments, %i environment strings, %i auxiliary entries, %i CPUs", args.count, environment, auxiliary, bmf_platform_cpu_count());
+    bmf_test_note(t, note);
+}
+
+// The vDSO clock (task 3-22a): the lookup must find __vdso_clock_gettime (every x86_64 kernel
+// maps it; a lookup that failed would fall back to the system call silently, 7 times slower), and
+// it must agree with the system call. The note has both costs per call.
+// arm64 (the Android runner, task 3-32a): __kernel_clock_gettime@LINUX_2.6.39; when the vDSO is of
+// another architecture (an emulator image's binary translation), the lookup must refuse it.
+static void test_platform_linux_clock(bmf_test* t) {
+    const u8* vdso = 0;
+    for (const u64* a = linux_core.auxiliary; a && a[0] != 0; a += 2) if (a[0] == LINUX_AT_SYSINFO_EHDR) vdso = (const u8*)a[1];
+    u16 machine = 0;
+    if (vdso) bmf_memcpy(&machine, vdso + 18, 2);
+    b32 native = machine == (BMF_ARCH_X64 ? 62 : 183);
+    if (native) bmf_check(t, linux_core.vdso_clock != 0, __FILE__, __LINE__, BMF_ARCH_X64 ? "__vdso_clock_gettime@LINUX_2.6 found in the vDSO" : "__kernel_clock_gettime@LINUX_2.6.39 found in the vDSO");
+    else bmf_check(t, linux_core.vdso_clock == 0, __FILE__, __LINE__, "a vDSO of another architecture is not used");
+    linux_timespec by_call = { 0, 0 };
+    linux_syscall2(LINUX_SYS_clock_gettime, LINUX_CLOCK_MONOTONIC, (i64)&by_call);
+    i64 vdso_now = bmf_platform_time_ns();
+    i64 call_now = by_call.seconds * 1000000000 + by_call.nanoseconds;
+    bmf_check(t, vdso_now >= call_now && vdso_now - call_now < 100000000, __FILE__, __LINE__, "the vDSO and the system call read the same clock");
+    i64 utc = bmf_platform_utc_ns();
+    bmf_check(t, utc > 1700000000ll * 1000000000ll, __FILE__, __LINE__, "UTC after 2023");
+    enum { CALLS = 1000000 };
+    i64 start = bmf_platform_time_ns();
+    i64 sink = 0;
+    for (i32 i = 0; i < CALLS; i++) sink += bmf_platform_time_ns();
+    i64 vdso_ns = bmf_platform_time_ns() - start;
+    start = bmf_platform_time_ns();
+    for (i32 i = 0; i < CALLS / 10; i++) {
+        linux_timespec now = { 0, 0 };
+        linux_syscall2(LINUX_SYS_clock_gettime, LINUX_CLOCK_MONOTONIC, (i64)&now);
+        sink += now.nanoseconds;
+    }
+    i64 call_ns = (bmf_platform_time_ns() - start) * 10;
+    char note[160];
+    bmf_fmt_buf(note, (i32)sizeof note, "time_ns: vDSO %i.%i ns/call, system call %i.%i ns/call (sink %i)",
+                (i32)(vdso_ns / CALLS), (i32)(vdso_ns * 10 / CALLS % 10), (i32)(call_ns / CALLS), (i32)(call_ns * 10 / CALLS % 10), (i32)(sink & 1));
+    bmf_test_note(t, note);
+}
+
+// Signals (task 3-22b): every crash signal reads back with our handler, flags and restorer, the
+// main thread has its alternate stack, and a handler that returns resumes the interrupted code
+// through our restorer (x86_64 needs one; a wrong one crashes here).
+static i32 platform_signal_count;
+static void platform_signal_handler(i32 signal, void* info, void* context) {
+    (void)info; (void)context;
+    platform_signal_count += signal == LINUX_SIGUSR1;
+}
+
+static void test_platform_linux_signals(bmf_test* t) {
+    bmf_check_eq_i64(t, linux_crash.installed, 5, __FILE__, __LINE__, "five crash signals installed");
+    for (i32 i = 0; i < 5; i++) {
+        linux_sigaction current;
+        bmf_memset(&current, 0, sizeof current);
+        linux_syscall4(LINUX_SYS_rt_sigaction, LINUX_CRASH_SIGNALS[i], 0, (i64)&current, 8);
+#if BMF_ARCH_X64
+        b32 restorer = current.restorer == (void*)linux_restorer && (current.flags & LINUX_SA_RESTORER);
+#else
+        b32 restorer = 1;   // arm64 (the Android runner): no restorer, the kernel returns through the vDSO
+#endif
+        bmf_check(t, current.handler == (void*)linux_crash_handler && restorer &&
+                     (current.flags & (LINUX_SA_SIGINFO | LINUX_SA_ONSTACK)) == (LINUX_SA_SIGINFO | LINUX_SA_ONSTACK),
+                  __FILE__, __LINE__, linux_signal_name(LINUX_CRASH_SIGNALS[i]));
+    }
+    linux_stack alt;
+    bmf_memset(&alt, 0, sizeof alt);
+    linux_syscall2(LINUX_SYS_sigaltstack, 0, (i64)&alt);
+    bmf_check(t, alt.base == (void*)linux_crash_main_stack && alt.size == LINUX_ALT_STACK && alt.flags == 0, __FILE__, __LINE__, "the main thread's alternate signal stack");
+    platform_signal_count = 0;
+    bmf_check_eq_i64(t, linux_signal_set(LINUX_SIGUSR1, platform_signal_handler), 0, __FILE__, __LINE__, "install a returning handler");
+    i64 pid = linux_syscall1(LINUX_SYS_getpid, 0), tid = linux_syscall1(LINUX_SYS_gettid, 0);
+    for (i32 i = 0; i < 3; i++) linux_syscall3(LINUX_SYS_tgkill, pid, tid, LINUX_SIGUSR1);   // delivered before tgkill returns
+    linux_signal_set(LINUX_SIGUSR1, 0);
+    bmf_check_eq_i64(t, platform_signal_count, 3, __FILE__, __LINE__, "three signals handled, each resumed through linux_restorer");
+}
+#endif
 
 // ---------------------------------------------------------------- files
 static void test_platform_file_roundtrip(bmf_test* t) {
@@ -113,6 +217,20 @@ static void test_platform_file_roundtrip(bmf_test* t) {
 }
 
 // Counts files matching "<exe dir>platform_atomic.tmp.*.tmp" (leftover temp files).
+#if BMF_OS_LINUX || BMF_OS_ANDROID
+static i32 platform_count_temp_files(void) {
+    char dir[1024];
+    bmf_platform_exe_dir(dir, (i32)sizeof dir);
+    bmf_arena arena = memory_test_arena(1 << 20);
+    bmf_dir_entry* entries = 0;
+    i32 entry_count = 0, count = 0;
+    bmf_platform_dir_list(dir, &arena, &entries, &entry_count);
+    for (i32 i = 0; i < entry_count; i++)
+        count += bmf_str_starts_with(bmf_str_from_cstr(entries[i].name), bmf_str_from_cstr("platform_atomic.tmp.")) &&
+                 bmf_str_ends_with(bmf_str_from_cstr(entries[i].name), bmf_str_from_cstr(".tmp"));
+    return count;
+}
+#else
 static i32 platform_count_temp_files(void) {
     char pattern[1024];
     platform_test_path(pattern, (i32)sizeof pattern, "platform_atomic.tmp.*.tmp");
@@ -127,6 +245,7 @@ static i32 platform_count_temp_files(void) {
     FindClose(find);
     return count;
 }
+#endif
 
 static void test_platform_atomic_write(bmf_test* t) {
     char path[1024];
@@ -145,6 +264,7 @@ static void test_platform_atomic_write(bmf_test* t) {
     bmf_check_eq_i64(t, bmf_platform_file_read(path, &arena, &read), BMF_OK, __FILE__, __LINE__, "read new");
     bmf_check(t, bmf_str_eq(read, bmf_str_from_cstr("new")), __FILE__, __LINE__, "new contents");
 
+#if BMF_OS_WINDOWS
     // A destination held open without delete sharing cannot be replaced: IO error, old file intact,
     // temp file removed.
     WCHAR wide[1024];
@@ -154,6 +274,16 @@ static void test_platform_atomic_write(bmf_test* t) {
     bmf_check(t, locked != WIN32_INVALID_HANDLE_VALUE, __FILE__, __LINE__, "lock destination");
     bmf_check_eq_i64(t, bmf_platform_file_write_atomic(path, "blocked", 7), BMF_ERR_IO, __FILE__, __LINE__, "replace locked file");
     CloseHandle(locked);
+#else
+    // Linux: no reader blocks a rename; a folder in the destination's place does (EISDIR), after
+    // the data went to the temp file, which must be removed.
+    char folder[1024];
+    platform_test_path(folder, (i32)sizeof folder, "platform_atomic.tmp.dir");
+    bmf_check_eq_i64(t, bmf_platform_dir_create(folder), BMF_OK, __FILE__, __LINE__, "a folder");
+    bmf_check_eq_i64(t, bmf_platform_dir_create(folder), BMF_OK, __FILE__, __LINE__, "a folder that exists already is fine");
+    bmf_check_eq_i64(t, bmf_platform_file_write_atomic(folder, "blocked", 7), BMF_ERR_IO, __FILE__, __LINE__, "replace a folder");
+    bmf_check_eq_i64(t, linux_syscall3(LINUX_SYS_unlinkat, LINUX_AT_FDCWD, (i64)folder, LINUX_AT_REMOVEDIR), 0, __FILE__, __LINE__, "remove the folder");
+#endif
     bmf_check_eq_i64(t, platform_count_temp_files(), 0, __FILE__, __LINE__, "no temp file left after failure");
     bmf_check_eq_i64(t, bmf_platform_file_read(path, &arena, &read), BMF_OK, __FILE__, __LINE__, "read after failed replace");
     bmf_check(t, bmf_str_eq(read, bmf_str_from_cstr("new")), __FILE__, __LINE__, "contents intact after failed replace");
@@ -164,10 +294,10 @@ static void test_platform_atomic_write(bmf_test* t) {
     for (i32 i = 0; i < 200 && !failure[0]; i++) {
         i32 len = bmf_fmt_buf(text, (i32)sizeof text, "generation %i with some padding %i", i, i * 7);
         bmf_err err = bmf_platform_file_write_atomic(path, text, len);
-        if (err != BMF_OK) { bmf_fmt_buf(failure, (i32)sizeof failure, "replace %i: write error %i (GetLastError %u)", i, (i32)err, GetLastError()); break; }
+        if (err != BMF_OK) { bmf_fmt_buf(failure, (i32)sizeof failure, "replace %i: write error %i", i, (i32)err); break; }
         bmf_arena_reset(&arena);
         err = bmf_platform_file_read(path, &arena, &read);
-        if (err != BMF_OK) bmf_fmt_buf(failure, (i32)sizeof failure, "replace %i: read error %i (GetLastError %u)", i, (i32)err, GetLastError());
+        if (err != BMF_OK) bmf_fmt_buf(failure, (i32)sizeof failure, "replace %i: read error %i", i, (i32)err);
         else if (!bmf_str_eq(read, bmf_str_make(text, len))) bmf_fmt_buf(failure, (i32)sizeof failure, "replace %i: contents differ", i);
     }
     bmf_check(t, failure[0] == 0, __FILE__, __LINE__, failure[0] ? failure : "200 replaces read back complete");
@@ -293,37 +423,73 @@ static void test_platform_semaphore(bmf_test* t) {
 }
 
 // ---------------------------------------------------------------- FPU state (D-37 rule 10)
+// The control word: MXCSR on x86_64, FPCR on arm64 (the Android test runner, task 3-32a), read
+// and written with bmf_fpu_save and bmf_fpu_restore (platform.h, task 3-36a).
+// The control bits bmf_fpu_setup sets, without status flags; and a wrong state to break it with:
+// x86_64 FTZ, DAZ and round toward zero; arm64 FZ, DN and round toward zero (RMode 11).
+static u64 platform_fpu_control(u64 value) { return BMF_ARCH_ARM64 ? value & (u64)BMF_FPCR_CONTROL_MASK : value & ~(u64)BMF_MXCSR_STATUS_FLAGS; }
+static const u64 PLATFORM_FPU_REQUIRED = BMF_ARCH_ARM64 ? (u64)BMF_FPCR_REQUIRED : (u64)BMF_MXCSR_REQUIRED;
+static const u64 PLATFORM_FPU_BROKEN = BMF_ARCH_ARM64 ? (1u << 24) | (1u << 25) | (3u << 22) : 0x1F80 | 0x8000 | 0x0040 | 0x6000;
+
 typedef struct {
-    u32 mxcsr;
+    u64 control;
     b32 check;
     f32 denormal_product;
 } platform_fpu_test;
 
 static void platform_fpu_thread(void* user) {
     platform_fpu_test* f = (platform_fpu_test*)user;
-    f->mxcsr = __builtin_ia32_stmxcsr();
+    f->control = bmf_fpu_save();
     f->check = bmf_fpu_check();
-    volatile f32 small = 1e-38f;   // normal; the product is a denormal (flushed to 0 under FTZ)
+    volatile f32 small = 1e-38f;   // normal; the product is a denormal (flushed to 0 under FTZ / FZ)
     volatile f32 scale = 1e-3f;
     f->denormal_product = small * scale;
 }
 
 static void test_platform_thread_fpu_state(bmf_test* t) {
     bmf_check(t, bmf_fpu_check(), __FILE__, __LINE__, "main thread FPU state after bmf_platform_init");
-    // Break the creating thread's state (FTZ, DAZ, round toward zero): a new thread must not
-    // inherit it. Windows itself starts threads with MXCSR 0x1F80, so this cannot prove that the
-    // trampoline's bmf_fpu_setup ran; it proves the state user code sees in a platform thread.
-    u32 saved = __builtin_ia32_stmxcsr();
-    __builtin_ia32_ldmxcsr(0x1F80 | 0x8000 | 0x0040 | 0x6000);
+    // Break the creating thread's state: a new thread must not inherit it. Windows itself starts
+    // threads with MXCSR 0x1F80, so there this cannot prove that the trampoline's bmf_fpu_setup
+    // ran; it proves the state user code sees in a platform thread. A Linux thread inherits its
+    // creator's MXCSR (spike 3-20) and an arm64 one its FPCR, so there it proves the trampoline.
+    u64 saved = bmf_fpu_save();
+    bmf_fpu_restore(PLATFORM_FPU_BROKEN);
     bmf_check(t, !bmf_fpu_check(), __FILE__, __LINE__, "check detects a wrong state");
     platform_fpu_test f = { 0, 0, 0.0f };
     bmf_thread thread = bmf_platform_thread_start(platform_fpu_thread, &f, 64 * 1024, "bmf test fpu");
     bmf_platform_thread_join(&thread);
-    __builtin_ia32_ldmxcsr(saved);
-    bmf_check_eq_u64(t, f.mxcsr & ~(u32)BMF_MXCSR_STATUS_FLAGS, BMF_MXCSR_REQUIRED, __FILE__, __LINE__, "spawned thread MXCSR");
+    bmf_fpu_restore(saved);
+    bmf_check_eq_u64(t, platform_fpu_control(f.control), PLATFORM_FPU_REQUIRED, __FILE__, __LINE__, BMF_ARCH_ARM64 ? "spawned thread FPCR" : "spawned thread MXCSR");
     bmf_check(t, f.check, __FILE__, __LINE__, "bmf_fpu_check in spawned thread");
     bmf_check(t, f.denormal_product != 0.0f, __FILE__, __LINE__, "denormal kept in spawned thread");
     bmf_check(t, bmf_fpu_check(), __FILE__, __LINE__, "main thread restored");
+}
+
+// The save/set/restore shape of an OS callback thread (task 3-36a: PipeWire's data thread and
+// AAudio's share bmf_fpu_save and bmf_fpu_restore): bmf's mode holds inside, the caller's comes
+// back after, and the hardware really runs in each (a denormal product is flushed only under the
+// caller's FTZ/FZ mode).
+static void test_platform_fpu_save_restore(bmf_test* t) {
+    u64 saved = bmf_fpu_save();
+    bmf_check_eq_u64(t, platform_fpu_control(saved), PLATFORM_FPU_REQUIRED, __FILE__, __LINE__, "bmf_fpu_save reads bmf's mode after bmf_platform_init");
+    bmf_fpu_restore(PLATFORM_FPU_BROKEN);   // the OS thread's own mode
+    u64 foreign = bmf_fpu_save();
+    volatile f32 small = 1e-38f, scale = 1e-3f;
+    volatile f32 foreign_product = small * scale;   // volatile stores: each product happens in its mode
+    // The callback.
+    u64 callback_saved = bmf_fpu_save();
+    bmf_fpu_setup();
+    b32 inside_check = bmf_fpu_check();
+    volatile f32 inside_product = small * scale;
+    bmf_fpu_restore(callback_saved);
+    u64 after = bmf_fpu_save();
+    volatile f32 after_product = small * scale;
+    bmf_fpu_restore(saved);
+    bmf_check_eq_u64(t, platform_fpu_control(foreign), platform_fpu_control(PLATFORM_FPU_BROKEN), __FILE__, __LINE__, "bmf_fpu_restore writes the register");
+    bmf_check(t, inside_check && inside_product != 0.0f, __FILE__, __LINE__, "inside the callback: bmf's mode, the denormal kept");
+    bmf_check_eq_u64(t, platform_fpu_control(after), platform_fpu_control(PLATFORM_FPU_BROKEN), __FILE__, __LINE__, "after the callback: the caller's mode again");
+    bmf_check(t, foreign_product == 0.0f && after_product == 0.0f, __FILE__, __LINE__, "the caller's flush-to-zero mode really runs before and after");
+    bmf_check(t, bmf_fpu_check(), __FILE__, __LINE__, "the test thread restored");
 }
 
 // ---------------------------------------------------------------- time
@@ -359,6 +525,53 @@ static void test_platform_time_and_sleep(bmf_test* t) {
 }
 
 // ---------------------------------------------------------------- stdio buffering (white box)
+#if BMF_OS_LINUX || BMF_OS_ANDROID
+// Bytes waiting in a pipe (ioctl FIONREAD, 0x541B on x86_64 and arm64).
+static i32 platform_pipe_available(i32 fd) {
+    i32 available = 0;
+    linux_syscall3(LINUX_SYS_ioctl, fd, 0x541B, (i64)&available);
+    return available;
+}
+
+static void test_platform_stdio_line_buffering(bmf_test* t) {
+    bmf_platform_flush(BMF_STREAM_STDOUT);
+    i32 pipe[2] = { -1, -1 };
+    bmf_check_eq_i64(t, linux_syscall2(LINUX_SYS_pipe2, (i64)pipe, LINUX_O_CLOEXEC), 0, __FILE__, __LINE__, "pipe");
+    // F_SETPIPE_SZ: room for the large write. Where it is refused (the Android emulator's binary
+    // translation of the test runner), the 64 KiB pipe would block the write: that part is skipped.
+    b32 roomy = linux_syscall3(LINUX_SYS_fcntl, pipe[1], 1031, 1 << 20) >= 1 << 17;
+    i32 saved = 100;   // fd 1 moves to fd 100 for the test and back afterwards
+    linux_syscall3(LINUX_SYS_dup3, 1, saved, LINUX_O_CLOEXEC);
+    linux_syscall3(LINUX_SYS_dup3, pipe[1], 1, 0);
+
+    bmf_platform_write(BMF_STREAM_STDOUT, "ab", 2);
+    i32 after_partial = platform_pipe_available(pipe[0]);
+    bmf_platform_write(BMF_STREAM_STDOUT, "c\nd", 3);
+    i32 after_newline = platform_pipe_available(pipe[0]);
+    bmf_platform_flush(BMF_STREAM_STDOUT);
+    i32 after_flush = platform_pipe_available(pipe[0]);
+    static char big[70000];
+    bmf_memset(big, 'x', sizeof big);
+    bmf_platform_write(BMF_STREAM_STDOUT, "e", 1);
+    if (roomy) bmf_platform_write(BMF_STREAM_STDOUT, big, (i32)sizeof big);
+    else bmf_platform_flush(BMF_STREAM_STDOUT);
+    i32 after_big = platform_pipe_available(pipe[0]);
+
+    linux_syscall3(LINUX_SYS_dup3, saved, 1, 0);
+    linux_close(saved);
+    char got[16];
+    i64 got_len = linux_syscall3(LINUX_SYS_read, pipe[0], (i64)got, 6);
+    linux_close(pipe[0]);
+    linux_close(pipe[1]);
+    bmf_check_eq_i64(t, after_partial, 0, __FILE__, __LINE__, "partial line stays buffered");
+    bmf_check_eq_i64(t, after_newline, 4, __FILE__, __LINE__, "newline writes through the last newline");
+    bmf_check_eq_i64(t, after_flush, 5, __FILE__, __LINE__, "flush writes the rest");
+    bmf_check_eq_i64(t, after_big, 5 + 1 + (roomy ? (i32)sizeof big : 0), __FILE__, __LINE__, "large write goes through");
+    bmf_check(t, got_len == 6, __FILE__, __LINE__, "read back");
+    bmf_check_eq_mem(t, got, "abc\nde", 6, __FILE__, __LINE__, "byte order");
+    if (!roomy) bmf_test_note(t, "F_SETPIPE_SZ refused: the 70000-byte write is not tested here");
+}
+#else
 static i32 platform_pipe_available(HANDLE pipe) {
     u32 available = 0;
     PeekNamedPipe(pipe, 0, 0, 0, &available, 0);
@@ -397,8 +610,22 @@ static void test_platform_stdio_line_buffering(bmf_test* t) {
     bmf_check_eq_i64(t, after_big, 5 + 1 + (i32)sizeof big, __FILE__, __LINE__, "large write goes through");
     bmf_check_eq_mem(t, got, "abc\nde", 6, __FILE__, __LINE__, "byte order");
 }
+#endif
 
 // ---------------------------------------------------------------- DLLs
+#if BMF_OS_LINUX || BMF_OS_ANDROID
+static void test_platform_library_load(bmf_test* t) {
+    const char* libc_name = BMF_OS_ANDROID ? "libc.so" : "libc.so.6";   // bionic's soname has no version
+    bmf_library libc = bmf_platform_library_load(libc_name);   // loaded already: dlopen returns it
+    bmf_check(t, libc != 0, __FILE__, __LINE__, libc_name);
+    typedef i32 (*get_pid_fn)(void);
+    get_pid_fn get_pid = (get_pid_fn)bmf_platform_library_symbol(libc, "getpid");
+    bmf_check(t, get_pid && get_pid() == (i32)linux_syscall1(LINUX_SYS_getpid, 0), __FILE__, __LINE__, "symbol works");
+    bmf_check(t, bmf_platform_library_symbol(libc, "no_such_function_in_libc") == 0, __FILE__, __LINE__, "missing symbol is 0");
+    bmf_platform_library_unload(libc);   // nothing happens: Linux never unloads (A-16)
+    bmf_check(t, bmf_platform_library_load("no_such_library_bmf.so") == 0, __FILE__, __LINE__, "missing library is 0");
+}
+#else
 static void test_platform_library_load(bmf_test* t) {
     bmf_library kernel = bmf_platform_library_load("kernel32.dll");
     bmf_check(t, kernel != 0, __FILE__, __LINE__, "load kernel32.dll");
@@ -409,3 +636,4 @@ static void test_platform_library_load(bmf_test* t) {
     bmf_platform_library_unload(kernel);
     bmf_check(t, bmf_platform_library_load("no_such_library_bmf.dll") == 0, __FILE__, __LINE__, "missing library is 0");
 }
+#endif

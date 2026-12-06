@@ -312,6 +312,7 @@ static void test_draw2d_budget(bmf_test* t) {
     draw2d_test_shutdown();
 }
 
+#if BMF_OS_WINDOWS   // D3D11
 // Exact pixels on WARP (64x64 RGBA8, cleared black). Pixel centers are at .5, so edges on
 // integer coordinates are exact.
 //   A: layer 1 red over layer 0 green (green submitted later): red wins (layer order).
@@ -370,6 +371,7 @@ static void test_draw2d_d3d11_pixels(bmf_test* t) {
     bmf_check_eq_i64(t, gpu_d3d11_live_object_count(), live_baseline, __FILE__, __LINE__, "draw2d shutdown released every device object it made");
     bmf_gpu_shutdown();
 }
+#endif
 
 // CPU cost of 10 000 sprites: submit, sort, gather, upload and batch (null backend, debug build).
 static void test_draw2d_bench_sprites_10k(bmf_test* t) {
@@ -407,8 +409,9 @@ static void test_draw2d_bench_sprites_10k(bmf_test* t) {
     draw2d_test_shutdown();
 }
 
+#if BMF_OS_WINDOWS   // D3D11
 // ---------------------------------------------------------------- 1A-20b: SDF coverage
-// CPU twins of the draw2d.hlsl distance functions (pixels, negative inside).
+// CPU twins of the shaders/draw2d.bsl distance functions (pixels, negative inside).
 static f32 draw2d_test_distance_round_box(bmf_v2 p, bmf_v2 half_size, f32 r) {
     r = bmf_fminf(r, bmf_fminf(half_size.x, half_size.y));
     f32 qx = bmf_fabsf(p.x) - half_size.x + r, qy = bmf_fabsf(p.y) - half_size.y + r;
@@ -436,6 +439,7 @@ static f32 draw2d_test_distance_triangle(bmf_v2 p, bmf_v2 p0, bmf_v2 p1, bmf_v2 
     }
     return best_side > 0.0f ? -bmf_sqrtf(best_sq) : bmf_sqrtf(best_sq);
 }
+#endif
 
 // A test shape: what is submitted and what the reference evaluates.
 typedef struct draw2d_test_shape {
@@ -445,6 +449,7 @@ typedef struct draw2d_test_shape {
     f32 rotation, corner, stroke;
 } draw2d_test_shape;
 
+#if BMF_OS_WINDOWS   // D3D11
 // Shapes in white over black, plus one rotated sprite showing a single texel (200, 100, 50).
 // Every kind, both triangle windings, a ring, sub-pixel and thin shapes, and rotated boxes,
 // compared with a CPU evaluation of the same distance functions.
@@ -552,6 +557,7 @@ static void test_draw2d_d3d11_sdf_sheet(bmf_test* t) {
     bmf_draw2d_shutdown();
     bmf_gpu_shutdown();
 }
+#endif
 
 // ---------------------------------------------------------------- 1A-20c: cameras
 static b32 draw2d_test_near(bmf_v2 a, bmf_v2 b, f32 tolerance) { return bmf_fabsf(a.x - b.x) <= tolerance && bmf_fabsf(a.y - b.y) <= tolerance; }
@@ -660,6 +666,7 @@ static void test_draw2d_camera_pop_empty(bmf_test* t) {
     draw2d_test_shutdown();
 }
 
+#if BMF_OS_WINDOWS   // D3D11
 // Exact pixels on WARP through cameras (64x64 target, DPI 1, default world camera: center
 // (32, 32), 64 px/m, y up):
 //   A: world rect (-0.25, 0.25) 0.25 x 0.25 m       -> [8,24) x [8,24)    (y up: above center)
@@ -732,6 +739,7 @@ static void test_draw2d_d3d11_camera_pixels(bmf_test* t) {
     bmf_draw2d_shutdown();
     bmf_gpu_shutdown();
 }
+#endif
 
 // ---------------------------------------------------------------- clips (task 2-02)
 // The clip box of a layer's current clip index (0 = none: all zero).
@@ -902,6 +910,7 @@ static void test_draw2d_clear_color(bmf_test* t) {
 //   3: clear_clip on layer 1, then unclipped text between them.
 static const i32 draw2d_test_clip_boxes[3][4] = { { 8, 8, 48, 40 }, { 64, 8, 56, 40 }, { 32, 76, 64, 16 } };
 
+#if BMF_OS_WINDOWS   // D3D11
 static void draw2d_test_clip_scene(i32 group, b32 clipped, bmf_gpu_texture texture) {
     if (group == 0) {
         if (clipped) bmf_draw_set_clip(1, bmf_rect_make(8.0f, 8.0f, 48.0f, 40.0f));
@@ -992,6 +1001,7 @@ static void test_draw2d_d3d11_clip(bmf_test* t) {
     bmf_draw2d_shutdown();
     bmf_gpu_shutdown();
 }
+#endif
 
 // ---------------------------------------------------------------- draw2d.gather_avx2_twin (task 2-50)
 // draw2d_gather_avx2 against draw2d_gather (D-37 rule 7): the same bytes for n = 0..40, 1000,

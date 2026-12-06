@@ -78,14 +78,23 @@ BMF_STATIC_ASSERT(sizeof(f32) == 4 && sizeof(f64) == 8, "float types");
 
 // ---------------------------------------------------------------- platform and architecture
 // Build macros, each 0 or 1 (the preprocessor blocks that set them are left out of API.md):
-// BMF_OS_WINDOWS, BMF_OS_WEB and BMF_ARCH_X64, BMF_ARCH_WASM32, BMF_ARCH_ARM64 name the target;
-// BMF_DEBUG is 1 in debug builds, BMF_SANITIZE in sanitizer builds. BMF_EXPORT marks a function
-// exported from the game DLL (bmf_game).
+// BMF_OS_WINDOWS, BMF_OS_WEB, BMF_OS_LINUX, BMF_OS_ANDROID, BMF_OS_MACOS, BMF_OS_IOS and
+// BMF_ARCH_X64, BMF_ARCH_WASM32, BMF_ARCH_ARM64 name the target (BMF_OS_LINUX is 0 on Android,
+// BMF_OS_MACOS is 0 on iOS); BMF_DEBUG is 1 in debug builds,
+// BMF_SANITIZE in sanitizer builds. BMF_EXPORT marks a function exported from the game DLL (bmf_game).
 
 #if defined(_WIN32)
 #define BMF_OS_WINDOWS 1
 #elif defined(__wasm__)
 #define BMF_OS_WEB 1
+#elif defined(__ANDROID__)
+#define BMF_OS_ANDROID 1
+#elif defined(__linux__) && !defined(__ANDROID__)
+#define BMF_OS_LINUX 1
+#elif defined(__APPLE__) && defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+#define BMF_OS_IOS 1
+#elif defined(__APPLE__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#define BMF_OS_MACOS 1
 #else
 #error "bmf: unsupported OS"
 #endif
@@ -94,6 +103,18 @@ BMF_STATIC_ASSERT(sizeof(f32) == 4 && sizeof(f64) == 8, "float types");
 #endif
 #ifndef BMF_OS_WEB
 #define BMF_OS_WEB 0
+#endif
+#ifndef BMF_OS_LINUX
+#define BMF_OS_LINUX 0
+#endif
+#ifndef BMF_OS_ANDROID
+#define BMF_OS_ANDROID 0
+#endif
+#ifndef BMF_OS_MACOS
+#define BMF_OS_MACOS 0
+#endif
+#ifndef BMF_OS_IOS
+#define BMF_OS_IOS 0
 #endif
 
 #if defined(__x86_64__)
@@ -1444,17 +1465,18 @@ bmf_v2 bmf_touch_stick_owned(const bmf_touch_owners* owners, const bmf_input* in
 void bmf_draw_touch_stick(i32 layer, bmf_v2 center, f32 radius, bmf_v2 value, bmf_color color);
 void bmf_draw_touch_button(i32 layer, bmf_v2 center, f32 radius, b32 down, bmf_color color);
 
-// ---------------------------------------------------------------- fullscreen (web builds)
+// ---------------------------------------------------------------- fullscreen (web and Android builds)
 // Asks the browser to show the canvas fullscreen (mobile: hides the address bar). Browsers allow
 // it only shortly after a user gesture: call it from tick when the player taps a button (it is
 // tried at once and again at the next pointer or key event; the browser may still refuse, and
-// Escape or a back gesture leaves). Presentation only: no state changes, nothing is recorded.
-// Natively it does nothing (windows are resized by the player). O(1).
+// Escape or a back gesture leaves). In an Android app it hides the system bars (immersive mode:
+// a swipe from the edge shows them for a moment). Presentation only: no state changes, nothing
+// is recorded. On desktops it does nothing (windows are resized by the player). O(1).
 void bmf_request_fullscreen(void);
 
-// Vibrates the phone for `ms` milliseconds (1..1000) on the web where the browser allows it
-// (Android Chrome; not iPhone Safari). Presentation only: from tick (on an event) or draw; respect
-// the player's haptics setting. Natively it does nothing. O(1).
+// Vibrates the phone for `ms` milliseconds (1..1000): in an Android app, and on the web where the
+// browser allows it (Android Chrome; not iPhone Safari). Presentation only: from tick (on an
+// event) or draw; respect the player's haptics setting. On desktops it does nothing. O(1).
 void bmf_vibrate(i32 ms);
 
 // ---------------------------------------------------------------- actions at run time
@@ -2119,8 +2141,10 @@ typedef struct bmf_ctx {
 
 // ---------------------------------------------------------------- persistent save and the date (task 1B-51)
 // One save per game: up to BMF_SAVE_MAX_SIZE bytes the game lays out itself (put a version
-// number first). Natively a file in <exe folder>/save/<game name>.sav (replaced atomically), on the
-// web the page's localStorage. Saves are only kept in normal runs: with --headless, and in
+// number first). Natively a file <game name>.sav (replaced atomically): in <exe folder>/save on
+// Windows and Linux, and where the exe folder is read-only in the app data folder (Android
+// internalDataPath, macOS ~/Library/Application Support/<game>, iOS the app's Documents folder);
+// on the web the page's localStorage. Saves are only kept in normal runs: with --headless, and in
 // replays, nothing is read or written unless --save FILE names a file, so tests and replays never
 // depend on what an earlier run left behind. The save is read in init only, so the state after
 // init (which replays record) carries it; writing changes nothing in the state.

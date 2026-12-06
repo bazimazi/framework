@@ -327,7 +327,11 @@ static void test_ttf_fuzz(bmf_test* t) {
         }
         i32 sink = 0;
         for (u32 cp = 0; cp < 0x200; cp++) sink += bmf_ttf_glyph_index(&font, cp);
-        for (i32 k = 0; k < 64; k++) sink += bmf_ttf_kerning(&font, (i32)(decode_test_next(&rng) % 128), (i32)(decode_test_next(&rng) % 128));
+        for (i32 k = 0; k < 64; k++) {
+            i32 right = (i32)(decode_test_next(&rng) % 128);   // the right glyph first, as win64 always drew (3-22c)
+            i32 left = (i32)(decode_test_next(&rng) % 128);
+            sink += bmf_ttf_kerning(&font, left, right);
+        }
         (void)sink;
     }
     i64 elapsed = bmf_platform_time_ns() - start;

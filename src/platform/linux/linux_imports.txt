@@ -1,0 +1,18 @@
+# linux_imports.txt: every system C library symbol the linux64 runtime may reference (D-03 as
+# amended by A-16: the loader and thread interface only; everything else is a raw system call).
+# build.c turns each line into a link stub (src/platform/README.md "Linux link stubs"): a C file
+# with `void <symbol>(void) {}` per symbol and a version script per soname, linked by ld.lld into
+# out/gen/linux64/stubs/<soname>. No libc code is linked in: at run time the loader binds the
+# references to the system's glibc. After the link build.c checks that the binary references
+# nothing else (a stray call fails the link, naming the symbol).
+#
+# Format: <soname> <version> [<symbol> ...]. The order of the sonames is the DT_NEEDED order
+# (gcc's `-pthread -ldl` order). GLIBC_2.2.5 is the x86_64 baseline: before glibc 2.34 these
+# symbols live there in libpthread/libdl, from 2.34 on libc.so.6 keeps them as compat versions
+# of that name, so one binary fits both layouts (spike 3-20, docs/spikes/linux-elf.md).
+# `build linux-arm64` (task 3-36) reads the same list with GLIBC_2.2.5 as aarch64's baseline
+# GLIBC_2.17 (build.c linux_import_version); other versions are taken as written.
+libpthread.so.0 GLIBC_2.2.5 pthread_create pthread_join pthread_attr_init pthread_attr_setstacksize pthread_attr_destroy
+libdl.so.2 GLIBC_2.2.5 dlopen dlsym dlerror
+# Needed for glibc's own initialization by the loader; no symbol of it is referenced.
+libc.so.6 GLIBC_2.2.5

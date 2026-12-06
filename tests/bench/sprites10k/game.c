@@ -89,11 +89,18 @@ static f32 sprites_unit(u32 index, u32 salt) {
     return (f32)(h >> 8) * (1.0f / 16777216.0f);
 }
 
-// Folds a coordinate travelling at constant speed into [0, 1] (bouncing between the ends).
-static f32 sprites_bounce(f32 x) {
-    f32 cycle = x * 0.5f;
-    f32 phase = (cycle - bmf_floorf(cycle)) * 2.0f;   // 0..2
-    return phase <= 1.0f ? phase : 2.0f - phase;
+// Folds coordinates travelling at constant speed into [0, 1] (bouncing between the ends), x and y
+// in lanes 0 and 1. min(phase, 2 - phase) equals `phase <= 1 ? phase : 2 - phase` bit for bit on
+// [0, 2] (2 - phase is exact for phase >= 1, and >= 1 otherwise). It is a lanewise vector select
+// on purpose (task 3-29a): written as two scalar `?:`, clang's SLP vectorizer turned the two
+// compares into one vector compare in the Linux LTO build and the x86 back end lowered each scalar
+// float select on an extracted lane into a branch (a CMOV_FR32 pseudo): two branches per sprite
+// on random data, 154 us instead of win64's 67 us for the draw zone.
+static bmf_f32x4 sprites_bounce(bmf_f32x4 coordinate) {
+    bmf_f32x4 cycle = coordinate * 0.5f;
+    bmf_f32x4 floored = bmf_f32x4_set(bmf_floorf(cycle.x), bmf_floorf(cycle.y), 0.0f, 0.0f);
+    bmf_f32x4 phase = (cycle - floored) * 2.0f;   // 0..2
+    return bmf_f32x4_min(phase, 2.0f - phase);
 }
 
 static void sprites_draw(bmf_ctx* cx, const void* state, f32 alpha) {
@@ -108,11 +115,12 @@ static void sprites_draw(bmf_ctx* cx, const void* state, f32 alpha) {
     for (i32 i = 0; i < s->sprite_count; i++) {
         u32 index = (u32)i;
         // Start in [0, 1), speed 0.05..0.3 view sizes per second, per axis.
-        f32 x = sprites_bounce(sprites_unit(index, 0x1111u) + time * (0.05f + 0.25f * sprites_unit(index, 0x2222u)));
-        f32 y = sprites_bounce(sprites_unit(index, 0x3333u) + time * (0.05f + 0.25f * sprites_unit(index, 0x4444u)));
+        f32 x = sprites_unit(index, 0x1111u) + time * (0.05f + 0.25f * sprites_unit(index, 0x2222u));
+        f32 y = sprites_unit(index, 0x3333u) + time * (0.05f + 0.25f * sprites_unit(index, 0x4444u));
+        bmf_f32x4 folded = sprites_bounce(bmf_f32x4_set(x, y, 0.0f, 0.0f));
         f32 rotation = time * (sprites_unit(index, 0x5555u) - 0.5f) * 4.0f;
         bmf_draw_texture(i % SPRITES_LAYERS, sprites_textures[(i / SPRITES_LAYERS) % SPRITES_TEXTURES], uv,
-                        bmf_v2_make(x * view.x, y * view.y), bmf_v2_make(size, size), rotation, 0xFFFFFFFFu);
+                        bmf_v2_make(folded.x * view.x, folded.y * view.y), bmf_v2_make(size, size), rotation, 0xFFFFFFFFu);
     }
 }
 

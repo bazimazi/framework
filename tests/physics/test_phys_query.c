@@ -23,7 +23,9 @@ static bmf_phys_world* query_test_build(bmf_rng* rng) {
         bmf_phys_body_desc bd = bmf_phys_body_desc_default();
         i32 kind = i % 7;
         bd.type = (kind >= 5 || i % 3 == 0) ? BMF_PHYS_BODY_STATIC : BMF_PHYS_BODY_DYNAMIC;   // segments and chains on static bodies
-        bd.position = bmf_v2_make(bmf_rng_range_f32(rng, -10.0f, 10.0f), bmf_rng_range_f32(rng, -10.0f, 10.0f));
+        f32 position_y = bmf_rng_range_f32(rng, -10.0f, 10.0f);   // y first: the order win64 always drew in (3-22c)
+        f32 position_x = bmf_rng_range_f32(rng, -10.0f, 10.0f);
+        bd.position = bmf_v2_make(position_x, position_y);
         bd.angle = bmf_rng_range_f32(rng, -BMF_PI, BMF_PI);
         bmf_handle body = bmf_phys_body_create(w, &bd);
         bmf_phys_shape_desc sd = bmf_phys_shape_desc_default();
@@ -144,7 +146,9 @@ static void test_phys_query_raycast(bmf_test* t) {
     for (i32 world_index = 0; world_index < 8; world_index++) {
         bmf_phys_world* w = query_test_build(&rng);
         for (i32 r = 0; r < 100; r++, rays++) {
-            bmf_v2 origin = bmf_v2_make(bmf_rng_range_f32(&rng, -12.0f, 12.0f), bmf_rng_range_f32(&rng, -12.0f, 12.0f));
+            f32 origin_y = bmf_rng_range_f32(&rng, -12.0f, 12.0f);   // y first, as win64 always drew (3-22c)
+            f32 origin_x = bmf_rng_range_f32(&rng, -12.0f, 12.0f);
+            bmf_v2 origin = bmf_v2_make(origin_x, origin_y);
             f32 a = bmf_rng_range_f32(&rng, -BMF_PI, BMF_PI), length = bmf_rng_range_f32(&rng, 1.0f, 20.0f);
             bmf_v2 translation = bmf_v2_make(length * bmf_cosf(a), length * bmf_sinf(a));
             bmf_phys_filter filter = r % 4 == 0 ? (bmf_phys_filter){ 0xFFFFFFFFu, 1u, 0 } : bmf_phys_query_filter_all();
@@ -216,8 +220,10 @@ static void test_phys_query_cast_shape(bmf_test* t) {
             bmf_phys_geometry g = c % 3 == 0 ? bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), size)
                                 : c % 3 == 1 ? bmf_phys_geometry_polygon(bmf_phys_polygon_make_box(size, 0.5f * size))
                                              : bmf_phys_geometry_capsule(bmf_v2_make(-size, 0.0f), bmf_v2_make(size, 0.0f), 0.4f * size);
-            bmf_phys_transform x = { bmf_v2_make(bmf_rng_range_f32(&rng, -12.0f, 12.0f), bmf_rng_range_f32(&rng, -12.0f, 12.0f)),
-                                     bmf_rot_from_angle(bmf_rng_range_f32(&rng, -BMF_PI, BMF_PI)) };
+            f32 at_y = bmf_rng_range_f32(&rng, -12.0f, 12.0f);   // y, x, then the angle: win64's order (3-22c)
+            f32 at_x = bmf_rng_range_f32(&rng, -12.0f, 12.0f);
+            f32 at_angle = bmf_rng_range_f32(&rng, -BMF_PI, BMF_PI);
+            bmf_phys_transform x = { bmf_v2_make(at_x, at_y), bmf_rot_from_angle(at_angle) };
             f32 a = bmf_rng_range_f32(&rng, -BMF_PI, BMF_PI), length = bmf_rng_range_f32(&rng, 1.0f, 15.0f);
             bmf_v2 translation = bmf_v2_make(length * bmf_cosf(a), length * bmf_sinf(a));
             bmf_phys_query_hit hits[96];
@@ -293,7 +299,9 @@ static void test_phys_query_overlap(bmf_test* t) {
     for (i32 world_index = 0; world_index < 10; world_index++) {
         bmf_phys_world* w = query_test_build(&rng);
         for (i32 q = 0; q < 200; q++, points++) {
-            bmf_v2 p = bmf_v2_make(bmf_rng_range_f32(&rng, -11.0f, 11.0f), bmf_rng_range_f32(&rng, -11.0f, 11.0f));
+            f32 p_y = bmf_rng_range_f32(&rng, -11.0f, 11.0f);   // y first, as win64 always drew (3-22c)
+            f32 p_x = bmf_rng_range_f32(&rng, -11.0f, 11.0f);
+            bmf_v2 p = bmf_v2_make(p_x, p_y);
             bmf_handle found[96];
             i32 count = bmf_phys_overlap_point(w, p, bmf_phys_query_filter_all(), found, 96);
             i32 expected = 0;
@@ -311,7 +319,9 @@ static void test_phys_query_overlap(bmf_test* t) {
             for (i32 k = 1; k < count; k++)
                 order_errors += bmf_pool_index(&w->shapes, phys_shape_slots(w), found[k - 1]) >= bmf_pool_index(&w->shapes, phys_shape_slots(w), found[k]);
             // Boxes.
-            bmf_aabb box = { p, bmf_v2_add(p, bmf_v2_make(bmf_rng_range_f32(&rng, 0.0f, 4.0f), bmf_rng_range_f32(&rng, 0.0f, 4.0f))) };
+            f32 box_height = bmf_rng_range_f32(&rng, 0.0f, 4.0f);   // height first, as win64 always drew (3-22c)
+            f32 box_width = bmf_rng_range_f32(&rng, 0.0f, 4.0f);
+            bmf_aabb box = { p, bmf_v2_add(p, bmf_v2_make(box_width, box_height)) };
             bmf_phys_filter only_two = { 0xFFFFFFFFu, 2u, 0 };
             b32 filtered = q % 5 == 0;
             count = bmf_phys_overlap_aabb(w, box, filtered ? only_two : bmf_phys_query_filter_all(), found, 96);

@@ -417,6 +417,8 @@ b32 bmf_platform_window_is_fullscreen(void) { return 0; }
 // A token for the page's canvas (never dereferenced: JS owns the canvas; the WebGPU backend,
 // task 1B-42, configures it). Non-zero, so the GPU layer makes a surface as for a native window.
 void* bmf_platform_window_native(void) { return web.window_open ? (void*)&web.window_open : 0; }
+const char* bmf_platform_window_system(void) { return web.window_open ? "web" : "none"; }
+const char* bmf_platform_window_failure(void) { return ""; }   // the page's canvas always opens
 
 static void web_push(bmf_event* event) { platform_event_push(event); }
 
@@ -572,3 +574,10 @@ b32 bmf_platform_gamepad_get(i32 index, bmf_gamepad* out) {
     *out = web_events.pads[index];
     return out->connected;
 }
+
+// `--control socket` (task 3-35) is Linux's and Android's: a page is driven through the dev server.
+bmf_err bmf_platform_control_socket_open(const char* name, char* error, i32 error_capacity) {
+    bmf_fmt_buf(error, error_capacity, "--control socket (@%s) is for Linux and Android runs; on the web use build serve --control", name);
+    return BMF_ERR_UNSUPPORTED;
+}
+void bmf_platform_control_socket_close(void) {}

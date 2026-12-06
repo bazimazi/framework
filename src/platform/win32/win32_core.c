@@ -603,3 +603,11 @@ void bmf_platform_protect(void* base, i64 size, b32 accessible) {
     (void)ok;
 }
 
+
+// `--control socket` (task 3-35) is Linux's and Android's (linux_control.c): a native Windows run
+// has stdin and stdout.
+bmf_err bmf_platform_control_socket_open(const char* name, char* error, i32 error_capacity) {
+    bmf_fmt_buf(error, error_capacity, "--control socket (@%s) is for Linux and Android runs; on Windows use --control (stdin and stdout)", name);
+    return BMF_ERR_UNSUPPORTED;
+}
+void bmf_platform_control_socket_close(void) {}

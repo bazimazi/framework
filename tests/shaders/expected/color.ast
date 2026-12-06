@@ -1,0 +1,23 @@
+uniform(0) params size 16 stages vertex
+  float2 target_size offset 0
+  float depth offset 8
+  float unused offset 12
+struct vs_in vertex_input
+  float2 position attr(0)
+  float4 color attr(1)
+struct vs_out varyings
+  float4 position position
+  float4 color location(0)
+struct ps_out fragment_output
+  float4 color target(0)
+function vertex vs_out vs_main(vs_in input)
+  block
+    var vs_out output
+    assign = (.position:float4 output:vs_out) (construct:float4 (-:float (*:float (/:float (.x:float (.position:float2 input:vs_in)) (.x:float target_size:float2)) 2.0:float) 1.0:float) (-:float 1.0:float (*:float (/:float (.y:float (.position:float2 input:vs_in)) (.y:float target_size:float2)) 2.0:float)) depth:float 1.0:float)
+    assign = (.color:float4 output:vs_out) (.color:float4 input:vs_in)
+    return output:vs_out
+function fragment ps_out ps_main(vs_out input)
+  block
+    var ps_out output
+    assign = (.color:float4 output:ps_out) (.color:float4 input:vs_out)
+    return output:ps_out

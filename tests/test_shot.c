@@ -52,6 +52,7 @@ static void test_shot_size_flag(bmf_test* t) {
     }
 }
 
+#if BMF_OS_WINDOWS || BMF_OS_LINUX   // pixels need a rendering backend (D3D11 WARP; Linux: Vulkan on lavapipe, task 3-27)
 // ---------------------------------------------------------------- shot.capture
 static void test_shot_capture(bmf_test* t) {
     bmf_game_desc game = protocol_test_game();
@@ -146,10 +147,11 @@ static void test_shot_capture(bmf_test* t) {
     bmf_core_display_close();
     bmf_core_stop();
 }
+#endif
 
 // ---------------------------------------------------------------- shot.no_gpu
 static void test_shot_no_gpu(bmf_test* t) {
-#if BMF_OS_WINDOWS
+#if BMF_OS_WINDOWS || BMF_OS_LINUX
     static char out[4096];
     u32 code = protocol_test_spawn("--headless --control --no-gpu", "shot x.png\nquit\n", 16, out, (i32)sizeof out);
     bmf_check(t, code == 0 && core_test_contains(out, "{\"ok\":0,\"error\":\"not_supported\",\"detail\":\"the null GPU backend renders nothing (started with --no-gpu?)\"}"),
@@ -157,6 +159,7 @@ static void test_shot_no_gpu(bmf_test* t) {
 #endif
 }
 
+#if BMF_OS_WINDOWS || BMF_OS_LINUX   // pixels need a rendering backend (D3D11 WARP; Linux: Vulkan on lavapipe, task 3-27)
 // ---------------------------------------------------------------- protocol.phys_draw
 // `phys draw on [FIELD]` / `off` (1B-11): the overlay is drawn after the game's draw (this game
 // draws nothing but leaves a world camera looking at (2, 0) on layer 0, which the overlay uses):
@@ -240,3 +243,4 @@ static void test_protocol_phys_draw(bmf_test* t) {
     bmf_core_display_close();
     bmf_core_stop();
 }
+#endif

@@ -1,0 +1,7 @@
+# Spike 3-30 (throwaway): the bionic symbols the spike library may reference, per soname, in
+# DT_NEEDED order. No versions: bionic's linker binds an unversioned reference to the default
+# version (old NDK binaries have no symbol versions either). Format: <soname> [<symbol> ...].
+libc.so pthread_create pthread_join pthread_attr_init pthread_attr_setstacksize pthread_attr_destroy
+libdl.so dlopen dlsym dlerror
+libandroid.so ANativeActivity_finish
+liblog.so __android_log_write

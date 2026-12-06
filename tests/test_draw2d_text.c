@@ -182,6 +182,7 @@ static void test_draw2d_text_submit(bmf_test* t) {
 // ---------------------------------------------------------------- WARP character sheet
 enum { DRAW2D_TEXT_SHEET_W = 672, DRAW2D_TEXT_SHEET_H = 272 };
 
+#if BMF_OS_WINDOWS   // D3D11
 static void test_draw2d_d3d11_text_sheet(bmf_test* t) {
     enum { W = DRAW2D_TEXT_SHEET_W, H = DRAW2D_TEXT_SHEET_H, MAX_BOXES = 16 };
     gpu_d3d11_test_init(t, 0, 0, 0, 1);
@@ -308,6 +309,7 @@ static void test_draw2d_d3d11_text_sheet(bmf_test* t) {
     bmf_draw2d_shutdown();
     bmf_gpu_shutdown();
 }
+#endif
 
 // Submit cost of text: 10 lines of 100 characters (about 9 000 instances), best of 5.
 static void test_draw2d_bench_text(bmf_test* t) {

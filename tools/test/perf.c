@@ -24,7 +24,12 @@
 //   {"time":"2026-11-22T10:11:12Z","rev":R,"scene":G,"replay":F,"size":"WxH","ok":B,"profile":{...}}
 // with "rev" the git commit of HEAD when .git can be read (no git process), else no "rev" key.
 //
-// Windows only so far (process spawning and directory listing come from golden.c).
+// The linux64 runner does the same in WSL (task 3-29, started by build.c's perf phase): the games'
+// linux64 release --agent builds (out/<g>/linux64-release-agent/game), the same budgets, tests
+// named perf.<g>.<replay stem>.linux, history lines with "target":"linux64", and the summary
+// {"linux_perf":N,...}.
+static const char* const PERF_NAME_SUFFIX = BMF_OS_LINUX ? ".linux" : "";
+static const char* const PERF_TARGET = BMF_OS_LINUX ? "linux64" : "win64";
 
 enum {
     PERF_MAX_REPLAYS = 8,
@@ -239,6 +244,7 @@ static void perf_history_append(const char* scene, const char* replay, const per
     bmf_json_object_begin(&w);
     bmf_json_key(&w, "time"); bmf_json_string(&w, time);
     if (perf_git_revision(revision, (i32)sizeof revision)) { bmf_json_key(&w, "rev"); bmf_json_string(&w, revision); }
+    if (BMF_OS_LINUX) { bmf_json_key(&w, "target"); bmf_json_string(&w, PERF_TARGET); }   // task 3-29: win64 lines have no key
     bmf_json_key(&w, "scene"); bmf_json_string(&w, scene);
     bmf_json_key(&w, "replay"); bmf_json_string(&w, replay);
     bmf_json_key(&w, "size"); bmf_json_string(&w, size);
@@ -268,7 +274,11 @@ static void perf_scene(const char* parent, const char* scene, const char* filter
     char dir[1200], path[1200], exe[1200], name[300], error[1024];
     bmf_fmt_buf(dir, (i32)sizeof dir, "%s/%s/%s", golden_root_dir, parent, scene);
     bmf_fmt_buf(path, (i32)sizeof path, "%s/perf.budget", dir);
+#if BMF_OS_LINUX || BMF_OS_ANDROID   // the Linux core (processes, files) is Android's too (task 3-32)
+    bmf_fmt_buf(exe, (i32)sizeof exe, "%s/out/%s/linux64-release-agent/game", golden_root_dir, scene);   // task 3-29
+#else
     bmf_fmt_buf(exe, (i32)sizeof exe, "%s/out/%s/win64-release-agent/game.exe", golden_root_dir, scene);
+#endif
     static perf_budget budget;
     i64 mark = bmf_arena_mark(&golden_arena);
     bmf_str text;
@@ -277,9 +287,9 @@ static void perf_scene(const char* parent, const char* scene, const char* filter
     bmf_arena_pop_to(&golden_arena, mark);
     bmf_file_info info;
     if (!parsed || bmf_platform_file_info(exe, &info) != BMF_OK) {
-        bmf_fmt_buf(name, (i32)sizeof name, "perf.%s", scene);
+        bmf_fmt_buf(name, (i32)sizeof name, "perf.%s%s", scene, PERF_NAME_SUFFIX);
         if (bmf_str_find(bmf_str_from_cstr(name), bmf_str_from_cstr(filter), 0) < 0) return;
-        if (parsed) bmf_fmt_buf(message, (i32)sizeof message, "'%s' is not built (build win64 release %s/%s --agent)", exe, parent, scene);
+        if (parsed) bmf_fmt_buf(message, (i32)sizeof message, "'%s' is not built (build %s release %s/%s --agent)", exe, PERF_TARGET, parent, scene);
         else bmf_fmt_buf(message, (i32)sizeof message, "%s/%s/perf.budget: %s", parent, scene, error);
         golden_result(name, 0, 0, message);   // counted by golden_result, see perf_main
         return;
@@ -291,7 +301,7 @@ static void perf_scene(const char* parent, const char* scene, const char* filter
         while (slash > 0 && replay.ptr[slash - 1] != '/' && replay.ptr[slash - 1] != '\\') slash--;
         bmf_str stem = bmf_str_slice(replay, slash, replay.len);
         if (bmf_str_ends_with(stem, bmf_str_from_cstr(".bmfr"))) stem.len -= 5;
-        bmf_fmt_buf(name, (i32)sizeof name, "perf.%s.%S", scene, stem);
+        bmf_fmt_buf(name, (i32)sizeof name, "perf.%s.%S%s", scene, stem, PERF_NAME_SUFFIX);
         if (bmf_str_find(bmf_str_from_cstr(name), bmf_str_from_cstr(filter), 0) < 0) continue;
         i64 start = bmf_platform_time_ns();
         char args[1600];
@@ -366,8 +376,8 @@ static i32 perf_main(const char* filter) {
     // Budget files that could not be used are reported through golden_result (counted there).
     i32 run = perf_run + golden_run, passed = perf_passed + golden_passed;
     char summary[256];
-    bmf_fmt_buf(summary, (i32)sizeof summary, "{\"perf\":%i,\"passed\":%i,\"failed\":%i,\"ms\":%li}\n",
-                run, passed, run - passed, (bmf_platform_time_ns() - start) / 1000000);
+    bmf_fmt_buf(summary, (i32)sizeof summary, "{\"%s\":%i,\"passed\":%i,\"failed\":%i,\"ms\":%li}\n",
+                BMF_OS_LINUX ? "linux_perf" : "perf", run, passed, run - passed, (bmf_platform_time_ns() - start) / 1000000);
     test_out(summary);
     return run == passed ? 0 : 1;
 }

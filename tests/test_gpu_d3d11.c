@@ -20,7 +20,7 @@ static void gpu_d3d11_test_init(bmf_test* t, void* window, i32 width, i32 height
 
 // Opens a hidden test window and returns its HWND with the client size in pixels.
 static void* gpu_d3d11_test_window(bmf_test* t, i32* out_width, i32* out_height) {
-    bmf_window_desc window_desc = { "bmf gpu test", 320, 200, 1 };
+    bmf_window_desc window_desc = { "bmf gpu test", 320, 200, 1, BMF_WINDOW_SYSTEM_DEFAULT };
     bmf_check(t, bmf_platform_window_open(&window_desc), __FILE__, __LINE__, "open hidden window");
     bmf_window_size size = bmf_platform_window_size();
     *out_width = size.width;
@@ -315,8 +315,9 @@ static void test_gpu_d3d11_textures_samplers(bmf_test* t) {
 }
 
 // ---------------------------------------------------------------- 1A-14c: pipelines, draws, readback
-// Test shaders live in tests/shaders/d3d11/*.hlsl. `build test` compiles them like the runtime's
-// (task 1A-15) into out/gen/test_shaders_d3d11.h: ids GPU_TEST_SHADER_COLOR, ..._TEXTURE from
+// Test shaders live in tests/shaders/*.bsl (task 3-03). `build test` turns them into HLSL with
+// shader.exe and compiles that like the runtime's (task 1A-15) into out/gen/test_shaders_d3d11.h:
+// ids GPU_TEST_SHADER_COLOR, ..._TEXTURE, ... from
 // GPU_TEST_SHADER_FIRST up, above every runtime shader id. They are copied into the backend's
 // table before use.
 #include "out/gen/test_shaders_d3d11.h"
@@ -871,7 +872,7 @@ static void test_gpu_d3d11_shader_tables(bmf_test* t) {
         bmf_check_eq_mem(t, code->vertex_code, "DXBC", 4, __FILE__, __LINE__, "test VS is DXBC");
         bmf_check_eq_mem(t, code->pixel_code, "DXBC", 4, __FILE__, __LINE__, "test PS is DXBC");
     }
-    // color.hlsl: cbuffer b0 only. texture.hlsl: t0 and s0 only.
+    // color.bsl: uniform(0) only. texture.bsl: texture2d(0) and sampler(0) only.
     const gpu_d3d11_shader_code* color = &gpu_d3d11_test_shader_codes[GPU_TEST_SHADER_COLOR];
     const gpu_d3d11_shader_code* texture = &gpu_d3d11_test_shader_codes[GPU_TEST_SHADER_TEXTURE];
     bmf_check(t, color->name && color->name[0] == 'c', __FILE__, __LINE__, "color shader name");
@@ -883,7 +884,79 @@ static void test_gpu_d3d11_shader_tables(bmf_test* t) {
     bmf_check_eq_u64(t, texture->sampler_mask, 0x1, __FILE__, __LINE__, "texture: s0");
 }
 
-// Expected crash: a bind set for texture.hlsl (t0 + s0) without its sampler stops at the
+// Task 3-02: `flat` varyings (shader language, tests/shaders/flat.bsl). One triangle with a red,
+// a green and a blue vertex: on the left half of the target every pixel inside it must be the first
+// (provoking) vertex's color exactly, with the flat uint corner id 1 in alpha; on the right half
+// the smooth varying is interpolated (green and blue show up). A back end that drops `flat`
+// (HLSL nointerpolation) turns the left half into a gradient.
+static void test_gpu_d3d11_flat_varying(bmf_test* t) {
+    gpu_d3d11_test_init(t, 0, 0, 0, 1);
+    gpu_d3d11_test_shaders(t);
+    static const f32 positions[6] = { 2.0f, 2.0f, 62.0f, 2.0f, 2.0f, 62.0f };
+    static const u8 colors[12] = { 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255 };
+    bmf_gpu_buffer_desc position_desc = { BMF_GPU_BUFFER_VERTEX, (i32)sizeof positions, 0, positions, "flat positions" };
+    bmf_gpu_buffer_desc color_desc = { BMF_GPU_BUFFER_VERTEX, (i32)sizeof colors, 0, colors, "flat colors" };
+    bmf_gpu_buffer position_buffer = bmf_gpu_buffer_create(&position_desc);
+    bmf_gpu_buffer color_buffer = bmf_gpu_buffer_create(&color_desc);
+    bmf_gpu_pipeline_desc pipeline_desc;
+    bmf_memset(&pipeline_desc, 0, sizeof pipeline_desc);
+    pipeline_desc.shader = GPU_TEST_SHADER_FLAT;
+    pipeline_desc.vertex_buffer_count = 2;
+    pipeline_desc.vertex_buffers[0] = (bmf_gpu_vertex_layout){ 8, BMF_GPU_STEP_VERTEX, 1, { { BMF_GPU_VERTEX_F32X2, 0, 0 } } };
+    pipeline_desc.vertex_buffers[1] = (bmf_gpu_vertex_layout){ 4, BMF_GPU_STEP_VERTEX, 1, { { BMF_GPU_VERTEX_U8X4_UNORM, 0, 1 } } };
+    pipeline_desc.topology = BMF_GPU_TOPOLOGY_TRIANGLE_LIST;
+    pipeline_desc.blend = BMF_GPU_BLEND_OPAQUE;
+    pipeline_desc.cull = BMF_GPU_CULL_NONE;
+    pipeline_desc.color_format = BMF_GPU_FORMAT_RGBA8_UNORM;
+    pipeline_desc.label = "flat";
+    bmf_gpu_pipeline pipeline = bmf_gpu_pipeline_create(&pipeline_desc);
+    bmf_gpu_texture_desc target_desc = { BMF_GPU_FORMAT_RGBA8_UNORM, BMF_GPU_TEXTURE_RENDER_TARGET | BMF_GPU_TEXTURE_COPY_SRC, 64, 64, 0, "flat target" };
+    bmf_gpu_texture target = bmf_gpu_texture_create(&target_desc);
+    bmf_gpu_begin_frame();
+    bmf_gpu_pass_desc pass;
+    bmf_memset(&pass, 0, sizeof pass);
+    pass.color = target;
+    pass.color_load = BMF_GPU_LOAD_CLEAR;
+    pass.clear_color = (bmf_v4){ 0.0f, 0.0f, 0.0f, 1.0f };
+    bmf_gpu_begin_pass(&pass);
+    bmf_gpu_draw_desc draw;
+    bmf_memset(&draw, 0, sizeof draw);
+    draw.pipeline = pipeline;
+    draw.vertex_buffers[0] = position_buffer;
+    draw.vertex_buffers[1] = color_buffer;
+    draw.vertex_count = 3;
+    draw.instance_count = 1;
+    bmf_gpu_draw(&draw);
+    bmf_gpu_end_pass();
+    bmf_gpu_end_frame();
+    const u8* pixels = gpu_d3d11_test_read(t, target);
+    i32 flat_pixels = 0, flat_wrong = 0, first_wrong = -1, smooth_green = 0, smooth_blue = 0;
+    for (i32 y = 3; y < 61; y++) {
+        for (i32 x = 3; x < 61; x++) {
+            if (x + y >= 58) continue;   // well inside the triangle (its long edge is x + y = 63)
+            const u8* p = pixels + (y * 64 + x) * 4;
+            if (x < 31) {
+                flat_pixels++;
+                if (p[0] != 255 || p[1] != 0 || p[2] != 0 || p[3] != 1) { flat_wrong++; if (first_wrong < 0) first_wrong = y * 64 + x; }
+            } else if (x > 32) {
+                smooth_green += p[1] > 0;
+                smooth_blue += p[2] > 0;
+            }
+        }
+    }
+    char message[200];
+    bmf_fmt_buf(message, (i32)sizeof message, "flat: %i of %i left-half pixels are not the first vertex's (255, 0, 0, corner 1); first at (%i, %i)",
+                flat_wrong, flat_pixels, first_wrong < 0 ? -1 : first_wrong % 64, first_wrong < 0 ? -1 : first_wrong / 64);
+    bmf_check(t, flat_pixels > 500 && flat_wrong == 0, __FILE__, __LINE__, message);
+    bmf_check(t, smooth_green > 100 && smooth_blue > 100, __FILE__, __LINE__, "smooth: the right half is interpolated (green and blue appear)");
+    bmf_gpu_texture_destroy(target);
+    bmf_gpu_pipeline_destroy(pipeline);
+    bmf_gpu_buffer_destroy(position_buffer);
+    bmf_gpu_buffer_destroy(color_buffer);
+    bmf_gpu_shutdown();
+}
+
+// Expected crash: a bind set for texture.bsl (t0 + s0) without its sampler stops at the
 // bmf_gpu_bindset_create slot check.
 static void test_gpu_d3d11_validation_bindset_slots(bmf_test* t) {
     gpu_d3d11_test_init(t, 0, 0, 0, 1);

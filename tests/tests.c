@@ -1,5 +1,7 @@
 // tests.c: the explicit test registry (task 1A-08). No auto-registration: every test is listed
 // in TESTS below. Add a test file with #include and its tests to the table.
+// Tests that need Windows (Win32, D3D11, WASAPI) are inside `#if BMF_OS_WINDOWS` here and in
+// their files; the Linux runner (task 3-22b) leaves them out. `#if BMF_OS_LINUX` marks Linux-only ones.
 // Naming: "<module>.<what>". Order: by module, in the order the modules are built.
 
 #include "test_runner.c"
@@ -12,8 +14,14 @@
 #include "test_platform.c"
 #include "test_platform_window.c"
 #include "test_platform_audio.c"
+#include "test_android.c"
 #include "test_gpu.c"
-#include "test_gpu_d3d11.c"
+#if BMF_OS_WINDOWS
+#include "test_gpu_d3d11.c"   // D3D11: Windows only
+#endif
+#if BMF_GPU_HAS_VULKAN
+#include "test_gpu_vulkan.c"   // Vulkan: win64 debug and agent builds (A-15); Linux on lavapipe (3-27)
+#endif
 #include "test_draw2d.c"
 #include "test_draw2d_text.c"
 #include "test_input.c"
@@ -29,6 +37,8 @@
 #include "test_msdf.c"
 #include "test_asset.c"
 #include "test_font.c"
+#include "test_shader.c"
+#include "test_apk.c"
 #include "test_texgen.c"
 #include "test_serve.c"
 #include "test_webgpu.c"
@@ -130,25 +140,65 @@ static const bmf_test_entry TESTS[] = {
     { "base.string.parse_int",                test_string_parse_int,                  0 },
     { "base.string.json_writer",              test_string_json_writer,                0 },
 
+#if BMF_OS_WINDOWS
     { "platform.command_line_split",          test_platform_command_line_split,       0 },
+#endif
     { "platform.file_roundtrip",              test_platform_file_roundtrip,           0 },
     { "platform.atomic_write",                test_platform_atomic_write,             0 },
     { "platform.file_watch",                  test_platform_file_watch,               0 },
     { "platform.threads_atomic_counter",      test_platform_threads_atomic_counter,   0 },
     { "platform.semaphore",                   test_platform_semaphore,                0 },
     { "platform.thread_fpu_state",            test_platform_thread_fpu_state,         0 },
+    { "platform.fpu_save_restore",            test_platform_fpu_save_restore,         0 },
     { "platform.time_and_sleep",              test_platform_time_and_sleep,           0 },
     { "platform.stdio_line_buffering",        test_platform_stdio_line_buffering,     0 },
     { "platform.library_load",                test_platform_library_load,             0 },
+#if BMF_OS_LINUX || BMF_OS_ANDROID   // the shared Linux core (Android: task 3-32)
+    { "platform.linux_start",                 test_platform_linux_start,              0 },
+    { "platform.linux_clock",                 test_platform_linux_clock,              0 },
+    { "platform.linux_signals",               test_platform_linux_signals,            0 },
+#endif
+#if BMF_OS_LINUX
+    { "platform.evdev_key_table",             test_platform_evdev_key_table,          0 },
+    { "platform.window_x11",                  test_platform_window_x11,               0 },
+    { "platform.wayland_events",              test_platform_wayland_events,           0 },
+    { "platform.wayland_tables",              test_platform_wayland_tables,           0 },
+    { "platform.wayland_core_tables",         test_platform_wayland_core_tables,      0 },
+    { "platform.wayland_xml",                 test_platform_wayland_xml,              0 },
+    { "platform.window_wayland",              test_platform_window_wayland,           0 },
+    { "platform.evdev_gamepads",              test_platform_evdev_gamepads,           0 },
+#endif
+#if BMF_OS_WINDOWS
     { "platform.scancode_table",              test_platform_scancode_table,           0 },
     { "platform.utf16_text",                  test_platform_utf16_text,               0 },
     { "platform.gamepad_dead_zone",           test_platform_gamepad_dead_zone,        0 },
+#endif
     { "platform.event_queue",                 test_platform_event_queue,              0 },
+    { "platform.android_lifecycle",           test_android_lifecycle,                 0 },
+    { "platform.android_lifecycle_ticks",     test_android_lifecycle_ticks,           0 },
+    { "platform.android_touch",               test_android_touch,                     0 },
+    { "platform.android_keys",                test_android_keys,                      0 },
+    { "platform.android_gamepad",             test_android_gamepad,                   0 },
+    { "platform.android_audio_callback",      test_android_audio_callback,            0 },
+    { "platform.android_audio_reopen",        test_android_audio_reopen,              0 },
+    { "platform.android_audio_callback_cost", test_android_audio_callback_cost,       0 },
+    { "platform.android_args",                test_android_args,                      0 },
+#if BMF_OS_WINDOWS
     { "platform.window_messages",             test_platform_window_messages,          0 },
     { "platform.audio.convert",               test_platform_audio_convert,            0 },
     { "platform.audio.underrun_rule",         test_platform_audio_underrun_rule,      0 },
+#endif
     { "platform.audio.null_device",           test_platform_audio_null_device,        0 },
+#if BMF_OS_WINDOWS
     { "platform.audio.device",                test_platform_audio_device,             0 },
+#endif
+#if BMF_OS_LINUX
+    { "platform.audio.spa_format",            test_platform_audio_spa_format,         0 },
+    { "platform.audio.linux_underrun_rule",   test_platform_audio_linux_underrun_rule, 0 },
+    { "platform.audio.alsa_stream",           test_platform_audio_alsa_stream,        0 },
+    { "platform.audio.pipewire_process",      test_platform_audio_pipewire_process,   0 },
+    { "platform.audio.linux_device",          test_platform_audio_linux_device,       0 },
+#endif
 
     { "gpu.null_lifecycle",                   test_gpu_null_lifecycle,                0 },
     { "gpu.null_api_usage",                   test_gpu_null_api_usage,                0 },
@@ -160,6 +210,7 @@ static const bmf_test_entry TESTS[] = {
     { "gpu.validation_scissor_outside",       test_gpu_validation_scissor_outside,    1 },
     { "gpu.timing_ring",                      test_gpu_timing_ring,                   0 },
 
+#if BMF_OS_WINDOWS
     { "gpu.d3d11_headless",                   test_gpu_d3d11_headless,                0 },
     { "gpu.d3d11_surface_present",            test_gpu_d3d11_surface_present,         0 },
     { "gpu.d3d11_resize_stress",              test_gpu_d3d11_resize_stress,           0 },
@@ -174,7 +225,35 @@ static const bmf_test_entry TESTS[] = {
     { "gpu.d3d11_scissor_pixels",             test_gpu_d3d11_scissor_pixels,          0 },
     { "gpu.d3d11_timing",                     test_gpu_d3d11_timing,                  0 },
     { "gpu.d3d11_shader_tables",              test_gpu_d3d11_shader_tables,           0 },
+    { "gpu.d3d11_flat_varying",               test_gpu_d3d11_flat_varying,            0 },
     { "gpu.d3d11_validation_bindset_slots",   test_gpu_d3d11_validation_bindset_slots, 1 },
+#endif
+#if BMF_GPU_HAS_VULKAN
+    { "gpu.vulkan_init",                      test_gpu_vulkan_init,                   0 },
+    { "gpu.vulkan_memory_blocks",             test_gpu_vulkan_memory_blocks,          0 },
+    { "gpu.vulkan_budget_panics",             test_gpu_vulkan_budget_panics,          1 },
+    { "gpu.vulkan_clear",                     test_gpu_vulkan_clear,                  0 },
+    { "gpu.vulkan_buffers",                   test_gpu_vulkan_buffers,                0 },
+    { "gpu.vulkan_textures",                  test_gpu_vulkan_textures,               0 },
+    { "gpu.vulkan_triangle_pixels",           test_gpu_vulkan_triangle_pixels,        0 },
+    { "gpu.vulkan_texture_sampling",          test_gpu_vulkan_texture_sampling,       0 },
+    { "gpu.vulkan_blend_depth",               test_gpu_vulkan_blend_depth,            0 },
+    { "gpu.vulkan_scissor_pixels",            test_gpu_vulkan_scissor_pixels,         0 },
+    { "gpu.vulkan_flat_varying",              test_gpu_vulkan_flat_varying,           0 },
+    { "gpu.vulkan_readback_rows",             test_gpu_vulkan_readback_rows,          0 },
+    { "gpu.vulkan_every_pipeline",            test_gpu_vulkan_every_pipeline,         0 },
+    { "gpu.vulkan_draw_layout_check_panics",  test_gpu_vulkan_draw_layout_check_panics, 1 },
+    { "gpu.vulkan_result_text",               test_gpu_vulkan_result_text,            0 },
+    { "gpu.vulkan_device_lost_panics",        test_gpu_vulkan_device_lost_panics,     1 },
+    { "gpu.vulkan_create_failure_panics",     test_gpu_vulkan_create_failure_panics,  1 },
+#if BMF_OS_WINDOWS
+    { "gpu.vulkan_surface_present",           test_gpu_vulkan_surface_present,        0 },
+    { "gpu.vulkan_surface_lifecycle",         test_gpu_vulkan_surface_lifecycle,      0 },   // 3-33: Android's surface code on a Win32 window
+#elif BMF_OS_LINUX   // Android: no window in the test runner (3-33)
+    { "gpu.vulkan_linux_surface",             test_gpu_vulkan_linux_surface,          0 },
+#endif
+    { "gpu.vulkan_timing",                    test_gpu_vulkan_timing,                 0 },
+#endif
 
     { "draw2d.instance_layout",               test_draw2d_instance_layout,            0 },
     { "draw2d.f16",                           test_draw2d_f16,                        0 },
@@ -184,21 +263,29 @@ static const bmf_test_entry TESTS[] = {
     { "draw2d.bindset_retire",                test_draw2d_bindset_retire,             0 },
     { "draw2d.budget",                        test_draw2d_budget,                     0 },
     { "draw2d.gather_avx2_twin",              test_draw2d_gather_avx2_twin,           0 },
+#if BMF_OS_WINDOWS
     { "draw2d.d3d11_pixels",                  test_draw2d_d3d11_pixels,               0 },
     { "draw2d.d3d11_sdf_sheet",               test_draw2d_d3d11_sdf_sheet,            0 },
+#endif
     { "draw2d.camera_math",                   test_draw2d_camera_math,                0 },
     { "draw2d.camera_submit",                 test_draw2d_camera_submit,              0 },
     { "draw2d.camera_pop_empty",              test_draw2d_camera_pop_empty,           1 },
+#if BMF_OS_WINDOWS
     { "draw2d.d3d11_camera_pixels",           test_draw2d_d3d11_camera_pixels,        0 },
+#endif
     { "draw2d.clear_color",                   test_draw2d_clear_color,                0 },
     { "draw2d.clip_null",                     test_draw2d_clip_null,                  0 },
+#if BMF_OS_WINDOWS
     { "draw2d.d3d11_clip",                    test_draw2d_d3d11_clip,                 0 },
+#endif
     { "draw2d.bench_sprites_10k",             test_draw2d_bench_sprites_10k,          0 },
     { "draw2d.text_glyph_data",               test_draw2d_text_glyph_data,            0 },
     { "draw2d.text_measure",                  test_draw2d_text_measure,               0 },
     { "draw2d.text_submit",                   test_draw2d_text_submit,                0 },
     { "draw2d.text_box",                      test_draw2d_text_box,                   0 },
+#if BMF_OS_WINDOWS
     { "draw2d.d3d11_text_sheet",              test_draw2d_d3d11_text_sheet,           0 },
+#endif
     { "draw2d.bench_text",                    test_draw2d_bench_text,                 0 },
 
     { "input.validation",                     test_input_validation,                  0 },
@@ -225,7 +312,9 @@ static const bmf_test_entry TESTS[] = {
     { "core.save",                            test_core_save,                         0 },
     { "core.swap",                            test_core_swap,                         0 },
     { "core.frame_null",                      test_core_frame_null,                   0 },
+#if BMF_OS_WINDOWS
     { "core.frame_d3d11",                     test_core_frame_d3d11,                  0 },
+#endif
     { "core.sfx_in_draw",                     test_core_sfx_in_draw,                  1 },
 
     { "reflect.fields_hash",                  test_reflect_fields_hash,               0 },
@@ -242,13 +331,18 @@ static const bmf_test_entry TESTS[] = {
     { "protocol.commands",                    test_protocol_commands,                 0 },
     { "protocol.large_response",              test_protocol_large_response,           0 },
     { "protocol.phys_query",                  test_protocol_phys_query,               0 },
+#if BMF_OS_WINDOWS || BMF_OS_LINUX   // a rendering backend (Linux: Vulkan on lavapipe, task 3-27)
     { "protocol.phys_draw",                   test_protocol_phys_draw,                0 },
+#endif
     { "protocol.mouse",                       test_protocol_mouse,                    0 },
     { "protocol.audio",                       test_protocol_audio,                    0 },
     { "protocol.present",                     test_protocol_present,                  0 },
     { "protocol.present_read_in_tick",        test_protocol_present_read_in_tick,     1 },
     { "protocol.process",                     test_protocol_process,                  0 },
+    { "protocol.gpu_flag",                    test_protocol_gpu_flag,                 0 },
+#if BMF_OS_WINDOWS
     { "protocol.hardware_gpu",                test_protocol_hardware_gpu,             0 },
+#endif
 
     { "png.roundtrip",                        test_png_roundtrip,                     0 },
     { "png.reference",                        test_png_reference,                     0 },
@@ -278,27 +372,53 @@ static const bmf_test_entry TESTS[] = {
     { "ttf.errors",                           test_ttf_errors,                        0 },
     { "ttf.fuzz",                             test_ttf_fuzz,                          0 },
     { "msdf.distance_error",                  test_msdf_distance_error,               0 },
+    { "shader.parse",                         test_shader_parse,                      0 },
+    { "shader.emit",                          test_shader_emit,                       0 },
+    { "shader.errors",                        test_shader_errors,                     0 },
+    { "shader.fuzz",                          test_shader_fuzz,                       0 },
+    { "shader.spirv_module",                  test_shader_spirv_module,               0 },
+    { "shader.spirv_coverage",                test_shader_spirv_coverage,             0 },
+    { "shader.spirv_check",                   test_shader_spirv_check,                0 },
+    { "shader.msl_text",                      test_shader_msl_text,                   0 },
+#if BMF_OS_WINDOWS
+    { "shader.spirv_header",                  test_shader_spirv_header,               0 },
+#endif
+    { "apk.sha256",                           test_apk_sha256,                        0 },
+    { "apk.bignum",                           test_apk_bignum,                        0 },
+    { "apk.rsa_openssl",                      test_apk_rsa_openssl,                   0 },
+    { "apk.rsa_generate",                     test_apk_rsa_generate,                  0 },
+    { "apk.key_certificate",                  test_apk_key_and_certificate,           0 },
+    { "apk.manifest",                         test_apk_manifest,                      0 },
+    { "apk.zip",                              test_apk_zip,                           0 },
+    { "apk.sign_v2",                          test_apk_sign_v2,                       0 },
     { "asset.load",                           test_asset_load,                        0 },
     { "asset.corrupt",                        test_asset_corrupt,                     0 },
     { "asset.fuzz",                           test_asset_fuzz,                        0 },
     { "bake.font",                            test_bake_font,                         0 },
     { "asset.font",                           test_asset_font,                        0 },
     { "draw2d.text_font",                     test_draw2d_text_font,                  0 },
+#if BMF_OS_WINDOWS
     { "draw2d.d3d11_text_font",               test_draw2d_d3d11_text_font,            0 },
+#endif
     { "draw2d.bench_text_font",               test_draw2d_bench_text_font,            0 },
     { "asset.texgen_noise",                   test_texgen_noise,                      0 },
     { "asset.texgen_shapes",                  test_texgen_shapes,                     0 },
     { "asset.texgen_clip_falloff",            test_texgen_clip_falloff,               0 },
     { "asset.texgen_atlas",                   test_texgen_atlas,                      0 },
+#if BMF_OS_WINDOWS
     { "asset.texgen_d3d11",                   test_texgen_d3d11,                      0 },
+#endif
     { "serve.sha1_base64",                    test_serve_sha1_base64,                 0 },
     { "serve.websocket_frames",               test_serve_websocket_frames,            0 },
     { "serve.http",                           test_serve_http,                        0 },
     { "webgpu.goldens",                       test_webgpu_goldens,                    0 },
+    { "vulkan.goldens",                       test_vulkan_goldens,                    0 },
 
     { "shot.diff",                            test_shot_diff,                         0 },
     { "shot.size_flag",                       test_shot_size_flag,                    0 },
+#if BMF_OS_WINDOWS || BMF_OS_LINUX   // a rendering backend (Linux: Vulkan on lavapipe, task 3-27)
     { "shot.capture",                         test_shot_capture,                      0 },
+#endif
     { "shot.no_gpu",                          test_shot_no_gpu,                       0 },
 
     { "snap.roundtrip",                       test_snap_roundtrip,                    0 },
@@ -320,6 +440,7 @@ static const bmf_test_entry TESTS[] = {
     { "crash.stack_overflow",                 test_crash_stack_overflow,              0 },
     { "crash.zone_order",                     test_crash_zone_order,                  0 },
     { "crash.zone_left_open",                 test_crash_zone_left_open,              0 },
+    { "crash.ubsan_trap",                     test_crash_ubsan_trap,                  0 },
 
     { "profile.busy_loop",                    test_profile_busy_loop,                 0 },
     { "profile.report",                       test_profile_report,                    0 },
@@ -329,6 +450,8 @@ static const bmf_test_entry TESTS[] = {
     { "log.echo",                             test_log_echo,                          0 },
 
     { "golden.lint",                          test_golden_lint,                       0 },
+    { "golden.lint_arg_order",                test_golden_lint_arg_order,             0 },
+    { "golden.lint_fp_mode",                  test_golden_lint_fp_mode,               0 },
     { "golden.compare",                       test_golden_compare,                    0 },
     { "golden.update_names",                  test_golden_update_names,               0 },
     { "perf.budget_parse",                    test_perf_budget_parse,                 0 },

@@ -1,6 +1,6 @@
 # bmf (bazimazi framework) — Specification
 
-Status: DRAFT v0.3 (2026-11-19: amendments A-01…A-13 applied after Phase 0, see `docs/decisions.md`)
+Status: DRAFT v0.4 (2026-11-19: amendments A-01…A-13 applied after Phase 0; 2026-12-05: amendments A-14…A-20 applied for Phase 3; see `docs/decisions.md`)
 Name: **bmf**. All public identifiers are prefixed `bmf_` (functions and types) and `BMF_` (macros, enums and constants).
 Audience: AI agents that build and use this framework, and the human owner who approves decisions.
 Normative words: MUST, MUST NOT, SHOULD, MAY. Every decision has a stable ID (`D-xx`) so code comments and agent notes can cite it.
@@ -31,15 +31,22 @@ Non-goals (for now): visual editor, scene graph, general ECS framework, scriptin
 
 **D-02** Allowed external things (system or toolchain, not dependencies):
 - Compiler: clang/LLVM, including `lld`, `compiler-rt` builtins and compiler-provided freestanding headers (`stddef.h`, `stdint.h`, `stdbool.h`, `stdalign.h`, `float.h`, `limits.h`) and intrinsic headers (`immintrin.h`, `wasm_simd128.h`, `arm_neon.h`).
-- OS APIs and system DLLs: `kernel32`, `user32`, `gdi32`, `d3d11`, `dxgi`, `d3dcompiler_47` (build time only), `ole32`, `mmdevapi` (WASAPI), `avrt` (audio thread priority), `xinput1_4`, `ntdll`, `ws2_32` (dev server only). Later: platform SDK tools for Android packaging (Phase 3).
+- OS APIs and system DLLs: `kernel32`, `user32`, `gdi32`, `d3d11`, `dxgi`, `d3dcompiler_47` (build time only), `ole32`, `mmdevapi` (WASAPI), `avrt` (audio thread priority), `xinput1_4`, `ntdll`, `ws2_32` (dev server only), `vulkan-1` (the installed driver's Vulkan loader, for the Vulkan test backend in win64 debug and `--agent` builds only, D-26; amended 2026-12-05, A-15).
 - Browser APIs: WebGPU, WebAudio, Pointer/Keyboard/Gamepad, `fetch`.
 - Windows SDK import libraries, for linking only.
+- Android, without the NDK (amended 2026-12-05, A-17): clang targets `aarch64-linux-android` directly. The runtime uses its own declarations of the system interfaces (`NativeActivity`, `ANativeWindow`, `AInputQueue`, `ALooper`, `AAssetManager`, AAudio, Vulkan) and links against stubs `build.c` generates from our own symbol lists; no `native_app_glue`. The manifest declares `NativeActivity` with `android:hasCode="false"`. APKs are written and signed by our own tool (stored zip, binary XML manifest, APK signature scheme v2 with our own SHA-256 and RSA). The only SDK tool used is `adb` (SDK platform tools), to install and as the device bridge. No JDK and no SDK build tools (`aapt2`, `zipalign`, `apksigner`).
+- Apple (amended 2026-12-05, A-17): targets link against `.tbd` stubs generated from our own symbol lists (no Apple SDK on Windows). Signing and installation on Apple devices use the owner's Mac tools.
 
-**D-03** The runtime MUST NOT depend on the C runtime (libc/CRT). The framework provides its own `memcpy`, `memset`, math, string and formatting functions. Reasons: binary size, startup time, cross-platform bit-identical math (§6), and wasm without Emscripten.
+**D-03** The runtime MUST NOT depend on the C runtime (libc/CRT). The framework provides its own `memcpy`, `memset`, math, string and formatting functions. Reasons: binary size, startup time, cross-platform bit-identical math (§6), and wasm without Emscripten. The one exception is the system C library used as loader and thread interface only (amended 2026-12-05, A-16):
+- Linux and Android (confirmed by spike 3-20, docs/spikes/linux-elf.md): the runtime is a dynamically linked ELF started by the system's dynamic linker (PT_INTERP) at our own `_start`. It uses the system C library only as the loader and thread interface needed to call system `.so` libraries (Vulkan drivers, X11, Wayland, xkbcommon, PipeWire, ALSA, AAudio, all loaded with `dlopen`): `dlopen`, `dlsym`, `dlerror`, `pthread_create` and `pthread_join`, with the `pthread_attr_*` calls (wording amended 2026-12-05 after spike 3-20: only glibc can free a thread's stack and TCB). In the Android APK only, signal handlers are installed through the C library's `sigaction` (amended 2026-12-06 after 3-32: ART's libsigchain interposes `sigaction` and uses SIGSEGV for its own null and stack checks, so a raw `rt_sigaction` would replace ART's handler); the adb runner and Linux keep `rt_sigaction`. Every other OS service is a raw system call.
+- Apple platforms: they have no stable system-call ABI, so libSystem is the system-call interface, and only its system-call wrappers are used (no stdio, malloc or string functions).
+- No libc code is linked in on these platforms: the runtime links against stubs generated from our own symbol lists.
+- Spike 3-20 confirms the Linux and Android approach before the platform work starts. If `_start` under the system loader is not viable, the fallback (`_start` calls `__libc_start_main`) comes back as a new proposal (R8), not as an agent's own change.
 
 **D-04** Dev tooling (baker, build program, dev server, test runner) follows the same rule, including D-03 (no CRT), with these exceptions:
 - The web test path MAY drive a locally installed Chromium-based browser in headless mode. The browser is launched with flags and a URL only; the test page reports results to the dev server itself (HTTP POST or WebSocket). No DevTools-protocol client is used.
 - Test-only host checks that must compile against Windows SDK or MSVC headers (for example the COM vtable-slot test) and the `sanitize` build configuration MAY use the CRT and SDK headers. They never ship. When no MSVC install is found they are skipped with a clear message, never silently.
+- Optional test-only components (amended 2026-12-05, A-18) MAY be used by checks only. They are never shipped and never required: `build test` passes without them and reports each skipped check by name. They are: the Khronos Vulkan validation layer (used like the D3D11 debug layer); the system `vulkan_core.h` for a struct-layout check (like the SDK headers of the vtable-slot test); the browsers' own SwiftShader Vulkan ICD for software Vulkan runs on Windows; `qemu-aarch64` in WSL for an arm64 determinism pre-gate (not the D-18 gate); Apple's Metal Developer Tools for Windows for MSL compile checks.
 
 **D-05** Emscripten, CMake, Make, Ninja, Node.js and Python are NOT used. The build is a C program (§4).
 
@@ -107,11 +114,12 @@ _framework/
     job/               job system
     debug/             control protocol, reflection, profiler, replay, crash dump
   shaders/
-    d3d11/*.hlsl       compiled at BUILD time to bytecode headers
-    webgpu/*.wgsl      embedded as strings
+    <name>.bsl         bmf shader language (D-27), one file per pipeline; compiled at BUILD
+                       time to HLSL (then bytecode headers, D-14) and WGSL (embedded as strings)
   tools/
     bake/              asset baker: PNG, WAV, TTF to pak
     serve/             dev HTTP + WebSocket server for web builds (§12.4)
+    shader/            the shader compiler (shader.exe: .bsl to HLSL, WGSL; SPIR-V, MSL to come)
     test/              test runner
   games/
     hello/             minimal sample, golden tests, perf budget
@@ -133,7 +141,7 @@ build win64 release games/hello
 build wasm  release games/hello   # outputs .wasm + bmf_web.js + index.html
 build test                        # framework unit tests
 build bake  games/hello           # assets to pak + generated assets.h
-build shaders                     # HLSL to bytecode headers (via d3dcompiler_47.dll)
+build shaders                     # .bsl to HLSL and WGSL (shader.exe), HLSL to bytecode headers (d3dcompiler_47.dll)
 ```
 - Output is machine-parsable. Each diagnostic is one line: `file:line:col: error: msg`, the clang format, passed through unchanged.
 - The exit code is nonzero on any failure.
@@ -320,6 +328,12 @@ Contract every platform implements. These are internal functions, not in `bmf.h`
 - WASM to JS crossings are minimized. Resource creation uses direct imports. Per-frame rendering writes a compact **command stream** into linear memory, and JS executes it with one `bmf_web_gpu_submit(ptr, len)` call per frame.
 - Output: `index.html` + `bmf_web.js` + `game.wasm` + `game.pak`, served as static files.
 
+### 9.3 Linux specifics (Phase 3, M21; as approved in A-15, A-16, A-18 and A-19)
+- Built on Windows with `clang --target=x86_64-linux-gnu -march=x86-64-v2` and linked by `ld.lld` (`build linux64 debug|release`); run in WSL2 and WSLg during development. The exe is a dynamic ELF (`PT_INTERP /lib64/ld-linux-x86-64.so.2`) started at our own `_start`; its only `DT_NEEDED` entries are `libpthread.so.0`, `libdl.so.2` and `libc.so.6`, resolved at link time against stubs generated from `src/platform/linux/linux_imports.txt` (versions `GLIBC_2.2.5`). libc is used only for `dlopen`, `dlsym`, `dlerror`, `pthread_create`, `pthread_join` and the `pthread_attr_*` calls (D-03 as amended by A-16); every other service is a raw system call, and the process ends with `exit_group`. The debug build loads `game.so` (hot reload under a new name per copy); libraries are never unloaded.
+- System libraries, all by `dlopen` with hand-written declarations (no system headers, R1): `libvulkan.so.1`; `libX11.so.6` and `libXi.so.6`; `libwayland-client.so.0` and `libxkbcommon.so.0` (our own protocol tables); `libpipewire-0.3.so.0` (our own SPA POD writer) and `libasound.so.2`.
+- Window: Wayland when `WAYLAND_DISPLAY` is set, else X11 (`--window x11|wayland|auto`), with the same events as win32. Gamepads: evdev (`/dev/input/event*`) by raw system calls. GPU: Vulkan (D-26), headless and windowed; the stored `vulkan` golden set is lavapipe's (A-19). Audio: PipeWire, else ALSA's `default` PCM, else the null device (headless runs always the null device). Every thread sets MXCSR itself (Linux threads inherit their creator's), and the audio callback sets it on PipeWire's thread.
+- Checked by `build test` in WSL: the unit tests (`host.linux_unit`), hot reload, every golden replay (`golden.<g>.<replay>.linux`, D-18), every golden shot on lavapipe against the d3d11 set at the parity tolerance (`golden.<g>.<shot>.linux`), the control protocol against win64 (`host.linux_protocol`) and every perf budget (`perf.<g>.<replay>.linux`).
+
 ---
 
 ## 10. Input (`src/input/`)
@@ -408,7 +422,7 @@ Errors are reported as `{"ok":0,"error":"unknown_path","detail":"no field 'bal.p
 
 ### 11.4 Replays and crash dumps
 - Replay file `.bmfr`: header (magic, version, build id, game name, seed, tick_rate, state_layout_hash), then one `bmf_input` per tick (delta + RLE compressed with own codec), with state writes and field expectations (`expect`) between ticks, then optional `(tick, hash)` checkpoints.
-- On assert failure, crash or `bmf_panic`, the runtime writes `<exe folder>/crash/<UTC time>-<game>.bmfr` (full input log since start) and `.state` (state block at the last good tick), next to the executable so games outside this repository get them too, and prints one JSON line to stderr: `{"event":"crash","reason":"...","file":"...","line":N,"tick":T,"replay":"..."}`. Agents reproduce with `--replay`.
+- On assert failure, crash or `bmf_panic`, the runtime writes `<exe folder>/crash/<UTC time>-<game>.bmfr` (full input log since start) and `.state` (state block at the last good tick), next to the executable so games outside this repository get them too (where the exe folder is not writable they go to the platform's app data folder instead: Android `internalDataPath`, macOS `~/Library/Application Support/<game>`, iOS the app's Documents folder; Windows and Linux keep `<exe folder>/crash`; saves (`bmf_save_*`) follow the same rule, with `<exe folder>/save` on Windows and Linux; amended 2026-12-05, A-20), and prints one JSON line to stderr: `{"event":"crash","reason":"...","file":"...","line":N,"tick":T,"replay":"..."}`. Agents reproduce with `--replay`.
 
 ### 11.5 Logging
 - `bmf_log(level, fmt, ...)` writes into a ring buffer, and to stderr as JSON lines in `--control` mode.
@@ -423,9 +437,9 @@ Errors are reported as `{"ok":0,"error":"unknown_path","detail":"no field 'bal.p
 
 **D-38** Every platform also has a **null GPU backend** that accepts every call and renders nothing. `--no-gpu` selects it for simulation-only runs and fast tests; `shot` then returns `{"ok":0,"error":"no_gpu"}`.
 
-**D-26** Phase 1 backends: **D3D11** (Windows: robust on every GPU, WARP for headless, least code) and **WebGPU** (web). Phase 3 adds Vulkan (Linux, Android) and Metal (Apple). The GPU API is designed so that D3D12/Vulkan/Metal map onto it without redesign.
+**D-26** Phase 1 backends: **D3D11** (Windows: robust on every GPU, WARP for headless, least code) and **WebGPU** (web). Phase 3 adds Vulkan (Linux, Android) and Metal (Apple). The GPU API is designed so that D3D12/Vulkan/Metal map onto it without redesign. Vulkan also runs on Windows as a **test backend** (amended 2026-12-05, A-15): compiled into win64 debug and `--agent` builds only, selected with `--gpu vulkan` (`--no-gpu` is `--gpu null`), on the installed driver's `vulkan-1.dll` (a GPU system API, R1). Shipping win64 release builds stay D3D11 only.
 
-**D-27** Shaders are hand-written **per backend** (HLSL + WGSL), one file each per pipeline, under `shaders/<backend>/<name>`. Duplication is accepted because agents write both. Parity is enforced by golden-image tests on every backend (§15). A shared shader language is deferred to Phase 3, when SPIR-V/MSL are needed.
+**D-27** (amended 2026-12-05, A-14) Shaders are written once in the **bmf shader language** (`shaders/*.bsl`, an HLSL-shaped C subset) and compiled at build time by our own compiler (`tools/shader`, no third-party code, R1) to HLSL, WGSL, SPIR-V and MSL. HLSL still goes through `d3dcompiler_47` (D-14 unchanged). Parity is enforced by golden-image tests on every backend (§15). The earlier hand-written per-backend files (HLSL + WGSL, `shaders/<backend>/<name>`) were deleted on 2026-12-05 (task 3-03) after the generated shaders rendered byte-identical images on D3D11 (WARP) and WebGPU (SwiftShader) (task 3-02); the build refuses `.hlsl` and `.wgsl` files under `shaders/`. Reason: Vulkan needs SPIR-V and Metal needs MSL, four hand-written copies of every shader are too many, and R1 rules out every existing shader compiler.
 
 **D-28** The web target is **WebGPU only**. There is no WebGL2 backend, in any phase (D-34). Browsers without WebGPU get a static "unsupported browser" page from `index.html`.
 
@@ -500,7 +514,7 @@ It is written from scratch, including SHA-1 and base64 for the WebSocket handsha
 
 1. **Unit tests** (`tests/`): base, math (ULP bounds vs high-precision reference tables), sort, pool, physics primitives, and the PNG round-trip. A plain C runner produces JSON-line results.
 2. **Golden replays** (`games/<g>/tests/*.bmfr`): run with `--replay --verify`. Embedded `(tick, hash)` checkpoints must match.
-3. **Golden images** (`games/<g>/tests/golden/<backend>/*.png`, D-41; the engine's own goldens use the same layout under `tests/golden/<backend>/`): kept **per backend** (`d3d11` rendered on WARP, `webgpu` rendered on SwiftShader), because rasterizers differ slightly in antialiasing. Per-pixel tolerance is ±2 per channel, and the max differing-pixel fraction is 0.1%. A cross-backend comparison at a looser tolerance checks shader parity. A failure writes a diff PNG to `out/test/`.
+3. **Golden images** (`games/<g>/tests/golden/<backend>/*.png`, D-41; the engine's own goldens use the same layout under `tests/golden/<backend>/`): kept **per backend** on software rasterizers (`d3d11` rendered on WARP, `webgpu` rendered on SwiftShader, `vulkan` rendered on lavapipe, Mesa's software rasterizer, in WSL; amended 2026-12-05, A-19), because rasterizers differ slightly in antialiasing. Per-pixel tolerance is ±2 per channel, and the max differing-pixel fraction is 0.1%. A cross-backend comparison at a looser tolerance (16 per channel on at most 0.5 % of pixels) checks shader parity. Hardware drivers (Intel Vulkan on Windows, phones, Metal on Macs) and game shots on non-D3D11 backends (against the game's `d3d11` set) are compared with a stored set at that parity tolerance and are never stored themselves, because hardware images change with driver updates and WSL2 exposes the GPU only through `/dev/dxg` (amended 2026-12-05, A-19). A failure writes a diff PNG to `out/test/`.
 4. **Cross-platform determinism**: the same replays run in the wasm build (headless Chromium through `tools/serve`) and must produce identical hashes to win64.
 5. **Perf budgets** (`games/<g>/perf.budget`): `replay=<file>` lines (the benchmark replays), an optional `size=WxH`, and limits like `zone=tick p99_us<=1500` (also `p50_us`, `mean_us`, `max_us`), run in release `BMF_AGENT=1` builds on the null GPU backend: budgets measure the CPU work of the engine and the game, not the GPU. An over-budget result fails the test, and the output gives the zone breakdown.
 6. **Framework benchmark scenes** (`tests/bench/`): sprites-10k, circles-2k-pile, bullets-1k. Results go to `out/bench/history.jsonl`, so perf regressions are visible over time.
@@ -546,7 +560,7 @@ physics2d, audio plus synth, baker plus pak, job system, web platform plus WebGP
 Build at least 3 new games entirely by agents. Collect friction into `docs/friction.md`. Add TTF/MSDF text, streaming music, GPU timestamps and AVX2 hot paths. **Exit:** API v1 freeze.
 
 ### Phase 3: platforms
-Android (Vulkan + AAudio + NDK `NativeActivity`, no Java beyond the minimal manifest glue required), Linux (Vulkan, X11 + Wayland, PipeWire/ALSA), macOS/iOS (Metal, Cocoa/UIKit through the `objc_msgSend` runtime from C), and a shared shader language. No native platform starts before the Phase 2 API freeze (D-35); until then mobile is reached through the web build. Order within Phase 3 is decided at its start. Each new target MUST pass the cross-platform determinism suite (D-18) before it ships.
+Android (Vulkan + AAudio + `NativeActivity` without the NDK (amended 2026-12-05, A-17), no Java beyond the minimal manifest glue required), Linux (Vulkan, X11 + Wayland, PipeWire/ALSA), macOS/iOS (Metal, Cocoa/UIKit through the `objc_msgSend` runtime from C), and a shared shader language. No native platform starts before the Phase 2 API freeze (D-35); until then mobile is reached through the web build. Order within Phase 3 is decided at its start. Each new target MUST pass the cross-platform determinism suite (D-18) before it ships.
 
 ### Phase 4: 3D
 ### Phase 5: consoles (requires NDAs and SDKs; outside zero-dependency scope by nature)

@@ -1,0 +1,113 @@
+uniform(1) coverage_frame size 48 stages vertex fragment
+  float4 tint offset 0
+  float2 scale offset 16
+  int bias offset 24
+  uint mask offset 28
+  float3 axis offset 32
+  float amount offset 44
+texture2d(2) image stages fragment
+sampler(1) image_sampler stages fragment
+const int COUNT = 4:int value 4
+const uint SHIFT = 3:uint value 3
+const float HALF = 0.5:float
+const float2 ORIGIN = (construct:float2 (neg:float 1.0:float) 1.0:float)
+const int MIXED = (%:int (/:int (-:int (*:int COUNT:int 3:int) 2:int) 2:int) 3:int) value 2
+const bool ENABLED = true:bool value 1
+struct vs_in vertex_input
+  float2 position attr(0)
+  float4 color attr(2)
+  uint flags attr(3)
+  float weight attr(5)
+  float3 normal attr(6)
+  uint vertex_id vertex_index
+struct vs_out varyings
+  float4 position position
+  float4 color location(0)
+  flat int index location(1)
+  flat uint flags location(2)
+  float weight location(3)
+struct ps_out fragment_output
+  float4 color target(0)
+struct pair
+  float first
+  int2 second
+function pair make_pair(float value, int2 other)
+  block
+    var pair result
+    assign = (.first:float result:pair) value:float
+    assign = (.second:int2 result:pair) other:int2
+    return result:pair
+function float shape(float x)
+  block
+    var float y = (+:float (+:float (+:float (+:float (+:float (+:float (+:float (+:float (+:float (abs:float x:float) (saturate:float x:float)) (sqrt:float x:float)) (sin:float x:float)) (cos:float x:float)) (floor:float x:float)) (ceil:float x:float)) (fract:float x:float)) (sign:float x:float)) (step:float HALF:float x:float))
+    return (clamp:float y:float 0.0:float 1.0:float)
+function uint precedence(uint a, uint b, uint c, bool p, bool q)
+  block
+    var uint x = (<<:uint (+:uint a:uint b:uint) c:uint)
+    var uint y = (<<:uint a:uint (+:uint b:uint c:uint))
+    var uint z = (|:uint (&:uint a:uint b:uint) (^:uint c:uint a:uint))
+    var uint u = (-:uint (+:uint (*:uint a:uint b:uint) (%:uint c:uint a:uint)) (/:uint b:uint c:uint))
+    var uint t = (-:uint (-:uint a:uint b:uint) c:uint)
+    var bool w = (==:bool (<:bool a:uint b:uint) (<:bool b:uint c:uint))
+    var bool v = (||:bool (&&:bool (==:bool a:uint b:uint) (!=:bool b:uint c:uint)) (&&:bool (>:bool c:uint a:uint) p:bool))
+    var uint s = (select:uint v:bool a:uint (select:uint w:bool b:uint c:uint))
+    var uint r = (&:uint (>>:uint (~:uint a:uint) 1:uint) b:uint)
+    return (select:uint q:bool (+:uint (+:uint (+:uint (+:uint (+:uint (+:uint x:uint y:uint) z:uint) u:uint) t:uint) s:uint) r:uint) 0:uint)
+function vertex vs_out vs_main(vs_in input)
+  block
+    var vs_out output
+    const float2 local_scale = (*:float2 scale:float2 HALF:float)
+    var float2 p = (+:float2 (*:float2 (.position:float2 input:vs_in) local_scale:float2) ORIGIN:float2)
+    var int total = 0:int
+    for int i = 0:int while (<:bool i:int COUNT:int) step += 1:int trips 4
+      block
+        assign += total:int i:int
+    for uint k = 8:uint while (>:bool k:uint 0:uint) step -= 2:uint trips 4
+      assign -= total:int (construct:int k:uint)
+    for int j = 3:int while (>=:bool j:int 0:int) step -= 1:int trips 4
+      block
+        if (<=:bool j:int 1:int)
+          assign += total:int j:int
+    var int2 ints = (construct:int2 total:int (neg:int bias:int))
+    assign *= ints:int2 2:int
+    var int index = (-:int (+:int (%:int (abs:int (.x:int ints:int2)) 7:int) (min:int (.y:int ints:int2) 3:int)) (max:int (neg:int (.x:int ints:int2)) 1:int))
+    var uint bits = (^:uint (|:uint (<<:uint (.flags:uint input:vs_in) SHIFT:uint) mask:uint) (~:uint (.vertex_id:uint input:vs_in)))
+    assign >>= bits:uint 1:uint
+    assign &= bits:uint 65535:uint
+    assign |= bits:uint 1:uint
+    assign ^= bits:uint 2:uint
+    assign <<= bits:uint 1:uint
+    assign %= bits:uint 1000:uint
+    var bool2 switches = (construct:bool2 ENABLED:bool (!:bool ENABLED:bool))
+    var bool either = (||:bool (.x:bool switches:bool2) (&&:bool (&&:bool (.y:bool switches:bool2) (!=:bool index:int 0:int)) (>=:bool total:int -5:int)))
+    assign += bits:uint (call:uint precedence bits:uint 3:uint 5:uint either:bool true:bool)
+    var float w = (select:float either:bool (lerp:float 0.0:float 1.0:float (.weight:float input:vs_in)) (/:float (construct:float bits:uint) 1000.0:float))
+    assign /= w:float 2.0:float
+    assign -= w:float (*:float HALF:float 0.25:float)
+    assign = w:float (max:float w:float (+:float (length:float (.normal:float3 input:vs_in)) (dot:float (.normal:float3 input:vs_in) axis:float3)))
+    var pair both = (call:pair make_pair w:float ints:int2)
+    assign = (.position:float4 output:vs_out) (construct:float4 p:float2 0.0:float 1.0:float)
+    assign = (.z:float (.position:float4 output:vs_out)) (-:float (.first:float both:pair) (floor:float (.first:float both:pair)))
+    assign = (.color:float4 output:vs_out) (*:float4 (.zyxw:float4 (.color:float4 input:vs_in)) tint:float4)
+    assign *= (.color:float4 output:vs_out) (neg:float4 (construct:float4 1.0:float 1.0:float 1.0:float (neg:float 1.0:float)))
+    assign = (.index:int output:vs_out) (+:int (.y:int (.second:int2 both:pair)) MIXED:int)
+    assign = (.flags:uint output:vs_out) (+:uint (+:uint bits:uint (construct:uint index:int)) (clamp:uint (.flags:uint input:vs_in) 1:uint 9:uint))
+    assign = (.weight:float output:vs_out) (call:float shape w:float)
+    if (<:bool index:int 0:int)
+      block
+        assign = (.weight:float output:vs_out) 0.0:float
+    else
+      if (>:bool index:int 100:int)
+        block
+          assign = (.weight:float output:vs_out) 1.0:float
+    return output:vs_out
+function fragment ps_out ps_main(vs_out input)
+  block
+    var ps_out output
+    var float4 texel = (sample_level:float4 image:texture2d image_sampler:sampler (.xy:float2 (.color:float4 input:vs_out)) 0.0:float)
+    var float2 halves = (unpack_half2:float2 (.flags:uint input:vs_out))
+    assign = (.color:float4 output:ps_out) (+:float4 (*:float4 (*:float4 texel:float4 (.weight:float input:vs_out)) amount:float) (construct:float4 halves:float2 (construct:float (.index:int input:vs_out)) 1.0:float))
+    if (==:bool (.index:int input:vs_out) 3:int)
+      return output:ps_out
+    assign = (.w:float (.color:float4 output:ps_out)) 1.0:float
+    return output:ps_out

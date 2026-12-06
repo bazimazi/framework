@@ -202,7 +202,7 @@ static void test_replay_mutated(bmf_test* t) {
     bmf_protocol_end();
     bmf_core_stop();
 
-#if BMF_OS_WINDOWS
+#if BMF_OS_WINDOWS || BMF_OS_LINUX
     // The same through --replay --verify in a process: exit 0 for the good file, 1 for the (second) mutated one.
     static char out[1 << 16];
     char flags[1400];
@@ -309,7 +309,7 @@ static void test_replay_expect(bmf_test* t) {
     bmf_protocol_end();
     bmf_core_stop();
 
-#if BMF_OS_WINDOWS
+#if BMF_OS_WINDOWS || BMF_OS_LINUX
     static char out[1 << 16];
     char flags[1400];
     bmf_fmt_buf(flags, (i32)sizeof flags, "--replay \"%s\" --verify", path);

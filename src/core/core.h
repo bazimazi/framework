@@ -31,11 +31,23 @@ enum {
     BMF_CORE_TEXGEN_RESERVE = 72 << 20,      // address space for them: 16 pages of 4 MiB plus skylines
 };
 
+// The GPU backend a run asks for (--gpu NAME, task 3-10).
+typedef enum bmf_core_gpu {
+    BMF_CORE_GPU_DEFAULT = 0,  // the platform's: D3D11 on Windows (null when it cannot start), WebGPU on
+                               // the web, Vulkan on Linux (task 3-27; null when it cannot start)
+    BMF_CORE_GPU_NULL = 1,     // --gpu null, --no-gpu (D-38)
+    BMF_CORE_GPU_D3D11 = 2,    // --gpu d3d11
+    BMF_CORE_GPU_VULKAN = 3,   // --gpu vulkan (win64 debug and --agent builds, A-15; every Linux build, 3-27)
+    BMF_CORE_GPU_WEBGPU = 4,   // --gpu webgpu
+} bmf_core_gpu;
+
 // Command-line options (SPEC §11.1). Zero is the default for every field except time_scale.
 typedef struct bmf_core_options {
     b32 headless;              // --headless: no window; WARP (or null) offscreen target; ticks as fast as possible
     b32 control;               // --control: control protocol on stdin/stdout (src/debug/protocol.h); starts paused
-    b32 no_gpu;                // --no-gpu: null GPU backend (D-38)
+    b32 control_socket;        // --control socket (task 3-35): the protocol on the abstract Unix socket @bmf.<game> (Linux, Android)
+    bmf_core_gpu gpu;          // --gpu NAME (task 3-10) or --no-gpu (= --gpu null); an explicit backend
+                               // that cannot start stops the run (gpu_backend_unavailable)
     const char* replay_path;   // --replay FILE (task 1A-33), or 0
     b32 verify;                // --verify (with --replay)
     b32 profile;               // --profile (with --replay, task 1A-42): when the replay ends, print the
@@ -56,6 +68,7 @@ typedef struct bmf_core_options {
                                // (no AVX2 even when the CPU has it; results never depend on it); --simd auto = 0
     b32 hardware_gpu;          // --hardware-gpu (task 2-06, with --headless): the hardware D3D11 device
                                // instead of WARP (WARP when there is none)
+    i32 window_system;         // --window auto|x11|wayland (task 3-25, Linux): a bmf_window_system; 0 = auto
 } bmf_core_options;
 
 // Parses the process arguments values[1..count) into *out (defaults first). Unknown flags,
@@ -239,10 +252,11 @@ bmf_mixer* bmf_core_audio_mixer(void);
 
 // ---------------------------------------------------------------- the run loop (runtime exe, web)
 // Opens the display for the run: the window (unless headless) titled with the game name at
-// BMF_CORE_DEFAULT_WIDTH x HEIGHT logical pixels, the GPU (D3D11 with the window, D3D11 WARP
-// offscreen when headless, the null backend with --no-gpu or when D3D11 is unavailable) and
-// draw2d. Prints nothing; returns BMF_ERR_IO with a message when the window cannot open. Needs
-// bmf_core_start first.
+// BMF_CORE_DEFAULT_WIDTH x HEIGHT logical pixels, the GPU (options.gpu: by default D3D11 with the
+// window, D3D11 WARP offscreen when headless, the null backend when D3D11 is unavailable; --gpu
+// NAME that backend, --no-gpu the null one) and draw2d. Prints nothing; returns BMF_ERR_IO with a
+// message when the window cannot open, BMF_ERR_UNSUPPORTED with the reason when an explicitly
+// chosen backend cannot start (then nothing is open). Needs bmf_core_start first.
 bmf_err bmf_core_display_open(char* error, i32 error_capacity);
 
 // Releases what bmf_core_display_open made. O(GPU objects).
@@ -293,8 +307,11 @@ b32 bmf_core_quit_requested(void);
 // BMF_AGENT: not_supported), bmf_core_start, bmf_core_display_open, the audio stream
 // (bmf_core_audio_open), the game's pak (<exe folder>/game.pak when present: bmf_asset_open_file;
 // a damaged one is the pak_invalid error), the start line
-//   {"event":"start","game":NAME,"tick_rate":N,"seed":N,"mode":"windowed"|"headless","gpu":"d3d11"|"null","assets":N,"link":"dll"|"static"}
-// (assets: the pak's asset count, 0 without a pak)
+//   {"event":"start","game":NAME,"tick_rate":N,"seed":N,"mode":"windowed"|"headless","gpu":"d3d11"|"vulkan"|"webgpu"|"null",
+//    "software":0|1,"assets":N,"link":"dll"|"static"}
+// (software: 1 on a software rasterizer, bmf_gpu_adapter_software; assets: the pak's asset count,
+// 0 without a pak). An explicit --gpu backend that is not compiled into the build or cannot start
+// stops the run before it with {"event":"error","error":"gpu_backend_unavailable",...}.
 // then (with --control) bmf_protocol_start, then bmf_core_frame until it returns 0, then
 // {"event":"quit","tick":T,"frames":F}. Failures
 // print {"event":"error",...} (bmf_core_print_error). Returns the process exit code: 0 after a
@@ -312,7 +329,7 @@ i32 bmf_core_run_end(void);
 
 // Writes {"event":"error","error":CODE,"detail":DETAIL} as one line to stdout (DETAIL JSON-escaped).
 // Codes: bad_args, game_missing, invalid_game, out_of_memory, window_failed, not_implemented,
-// not_supported, pak_invalid. O(length).
+// not_supported, pak_invalid, gpu_backend_unavailable. O(length).
 void bmf_core_print_error(const char* code, const char* detail);
 
 #if defined(BMF_GAME_LINK_DLL)

@@ -210,7 +210,7 @@ static void test_log_ring(bmf_test* t) {
 
 // ---------------------------------------------------------------- log.echo
 static void test_log_echo(bmf_test* t) {
-#if BMF_OS_WINDOWS
+#if BMF_OS_WINDOWS || BMF_OS_LINUX
     static char out[1 << 16];
     const char* script = "set log_every 100\nstep 30\nprofile 5\nquit\n";
     u32 code = test_spawn_game("profile", "--headless --control --no-gpu", script, bmf_cstr_len(script), out, (i32)sizeof out);
@@ -247,7 +247,7 @@ static void profile_test_start_display(bmf_test* t, const bmf_gpu_test_timing* f
     options.time_scale = 1.0f;
     options.control = 1;
     options.headless = 1;
-    options.no_gpu = 1;
+    options.gpu = BMF_CORE_GPU_NULL;
     bmf_check_eq_i64(t, bmf_core_start(&game, &options, error, (i32)sizeof error), BMF_OK, __FILE__, __LINE__, error);
     bmf_check_eq_i64(t, bmf_core_display_open(error, (i32)sizeof error), BMF_OK, __FILE__, __LINE__, error);
     bmf_protocol_begin(protocol_test_output, 0);

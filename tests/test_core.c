@@ -244,26 +244,56 @@ static void test_core_parse_args(bmf_test* t) {
     bmf_core_options o;
     const char* none[] = { "game.exe" };
     bmf_check_eq_i64(t, core_test_parse(1, none, &o, error), BMF_OK, __FILE__, __LINE__, "no flags");
-    bmf_check(t, !o.headless && !o.control && !o.no_gpu && !o.verify && !o.profile && !o.replay_path && o.seed == 0 && o.tick_rate == 0,
+    bmf_check(t, !o.headless && !o.control && o.gpu == BMF_CORE_GPU_DEFAULT && !o.verify && !o.profile && !o.replay_path && o.seed == 0 && o.tick_rate == 0,
               __FILE__, __LINE__, "defaults are zero");
     bmf_check_eq_u64(t, bmf_f32_bits(o.time_scale), bmf_f32_bits(1.0f), __FILE__, __LINE__, "default time scale 1");
 
     const char* all[] = { "game.exe", "--headless", "--control", "--no-gpu", "--replay", "a b.bmfr", "--verify",
                           "--seed", "9223372036854775807", "--tick-rate", "120", "--scale", "0.5", "--tick-rate", "30" };
     bmf_check_eq_i64(t, core_test_parse(15, all, &o, error), BMF_OK, __FILE__, __LINE__, error);
-    bmf_check(t, o.headless && o.control && o.no_gpu && o.verify, __FILE__, __LINE__, "switches");
+    bmf_check(t, o.headless && o.control && o.gpu == BMF_CORE_GPU_NULL && o.verify, __FILE__, __LINE__, "switches (--no-gpu = the null backend)");
     bmf_check(t, o.replay_path && bmf_cstr_eq(o.replay_path, "a b.bmfr"), __FILE__, __LINE__, "replay path");
     bmf_check_eq_u64(t, o.seed, 9223372036854775807ull, __FILE__, __LINE__, "largest seed");
     bmf_check_eq_i64(t, o.tick_rate, 30, __FILE__, __LINE__, "a repeated flag takes the last value");
     bmf_check_eq_u64(t, bmf_f32_bits(o.time_scale), bmf_f32_bits(0.5f), __FILE__, __LINE__, "time scale");
     const char* profiled[] = { "game.exe", "--headless", "--replay", "x.bmfr", "--profile" };
     bmf_check(t, core_test_parse(5, profiled, &o, error) == BMF_OK && o.profile && !o.verify, __FILE__, __LINE__, "--profile with --replay");
+    bmf_check(t, !o.control_socket, __FILE__, __LINE__, "--control alone: stdin and stdout");
+    const char* socket_flags[] = { "game.exe", "--control", "socket", "--seed", "4" };
+    bmf_check(t, core_test_parse(5, socket_flags, &o, error) == BMF_OK && o.control && o.control_socket && o.seed == 4, __FILE__, __LINE__,
+              "--control socket (task 3-35): the protocol on the abstract socket; the next flag still parses");
     bmf_check(t, !o.help, __FILE__, __LINE__, "help is off by default");
     bmf_check(t, !o.simd_baseline, __FILE__, __LINE__, "--simd auto by default (task 2-50)");
     const char* simd[] = { "game.exe", "--simd", "baseline" };
     bmf_check(t, core_test_parse(3, simd, &o, error) == BMF_OK && o.simd_baseline, __FILE__, __LINE__, "--simd baseline");
     simd[2] = "auto";
     bmf_check(t, core_test_parse(3, simd, &o, error) == BMF_OK && !o.simd_baseline, __FILE__, __LINE__, "--simd auto");
+    // --gpu NAME (task 3-10): every backend name; --no-gpu is --gpu null; a repeated choice takes the last.
+    struct { const char* name; bmf_core_gpu gpu; } backends[4] = {
+        { "null", BMF_CORE_GPU_NULL }, { "d3d11", BMF_CORE_GPU_D3D11 }, { "vulkan", BMF_CORE_GPU_VULKAN }, { "webgpu", BMF_CORE_GPU_WEBGPU },
+    };
+    for (i32 b = 0; b < 4; b++) {
+        const char* gpu[] = { "game.exe", "--gpu", backends[b].name };
+        char what[64];
+        bmf_fmt_buf(what, (i32)sizeof what, "--gpu %s", backends[b].name);
+        bmf_check(t, core_test_parse(3, gpu, &o, error) == BMF_OK && o.gpu == backends[b].gpu, __FILE__, __LINE__, what);
+    }
+    const char* gpu_last[] = { "game.exe", "--gpu", "vulkan", "--no-gpu" };
+    bmf_check(t, core_test_parse(4, gpu_last, &o, error) == BMF_OK && o.gpu == BMF_CORE_GPU_NULL, __FILE__, __LINE__, "--gpu vulkan --no-gpu: null");
+    gpu_last[1] = "--no-gpu";
+    gpu_last[2] = "--gpu";
+    gpu_last[3] = "vulkan";
+    bmf_check(t, core_test_parse(4, gpu_last, &o, error) == BMF_OK && o.gpu == BMF_CORE_GPU_VULKAN, __FILE__, __LINE__, "--no-gpu --gpu vulkan: vulkan");
+    // --window NAME (task 3-25): auto everywhere; x11 and wayland on Linux only.
+    bmf_check_eq_i64(t, o.window_system, BMF_WINDOW_SYSTEM_DEFAULT, __FILE__, __LINE__, "--window auto by default");
+    const char* window[] = { "game.exe", "--window", "wayland" };
+    bmf_check(t, core_test_parse(3, window, &o, error) == (BMF_OS_LINUX ? BMF_OK : BMF_ERR_INVALID) && o.window_system == (BMF_OS_LINUX ? BMF_WINDOW_SYSTEM_WAYLAND : BMF_WINDOW_SYSTEM_DEFAULT),
+              __FILE__, __LINE__, "--window wayland");
+    window[2] = "x11";
+    bmf_check(t, core_test_parse(3, window, &o, error) == (BMF_OS_LINUX ? BMF_OK : BMF_ERR_INVALID) && o.window_system == (BMF_OS_LINUX ? BMF_WINDOW_SYSTEM_X11 : BMF_WINDOW_SYSTEM_DEFAULT),
+              __FILE__, __LINE__, "--window x11");
+    window[2] = "auto";
+    bmf_check(t, core_test_parse(3, window, &o, error) == BMF_OK && o.window_system == BMF_WINDOW_SYSTEM_DEFAULT, __FILE__, __LINE__, "--window auto");
     // --hardware-gpu (task 2-06): headless only.
     bmf_check(t, !o.hardware_gpu, __FILE__, __LINE__, "WARP when headless by default");
     const char* hardware[] = { "game.exe", "--hardware-gpu", "--headless" };
@@ -274,9 +304,14 @@ static void test_core_parse_args(bmf_test* t) {
     bmf_check(t, core_test_parse(6, help, &o, error) == BMF_OK && o.help && !o.headless && o.seed == 0, __FILE__, __LINE__, "--help");
 
     struct { i32 count; const char* values[3]; const char* expected; } bad[] = {
-        { 2, { "game.exe", "--bogus" }, "unknown argument \"--bogus\" (flags: --headless --control --no-gpu --hardware-gpu --replay FILE --verify --profile "
+        { 2, { "game.exe", "--bogus" }, "unknown argument \"--bogus\" (flags: --headless --control [socket] --gpu NAME --window NAME --no-gpu --hardware-gpu --replay FILE --verify --profile "
                                         "--seed N --tick-rate N --scale X --size WxH --jobs N --save FILE --utc-day YYYYMMDD --simd MODE --help; --help describes them)" },
         { 3, { "game.exe", "--simd", "avx2" }, "--simd \"avx2\": expected baseline or auto" },
+        { 3, { "game.exe", "--gpu", "metal" }, "--gpu \"metal\": expected d3d11, vulkan, webgpu or null" },
+        { 3, { "game.exe", "--gpu", "" }, "--gpu \"\": expected d3d11, vulkan, webgpu or null" },
+        { 2, { "game.exe", "--gpu" }, "--gpu needs a value" },
+        { 3, { "game.exe", "--window", "xcb" }, BMF_OS_LINUX ? "--window \"xcb\": expected x11, wayland or auto" : "--window \"xcb\": only auto here" },
+        { 2, { "game.exe", "--window" }, "--window needs a value" },
         { 2, { "game.exe", "--simd" }, "--simd needs a value" },
         { 3, { "game.exe", "--utc-day", "20261301" }, "--utc-day \"20261301\": expected a date YYYYMMDD" },
         { 2, { "game.exe", "--save" }, "--save needs a value" },
@@ -696,7 +731,7 @@ static void test_core_frame_null(bmf_test* t) {
     bmf_game_desc game = core_test_game();
     bmf_core_options options = core_test_options();
     options.headless = 1;
-    options.no_gpu = 1;
+    options.gpu = BMF_CORE_GPU_NULL;
     core_test_start(t, &game, &options);
     core_test_log.circle_color = 0xFF0000FFu;
     char error[BMF_CORE_ERROR_MAX];
@@ -715,6 +750,7 @@ static void test_core_frame_null(bmf_test* t) {
     bmf_core_stop();
 }
 
+#if BMF_OS_WINDOWS   // D3D11
 static void test_core_frame_d3d11(bmf_test* t) {
     bmf_game_desc game = core_test_game();
     bmf_core_options options = core_test_options();
@@ -741,6 +777,7 @@ static void test_core_frame_d3d11(bmf_test* t) {
     bmf_core_display_close();
     bmf_core_stop();
 }
+#endif
 
 // Expected crash: bmf_sfx_play is for init and tick only.
 static void test_core_sfx_in_draw(bmf_test* t) {

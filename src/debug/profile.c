@@ -288,7 +288,7 @@ void bmf_profile_write_gpu(bmf_json_writer* w) {
     bmf_gpu_backend backend = bmf_gpu_backend_active();
     bmf_gpu_timing_info info = bmf_gpu_timing_get_info();
     bmf_json_key(w, "status"); bmf_json_string(w, info.available ? "ok" : "unavailable");
-    bmf_json_key(w, "backend"); bmf_json_string(w, backend == BMF_GPU_BACKEND_D3D11 ? "d3d11" : backend == BMF_GPU_BACKEND_WEBGPU ? "webgpu" : "null");
+    bmf_json_key(w, "backend"); bmf_json_string(w, bmf_gpu_backend_name(backend));
     if (!info.available) {
         bmf_json_key(w, "reason"); bmf_json_string(w, info.reason);
         bmf_json_object_end(w);

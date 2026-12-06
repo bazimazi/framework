@@ -1,0 +1,160 @@
+uniform(0) draw2d_frame size 16 stages vertex
+  float2 target_size offset 0
+  float2 inverse_target_size offset 8
+texture2d(0) sprite_texture stages fragment
+sampler(0) sprite_sampler stages fragment
+const uint KIND_RECT = 0:uint value 0
+const uint KIND_CIRCLE = 1:uint value 1
+const uint KIND_CAPSULE = 2:uint value 2
+const uint KIND_TRIANGLE = 3:uint value 3
+const uint KIND_SPRITE = 4:uint value 4
+const uint KIND_GLYPH = 5:uint value 5
+const uint KIND_MSDF = 6:uint value 6
+struct vs_in vertex_input
+  float2 position attr(0)
+  float2 size attr(1)
+  float rotation attr(2)
+  float4 color_abgr attr(3)
+  float4 extra attr(4)
+  uint kind_corner attr(5)
+  uint stroke_softness attr(6)
+  uint vertex_id vertex_index
+struct vs_out varyings
+  float4 position position
+  float4 color location(0)
+  float2 uv location(1)
+  flat float4 shape_a location(2)
+  flat float4 shape_b location(3)
+  flat float2 stroke_softness location(4)
+  flat uint kind location(5)
+struct ps_out fragment_output
+  float4 color target(0)
+function vertex vs_out vs_main(vs_in input)
+  block
+    var float2 corner = (construct:float2 (construct:float (&:uint (.vertex_id:uint input:vs_in) 1:uint)) (construct:float (>>:uint (.vertex_id:uint input:vs_in) 1:uint)))
+    var uint kind = (&:uint (.kind_corner:uint input:vs_in) 255:uint)
+    var float2 stroke_softness = (unpack_half2:float2 (.stroke_softness:uint input:vs_in))
+    var float stroke = (.x:float stroke_softness:float2)
+    var float softness = (.y:float stroke_softness:float2)
+    var float pad = (select:float (==:bool kind:uint KIND_MSDF:uint) 0.0:float (+:float 1.0:float softness:float))
+    var vs_out output
+    assign = (.uv:float2 output:vs_out) (construct:float2 0.5:float 0.5:float)
+    var float2 pixel
+    if (||:bool (==:bool kind:uint KIND_CAPSULE:uint) (==:bool kind:uint KIND_GLYPH:uint))
+      block
+        var float2 a = (.position:float2 input:vs_in)
+        var float2 b = (.xy:float2 (.extra:float4 input:vs_in))
+        var float radius = (*:float (.y:float (.size:float2 input:vs_in)) 0.5:float)
+        var float2 axis = (-:float2 b:float2 a:float2)
+        var float axis_length = (length:float axis:float2)
+        var float2 direction = (select:float2 (>:bool axis_length:float 0.0:float) (/:float2 axis:float2 axis_length:float) (construct:float2 1.0:float 0.0:float))
+        var float2 normal = (construct:float2 (neg:float (.y:float direction:float2)) (.x:float direction:float2))
+        var float reach = (+:float radius:float pad:float)
+        assign = pixel:float2 (+:float2 (+:float2 a:float2 (*:float2 direction:float2 (lerp:float (neg:float reach:float) (+:float axis_length:float reach:float) (.x:float corner:float2)))) (*:float2 normal:float2 (lerp:float (neg:float reach:float) reach:float (.y:float corner:float2))))
+        assign = (.shape_a:float4 output:vs_out) (construct:float4 a:float2 b:float2)
+        assign = (.shape_b:float4 output:vs_out) (construct:float4 radius:float 0.0:float 0.0:float 0.0:float)
+    else
+      if (==:bool kind:uint KIND_TRIANGLE:uint)
+        block
+          var float2 low = (-:float2 (min:float2 (.position:float2 input:vs_in) (min:float2 (.xy:float2 (.extra:float4 input:vs_in)) (.zw:float2 (.extra:float4 input:vs_in)))) pad:float)
+          var float2 high = (+:float2 (max:float2 (.position:float2 input:vs_in) (max:float2 (.xy:float2 (.extra:float4 input:vs_in)) (.zw:float2 (.extra:float4 input:vs_in)))) pad:float)
+          assign = pixel:float2 (lerp:float2 low:float2 high:float2 corner:float2)
+          assign = (.shape_a:float4 output:vs_out) (construct:float4 (.position:float2 input:vs_in) (.xy:float2 (.extra:float4 input:vs_in)))
+          assign = (.shape_b:float4 output:vs_out) (construct:float4 (.zw:float2 (.extra:float4 input:vs_in)) 0.0:float 0.0:float)
+      else
+        block
+          var float2 local = (*:float2 (-:float2 corner:float2 0.5:float) (+:float2 (.size:float2 input:vs_in) (*:float 2.0:float pad:float)))
+          var float s = (sin:float (.rotation:float input:vs_in))
+          var float c = (cos:float (.rotation:float input:vs_in))
+          assign = pixel:float2 (+:float2 (.position:float2 input:vs_in) (construct:float2 (-:float (*:float c:float (.x:float local:float2)) (*:float s:float (.y:float local:float2))) (+:float (*:float s:float (.x:float local:float2)) (*:float c:float (.y:float local:float2)))))
+          var float2 half_size = (*:float2 (.size:float2 input:vs_in) 0.5:float)
+          if (==:bool kind:uint KIND_CIRCLE:uint)
+            block
+              assign = (.shape_a:float4 output:vs_out) (construct:float4 (.position:float2 input:vs_in) 0.0:float 0.0:float)
+              assign = (.shape_b:float4 output:vs_out) (construct:float4 (.x:float half_size:float2) 0.0:float 0.0:float 0.0:float)
+          else
+            block
+              assign = (.shape_a:float4 output:vs_out) (construct:float4 (.position:float2 input:vs_in) c:float s:float)
+              var float corner_field = (.y:float (unpack_half2:float2 (.kind_corner:uint input:vs_in)))
+              assign = (.shape_b:float4 output:vs_out) (construct:float4 half_size:float2 (select:float (==:bool kind:uint KIND_RECT:uint) corner_field:float 0.0:float) (select:float (==:bool kind:uint KIND_MSDF:uint) corner_field:float 0.0:float))
+          if (||:bool (==:bool kind:uint KIND_SPRITE:uint) (==:bool kind:uint KIND_MSDF:uint))
+            block
+              var float2 t = (select:float2 (&&:bool (>:bool (.x:float (.size:float2 input:vs_in)) 0.0:float) (>:bool (.y:float (.size:float2 input:vs_in)) 0.0:float)) (+:float2 (/:float2 local:float2 (.size:float2 input:vs_in)) 0.5:float) (construct:float2 0.5:float 0.5:float))
+              assign = (.uv:float2 output:vs_out) (lerp:float2 (.xy:float2 (.extra:float4 input:vs_in)) (.zw:float2 (.extra:float4 input:vs_in)) t:float2)
+    assign = (.position:float4 output:vs_out) (construct:float4 (-:float (*:float (*:float (.x:float pixel:float2) (.x:float inverse_target_size:float2)) 2.0:float) 1.0:float) (-:float 1.0:float (*:float (*:float (.y:float pixel:float2) (.y:float inverse_target_size:float2)) 2.0:float)) 0.0:float 1.0:float)
+    assign = (.color:float4 output:vs_out) (.wzyx:float4 (.color_abgr:float4 input:vs_in))
+    assign = (.stroke_softness:float2 output:vs_out) (construct:float2 stroke:float softness:float)
+    assign = (.kind:uint output:vs_out) kind:uint
+    return output:vs_out
+function float distance_round_box(float2 p, float2 half_size, float r assigned)
+  block
+    assign = r:float (min:float r:float (min:float (.x:float half_size:float2) (.y:float half_size:float2)))
+    var float2 q = (+:float2 (-:float2 (abs:float2 p:float2) half_size:float2) r:float)
+    return (-:float (+:float (length:float (max:float2 q:float2 (construct:float2 0.0:float))) (min:float (max:float (.x:float q:float2) (.y:float q:float2)) 0.0:float)) r:float)
+function float distance_segment(float2 p, float2 a, float2 b)
+  block
+    var float2 pa = (-:float2 p:float2 a:float2)
+    var float2 ba = (-:float2 b:float2 a:float2)
+    var float length_sq = (dot:float ba:float2 ba:float2)
+    var float h = (select:float (>:bool length_sq:float 0.0:float) (saturate:float (/:float (dot:float pa:float2 ba:float2) length_sq:float)) 0.0:float)
+    return (length:float (-:float2 pa:float2 (*:float2 ba:float2 h:float)))
+function float distance_triangle(float2 p, float2 p0, float2 p1, float2 p2)
+  block
+    var float2 e0 = (-:float2 p1:float2 p0:float2)
+    var float2 e1 = (-:float2 p2:float2 p1:float2)
+    var float2 e2 = (-:float2 p0:float2 p2:float2)
+    var float2 v0 = (-:float2 p:float2 p0:float2)
+    var float2 v1 = (-:float2 p:float2 p1:float2)
+    var float2 v2 = (-:float2 p:float2 p2:float2)
+    var float2 q0 = (-:float2 v0:float2 (*:float2 e0:float2 (saturate:float (/:float (dot:float v0:float2 e0:float2) (max:float (dot:float e0:float2 e0:float2) 1e-12:float)))))
+    var float2 q1 = (-:float2 v1:float2 (*:float2 e1:float2 (saturate:float (/:float (dot:float v1:float2 e1:float2) (max:float (dot:float e1:float2 e1:float2) 1e-12:float)))))
+    var float2 q2 = (-:float2 v2:float2 (*:float2 e2:float2 (saturate:float (/:float (dot:float v2:float2 e2:float2) (max:float (dot:float e2:float2 e2:float2) 1e-12:float)))))
+    var float s = (select:float (>=:bool (-:float (*:float (.x:float e0:float2) (.y:float e2:float2)) (*:float (.y:float e0:float2) (.x:float e2:float2))) 0.0:float) 1.0:float (neg:float 1.0:float))
+    var float2 d0 = (construct:float2 (dot:float q0:float2 q0:float2) (*:float s:float (-:float (*:float (.x:float v0:float2) (.y:float e0:float2)) (*:float (.y:float v0:float2) (.x:float e0:float2)))))
+    var float2 d1 = (construct:float2 (dot:float q1:float2 q1:float2) (*:float s:float (-:float (*:float (.x:float v1:float2) (.y:float e1:float2)) (*:float (.y:float v1:float2) (.x:float e1:float2)))))
+    var float2 d2 = (construct:float2 (dot:float q2:float2 q2:float2) (*:float s:float (-:float (*:float (.x:float v2:float2) (.y:float e2:float2)) (*:float (.y:float v2:float2) (.x:float e2:float2)))))
+    var float2 d = (min:float2 (min:float2 d0:float2 d1:float2) d2:float2)
+    return (select:float (>:bool (.y:float d:float2) 0.0:float) (neg:float (sqrt:float (.x:float d:float2))) (sqrt:float (.x:float d:float2)))
+function fragment ps_out ps_main(vs_out input)
+  block
+    var ps_out output
+    if (==:bool (.kind:uint input:vs_out) KIND_MSDF:uint)
+      block
+        var float3 field = (.xyz:float3 (sample_level:float4 sprite_texture:texture2d sprite_sampler:sampler (.uv:float2 input:vs_out) 0.0:float))
+        var float median = (max:float (min:float (.x:float field:float3) (.y:float field:float3)) (min:float (max:float (.x:float field:float3) (.y:float field:float3)) (.z:float field:float3)))
+        var float glyph_alpha = (*:float (.w:float (.color:float4 input:vs_out)) (saturate:float (+:float (*:float (-:float median:float 0.5:float) (.w:float (.shape_b:float4 input:vs_out))) 0.5:float)))
+        assign = (.color:float4 output:ps_out) (construct:float4 (*:float3 (.xyz:float3 (.color:float4 input:vs_out)) glyph_alpha:float) glyph_alpha:float)
+        return output:ps_out
+    var float2 p = (.xy:float2 (.position:float4 input:vs_out))
+    var float d
+    if (==:bool (.kind:uint input:vs_out) KIND_CIRCLE:uint)
+      block
+        assign = d:float (-:float (length:float (-:float2 p:float2 (.xy:float2 (.shape_a:float4 input:vs_out)))) (.x:float (.shape_b:float4 input:vs_out)))
+    else
+      if (||:bool (==:bool (.kind:uint input:vs_out) KIND_CAPSULE:uint) (==:bool (.kind:uint input:vs_out) KIND_GLYPH:uint))
+        block
+          assign = d:float (-:float (call:float distance_segment p:float2 (.xy:float2 (.shape_a:float4 input:vs_out)) (.zw:float2 (.shape_a:float4 input:vs_out))) (.x:float (.shape_b:float4 input:vs_out)))
+      else
+        if (==:bool (.kind:uint input:vs_out) KIND_TRIANGLE:uint)
+          block
+            assign = d:float (call:float distance_triangle p:float2 (.xy:float2 (.shape_a:float4 input:vs_out)) (.zw:float2 (.shape_a:float4 input:vs_out)) (.xy:float2 (.shape_b:float4 input:vs_out)))
+        else
+          block
+            var float2 offset = (-:float2 p:float2 (.xy:float2 (.shape_a:float4 input:vs_out)))
+            var float c = (.z:float (.shape_a:float4 input:vs_out))
+            var float s = (.w:float (.shape_a:float4 input:vs_out))
+            var float2 local = (construct:float2 (+:float (*:float c:float (.x:float offset:float2)) (*:float s:float (.y:float offset:float2))) (-:float (*:float c:float (.y:float offset:float2)) (*:float s:float (.x:float offset:float2))))
+            assign = d:float (call:float distance_round_box local:float2 (.xy:float2 (.shape_b:float4 input:vs_out)) (.z:float (.shape_b:float4 input:vs_out)))
+    var float stroke = (.x:float (.stroke_softness:float2 input:vs_out))
+    if (>:bool stroke:float 0.0:float)
+      assign = d:float (-:float (abs:float (+:float d:float (*:float stroke:float 0.5:float))) (*:float stroke:float 0.5:float))
+    var float coverage = (saturate:float (-:float 0.5:float (/:float d:float (+:float 1.0:float (.y:float (.stroke_softness:float2 input:vs_out))))))
+    var float4 color = (.color:float4 input:vs_out)
+    var float alpha = (*:float (.w:float color:float4) coverage:float)
+    if (==:bool (.kind:uint input:vs_out) KIND_SPRITE:uint)
+      block
+        var float4 texel = (sample_level:float4 sprite_texture:texture2d sprite_sampler:sampler (.uv:float2 input:vs_out) 0.0:float)
+        assign = (.color:float4 output:ps_out) (construct:float4 (*:float3 (*:float3 (.xyz:float3 color:float4) (.xyz:float3 texel:float4)) alpha:float) (*:float (.w:float texel:float4) alpha:float))
+        return output:ps_out
+    assign = (.color:float4 output:ps_out) (construct:float4 (*:float3 (.xyz:float3 color:float4) alpha:float) alpha:float)
+    return output:ps_out

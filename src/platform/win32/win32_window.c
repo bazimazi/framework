@@ -139,6 +139,7 @@ static struct {
     XInputGetState_fn xinput_get_state;
     bmf_gamepad gamepads[BMF_GAMEPAD_MAX];
     i64 gamepad_next_probe_ns[BMF_GAMEPAD_MAX];
+    char failure[128];                 // why the last bmf_platform_window_open failed
 } win32_window;
 
 static void win32_push_simple(bmf_event_type type) {
@@ -395,6 +396,7 @@ b32 bmf_platform_window_open(const bmf_window_desc* desc) {
     SetProcessDpiAwarenessContext(WIN32_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     EnableMouseInPointer(0);   // mouse stays on WM_MOUSE*/Raw Input; WM_POINTER* is touch and pen only
     HINSTANCE instance = (HINSTANCE)GetModuleHandleW(0);
+    win32_window.failure[0] = 0;
     if (!win32_window.class_registered) {
         WNDCLASSEXW window_class;
         bmf_memset(&window_class, 0, sizeof window_class);
@@ -404,7 +406,10 @@ b32 bmf_platform_window_open(const bmf_window_desc* desc) {
         window_class.hInstance = instance;
         window_class.hCursor = LoadCursorW(0, WIN32_IDC_ARROW);
         window_class.lpszClassName = WIN32_WINDOW_CLASS;
-        if (!RegisterClassExW(&window_class)) return 0;
+        if (!RegisterClassExW(&window_class)) {
+            bmf_fmt_buf(win32_window.failure, (i32)sizeof win32_window.failure, "RegisterClassExW failed (error %u)", GetLastError());
+            return 0;
+        }
         win32_window.class_registered = 1;
     }
     WCHAR title[256];
@@ -418,7 +423,10 @@ b32 bmf_platform_window_open(const bmf_window_desc* desc) {
     win32_window.fullscreen = 0;
     HWND hwnd = CreateWindowExW(ex_style, WIN32_WINDOW_CLASS, title, style, WIN32_CW_USEDEFAULT, WIN32_CW_USEDEFAULT,
                                 WIN32_CW_USEDEFAULT, WIN32_CW_USEDEFAULT, 0, 0, instance, 0);
-    if (!hwnd) return 0;
+    if (!hwnd) {
+        bmf_fmt_buf(win32_window.failure, (i32)sizeof win32_window.failure, "CreateWindowExW failed (error %u)", GetLastError());
+        return 0;
+    }
     win32_window.hwnd = hwnd;
     // Size the client area in logical pixels for the monitor the window landed on.
     u32 dpi = GetDpiForWindow(hwnd);
@@ -466,6 +474,10 @@ bmf_window_size bmf_platform_window_size(void) {
 void* bmf_platform_window_native(void) {
     return win32_window.hwnd;
 }
+
+const char* bmf_platform_window_system(void) { return win32_window.hwnd ? "win32" : "none"; }
+
+const char* bmf_platform_window_failure(void) { return win32_window.failure; }
 
 b32 bmf_platform_window_is_fullscreen(void) {
     return win32_window.fullscreen;

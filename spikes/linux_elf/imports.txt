@@ -1,0 +1,13 @@
+# Spike 3-20 (throwaway): the only libc symbols the Linux runtime may reference.
+# <soname> <version> <symbol>. build.sh turns this into stub .so files (own code, R1).
+# Link order of the stubs = DT_NEEDED order.
+libpthread.so.0 GLIBC_2.2.5 pthread_create
+libpthread.so.0 GLIBC_2.2.5 pthread_join
+libpthread.so.0 GLIBC_2.2.5 pthread_attr_init
+libpthread.so.0 GLIBC_2.2.5 pthread_attr_setstacksize
+libpthread.so.0 GLIBC_2.2.5 pthread_attr_destroy
+libdl.so.2 GLIBC_2.2.5 dlopen
+libdl.so.2 GLIBC_2.2.5 dlsym
+libdl.so.2 GLIBC_2.2.5 dlerror
+# Only the fallback (question 9) references this one.
+libc.so.6 GLIBC_2.2.5 __libc_start_main

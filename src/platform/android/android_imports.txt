@@ -1,0 +1,24 @@
+# android_imports.txt: every bionic symbol the Android runtime may reference (D-02 and D-03 as
+# amended by A-16 and A-17: no NDK; the system C library as the loader and thread interface only,
+# plus the Android system libraries the platform layer calls). build.c turns each line into a link
+# stub (src/platform/README.md "Android link stubs"): a C file with `void <symbol>(void) {}` per
+# symbol, linked by ld.lld with -shared -soname into out/gen/android-arm64/stubs/<soname>. No
+# library code is linked in: at run time bionic's linker64 binds the references to the phone's
+# libraries. After each link build.c checks that the binary references nothing else (the link
+# itself fails on a stray symbol: -z defs for the library, the default for the executable).
+#
+# Format: <soname> <binaries> [<symbol> ...]; <binaries> is `apk+exe` (the APK's libbmf.so and the
+# headless runner `game`) or `apk` (libbmf.so only). The order of the lines is the DT_NEEDED order.
+# No symbol versions (spike 3-30, docs/spikes/android-apk.md): bionic binds an unversioned reference
+# to the library's default version. On bionic dlopen/dlsym/dlerror are libdl.so's and pthread_* libc.so's.
+# A symbol written `apk:<symbol>` on an `apk+exe` line is the APK's only (the runner must not import
+# it): libc's sigaction, through which the APK installs its crash handlers so ART's libsigchain
+# interposes it (D-03 as amended 2026-12-06, task 3-32c; the runner and Linux use the raw
+# rt_sigaction). android_check also requires libbmf.so to import it (ANDROID_APK_REQUIRED_IMPORTS).
+libc.so apk+exe pthread_create pthread_join pthread_attr_init pthread_attr_setstacksize pthread_attr_destroy apk:sigaction
+libdl.so apk+exe dlopen dlsym dlerror
+# The APK's NativeActivity library only: logcat (3-31), and the activity, its window, input queue,
+# looper and assets (task 3-32a), input events, the configuration's density and the UI looper (3-32b);
+# src/platform/android/android_api.h declares them.
+liblog.so apk __android_log_write
+libandroid.so apk ANativeActivity_finish ANativeActivity_setWindowFlags ANativeWindow_getWidth ANativeWindow_getHeight ANativeWindow_acquire ANativeWindow_release ANativeWindow_lock ANativeWindow_unlockAndPost AAssetManager_open AAsset_getBuffer AAsset_getLength64 AAsset_isAllocated AAsset_close ALooper_prepare AInputQueue_attachLooper AInputQueue_detachLooper AInputQueue_getEvent AInputQueue_preDispatchEvent AInputQueue_finishEvent AInputEvent_getType AInputEvent_getSource AInputEvent_getDeviceId AKeyEvent_getAction AKeyEvent_getKeyCode AKeyEvent_getRepeatCount AMotionEvent_getAction AMotionEvent_getPointerCount AMotionEvent_getPointerId AMotionEvent_getToolType AMotionEvent_getX AMotionEvent_getY AMotionEvent_getPressure AMotionEvent_getAxisValue AConfiguration_new AConfiguration_delete AConfiguration_fromAssetManager AConfiguration_getDensity ALooper_forThread ALooper_addFd ALooper_removeFd

@@ -42,7 +42,11 @@ static void broad_test_scene(bmf_phys_world* w, i32 bodies, u32 seed, f32 spread
         bmf_phys_body_desc bd = bmf_phys_body_desc_default();
         u32 kind = decode_test_next(&rng) % 10;
         bd.type = kind < 6 ? BMF_PHYS_BODY_DYNAMIC : kind < 8 ? BMF_PHYS_BODY_STATIC : BMF_PHYS_BODY_KINEMATIC;
-        bd.position = bmf_v2_make(broad_test_float(&rng, -spread, spread), broad_test_float(&rng, -spread, spread));
+        // Drawn one at a time in win64's order, the last argument first (lint.arg_order: clang
+        // evaluates arguments right to left on win64, left to right on Linux and wasm).
+        f32 position_y = broad_test_float(&rng, -spread, spread);
+        f32 position_x = broad_test_float(&rng, -spread, spread);
+        bd.position = bmf_v2_make(position_x, position_y);
         bd.angle = broad_test_float(&rng, -3.0f, 3.0f);
         bmf_handle h = bmf_phys_body_create(w, &bd);
         if (!h) return;
@@ -50,7 +54,9 @@ static void broad_test_scene(bmf_phys_world* w, i32 bodies, u32 seed, f32 spread
         for (i32 s = 0; s < shapes; s++) {
             bmf_phys_shape_desc sd = bmf_phys_shape_desc_default();
             f32 size = decode_test_next(&rng) % 8 == 0 ? broad_test_float(&rng, 1.0f, 4.0f) : broad_test_float(&rng, 0.05f, 0.6f);
-            bmf_v2 offset = bmf_v2_make(broad_test_float(&rng, -0.5f, 0.5f), broad_test_float(&rng, -0.5f, 0.5f));
+            f32 offset_y = broad_test_float(&rng, -0.5f, 0.5f);   // win64's order, as above
+            f32 offset_x = broad_test_float(&rng, -0.5f, 0.5f);
+            bmf_v2 offset = bmf_v2_make(offset_x, offset_y);
             u32 shape_kind = decode_test_next(&rng) % 4;
             if (bd.type == BMF_PHYS_BODY_STATIC && decode_test_next(&rng) % 6 == 0) {
                 f32 length = broad_test_float(&rng, 2.0f, 40.0f);   // long ground pieces: often "large"
@@ -207,6 +213,7 @@ static void test_phys_broad_circles_2k(bmf_test* t) {
     bmf_test_note(t, note);
 }
 
+#if BMF_ARCH_X64   // the AVX2 twins exist on x86_64 only (the tests below note a skip elsewhere)
 // ---------------------------------------------------------------- physics.broad.avx2_twin (task 2-50)
 // phys_broad_cell_pairs_avx2 against phys_broad_cell_pairs (D-37 rule 7): on the same keys, fat
 // boxes and active flags both give the same pair count and the same pairs in the same order.
@@ -280,6 +287,8 @@ static b32 broad_twin_compare(const bmf_phys_world* w, const u64* keys, i64 key_
     *pair_count = n0;
     return same;
 }
+
+#endif
 
 static void test_phys_broad_avx2_twin(bmf_test* t) {
 #if BMF_ARCH_X64
@@ -391,6 +400,7 @@ static void test_phys_broad_avx2_twin(bmf_test* t) {
 #endif
 }
 
+#if BMF_ARCH_X64
 // ---------------------------------------------------------------- physics.broad.avx2_simulation (task 2-50)
 // A falling pile (circles, boxes, capsules; static walls taking the large-shape path; sleeping)
 // stepped 240 ticks with each path: the world's bytes hash the same after every tick.
@@ -428,7 +438,11 @@ static u64 broad_sim_run(void) {
         bmf_phys_shape_desc sd = bmf_phys_shape_desc_default();
         u32 kind = decode_test_next(&rng) % 3;
         if (kind == 0) sd.geometry = bmf_phys_geometry_circle(bmf_v2_make(0.0f, 0.0f), broad_test_float(&rng, 0.15f, 0.33f));
-        else if (kind == 1) sd.geometry = bmf_phys_geometry_polygon(bmf_phys_polygon_make_offset_box(broad_test_float(&rng, 0.15f, 0.32f), broad_test_float(&rng, 0.15f, 0.32f), bmf_v2_make(0.0f, 0.0f), 0.0f));
+        else if (kind == 1) {
+            f32 half_height = broad_test_float(&rng, 0.15f, 0.32f);   // win64's order, the last argument first
+            f32 half_width = broad_test_float(&rng, 0.15f, 0.32f);
+            sd.geometry = bmf_phys_geometry_polygon(bmf_phys_polygon_make_offset_box(half_width, half_height, bmf_v2_make(0.0f, 0.0f), 0.0f));
+        }
         else sd.geometry = bmf_phys_geometry_capsule(bmf_v2_make(-0.15f, 0.0f), bmf_v2_make(0.15f, 0.0f), 0.15f);
         bmf_phys_shape_create(w, body, &sd);
     }
@@ -439,6 +453,8 @@ static u64 broad_sim_run(void) {
     }
     return chain;
 }
+
+#endif
 
 static void test_phys_broad_avx2_simulation(bmf_test* t) {
 #if BMF_ARCH_X64

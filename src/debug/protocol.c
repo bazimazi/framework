@@ -746,13 +746,13 @@ static bmf_protocol_error protocol_cmd_audio(const bmf_str* args, i32 count, bmf
         if (count != 3 || !bmf_str_eq_cstr(args[0], "export")) return BMF_PROTOCOL_BAD_ARGS;
         return protocol_audio_export(args, w, detail, detail_capacity);
     }
-    static const char* const modes[] = { "closed", "null", "low_latency", "shared", "web" };
+    static const char* const modes[] = { "closed", "null", "low_latency", "shared", "web", "pipewire", "alsa", "aaudio" };
     bmf_audio_stats a = bmf_platform_audio_stats();
     // The mixer's counters belong to the open stream (reset when one opens): none while closed.
     static const bmf_mixer_stats closed_mixer;
     const bmf_mixer_stats* m = a.mode == BMF_AUDIO_MODE_CLOSED ? &closed_mixer : &bmf_core_audio_mixer()->stats;
     bmf_core_stats c = bmf_core_get_stats();
-    bmf_json_key(w, "mode"); bmf_json_string(w, (u32)a.mode < 5 ? modes[a.mode] : "unknown");
+    bmf_json_key(w, "mode"); bmf_json_string(w, (u32)a.mode < (u32)(sizeof modes / sizeof modes[0]) ? modes[a.mode] : "unknown");
     bmf_json_key(w, "device_rate"); bmf_json_i64(w, a.device_rate);
     bmf_json_key(w, "device_channels"); bmf_json_i64(w, a.device_channels);
     bmf_json_key(w, "period_frames"); bmf_json_i64(w, a.period_frames);

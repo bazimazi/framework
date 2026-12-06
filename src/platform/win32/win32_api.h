@@ -15,7 +15,8 @@
 // - Layouts, slots, constants and GUIDs were compared with the Windows SDK 10.0.26100 headers when
 //   added (see docs/progress.md, 1A-10); tests/test_vtable_slots.c (1A-14) keeps checking them.
 // - DLLs: kernel32 (linked), user32/ole32/avrt/synchronization (linked by the tasks that first call
-//   them), d3d11/dxgi/xinput1_4/d3dcompiler_47 (loaded at runtime with LoadLibraryW: a --no-gpu run
+//   them), d3d11/dxgi/xinput1_4/d3dcompiler_47 and, in debug and --agent builds, vulkan-1 (the Vulkan
+//   test backend, A-15; declared in src/gpu/vulkan/vk_api.h) (loaded at runtime with LoadLibraryW: a --no-gpu run
 //   must start where they are missing, and d3dcompiler_47 is build-time only).
 #ifndef BMF_WIN32_API_H
 #define BMF_WIN32_API_H
@@ -944,6 +945,7 @@ WIN32_IMPORT u32    GetModuleFileNameW(HMODULE mod, WCHAR* out, u32 cap);       
 WIN32_IMPORT u32    SearchPathW(const WCHAR* path, const WCHAR* name, const WCHAR* ext, u32 cap,
                                 WCHAR* out, WCHAR** file_part);                                 // SearchPathW
 WIN32_IMPORT u32    GetEnvironmentVariableW(const WCHAR* name, WCHAR* out, u32 cap);            // GetEnvironmentVariableW
+WIN32_IMPORT i32    SetEnvironmentVariableW(const WCHAR* name, const WCHAR* value);             // SetEnvironmentVariableW (tests: VK_DRIVER_FILES)
 WIN32_IMPORT i32    MultiByteToWideChar(u32 cp, u32 flags, const char* s, i32 n, WCHAR* out, i32 cap);  // MultiByteToWideChar
 WIN32_IMPORT i32    WideCharToMultiByte(u32 cp, u32 flags, const WCHAR* s, i32 n, char* out, i32 cap,
                                         const char* default_char, i32* used_default);           // WideCharToMultiByte

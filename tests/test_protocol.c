@@ -507,6 +507,17 @@ static void test_protocol_audio(bmf_test* t) {
 }
 
 // ---------------------------------------------------------------- protocol.process
+#if BMF_OS_LINUX || BMF_OS_ANDROID
+// Linux (task 3-22b): the runner itself (/proc/self/exe) as `--game-child GAME <flags>`, the flags
+// split as test_linux_split does; 256 + the signal when a signal ended the child.
+static u32 test_spawn_game(const char* game_name, const char* flags, const char* script, i32 script_length, char* out, i32 capacity) {
+    static char words[4096];
+    const char* argv[64] = { "/proc/self/exe", "--game-child", game_name };
+    i32 count = 3 + test_linux_split(flags, words, (i32)sizeof words, argv + 3, 60);
+    argv[count] = 0;
+    return test_linux_spawn(argv, script, script_length, out, capacity);
+}
+#endif
 #if BMF_OS_WINDOWS
 // Runs this test exe as `--game-child GAME <flags>` with `script` on stdin; collects stdout
 // (and stderr) into out[0..capacity) and returns the exit code (0xFFFFFFFF if it did not start).
@@ -563,13 +574,15 @@ static u32 test_spawn_game(const char* game_name, const char* flags, const char*
     return code;
 }
 
+#endif
+#if BMF_OS_WINDOWS || BMF_OS_LINUX || BMF_OS_ANDROID
 static u32 protocol_test_spawn(const char* flags, const char* script, i32 script_length, char* out, i32 capacity) {
     return test_spawn_game("protocol", flags, script, script_length, out, capacity);
 }
 #endif
 
 static void test_protocol_process(bmf_test* t) {
-#if BMF_OS_WINDOWS
+#if BMF_OS_WINDOWS || BMF_OS_LINUX || BMF_OS_ANDROID
     static char script[8192];
     static char out[16384];
     // A scripted session: responses in order, watch events before their step's response, a line
@@ -580,7 +593,7 @@ static void test_protocol_process(bmf_test* t) {
     length += bmf_fmt_buf(script + length, (i32)sizeof script - length, "bogus\n# a comment\n\nquit\nstep 1\n");
     u32 code = protocol_test_spawn("--headless --control --no-gpu", script, length, out, (i32)sizeof out);
     const char* expected =
-        "{\"event\":\"start\",\"game\":\"protocol_test\",\"tick_rate\":60,\"seed\":0,\"mode\":\"headless\",\"gpu\":\"null\",\"assets\":0,\"link\":\"static\"}\n"
+        "{\"event\":\"start\",\"game\":\"protocol_test\",\"tick_rate\":60,\"seed\":0,\"mode\":\"headless\",\"gpu\":\"null\",\"software\":0,\"assets\":0,\"link\":\"static\"}\n"
         "{\"ok\":1,\"bmf\":1,\"game\":\"protocol_test\",\"tick_rate\":60}\n"
         "{\"ok\":1,\"tick\":3}\n"
         "{\"ok\":1}\n"
@@ -617,6 +630,52 @@ static void test_protocol_process(bmf_test* t) {
 #endif
 }
 
+// ---------------------------------------------------------------- protocol.gpu_flag (task 3-10)
+// `--gpu NAME` picks the backend, the start line names it ("gpu", "software"), and an explicit
+// backend that is not compiled in (or cannot start) stops the run at start with
+// gpu_backend_unavailable instead of falling back to the null backend.
+static void protocol_test_gpu_run(bmf_test* t, const char* flags, const char* expected, b32 fails, i32 line) {
+    static char out[16384];
+    char message[17000];
+    u32 code = protocol_test_spawn(flags, "quit\n", 5, out, (i32)sizeof out);
+    b32 found = bmf_str_find(bmf_str_from_cstr(out), bmf_str_from_cstr(expected), 0) >= 0;
+    bmf_fmt_buf(message, (i32)sizeof message, "%s: expected %s'%s'; exit %u, output:\n%s", flags, fails ? "exit 1 and " : "", expected, code, out);
+    b32 error_line = bmf_str_find(bmf_str_from_cstr(out), bmf_str_from_cstr("{\"event\":\"error\",\"error\":\"gpu_backend_unavailable\""), 0) >= 0;
+    bmf_check(t, found && (fails ? code == 1 && error_line : code == 0),
+              __FILE__, line, message);
+}
+
+static void test_protocol_gpu_flag(bmf_test* t) {
+#if BMF_OS_WINDOWS || BMF_OS_LINUX || BMF_OS_ANDROID
+    protocol_test_gpu_run(t, "--headless --control --gpu null", "\"gpu\":\"null\",\"software\":0,", 0, __LINE__);
+    protocol_test_gpu_run(t, "--headless --control --gpu webgpu", "\"detail\":\"--gpu webgpu: WebGPU exists in web builds only\"", 1, __LINE__);
+#if BMF_OS_WINDOWS
+    protocol_test_gpu_run(t, "--headless --control --gpu d3d11", "\"gpu\":\"d3d11\",\"software\":1,", 0, __LINE__);   // WARP
+#else
+    protocol_test_gpu_run(t, "--headless --control --gpu d3d11", "\"detail\":\"--gpu d3d11: D3D11 exists in Windows builds only\"", 1, __LINE__);
+#endif
+    // Vulkan (A-15: in this debug runner; Linux: every build, task 3-27): the start line names it
+    // when this machine can start it (what an in-process init gets), else the run stops with the
+    // same reason.
+    bmf_gpu_desc desc;
+    bmf_memset(&desc, 0, sizeof desc);
+    desc.backend = BMF_GPU_BACKEND_VULKAN;
+    desc.software = 1;
+    char expected[600];
+    b32 vulkan = bmf_gpu_init(&desc) == BMF_OK;
+    if (vulkan) {
+        bmf_fmt_buf(expected, (i32)sizeof expected, "\"gpu\":\"vulkan\",\"software\":%i,", bmf_gpu_adapter_software() ? 1 : 0);
+        bmf_test_note(t, bmf_gpu_adapter_name());
+        bmf_gpu_shutdown();
+    } else {
+        bmf_fmt_buf(expected, (i32)sizeof expected, "\"detail\":\"--gpu vulkan: %s\"", bmf_gpu_unavailable_reason());
+        bmf_test_note(t, bmf_gpu_unavailable_reason());
+    }
+    protocol_test_gpu_run(t, "--headless --control --gpu vulkan", expected, !vulkan, __LINE__);
+#endif
+}
+
+#if BMF_OS_WINDOWS   // D3D11
 // ---------------------------------------------------------------- protocol.hardware_gpu (task 2-06)
 // `--headless --hardware-gpu` runs on the device a hardware request gets (WARP where the machine
 // has no hardware adapter); plain `--headless` on WARP. The adapter comes from `profile`'s report.
@@ -636,6 +695,7 @@ static void test_protocol_hardware_gpu(bmf_test* t) {
     bmf_test_note(t, expected);
 #endif
 }
+#endif
 
 // ---------------------------------------------------------------- protocol.present (task 2-01)
 // A game with a presentation block: the present callback runs once after init (2-05: zeroed block,

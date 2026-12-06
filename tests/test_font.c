@@ -358,6 +358,7 @@ static void test_draw2d_text_font(bmf_test* t) {
 // draw2d.msdf.
 enum { FONT_TEST_SHEET_W = 512, FONT_TEST_SHEET_H = 288 };
 
+#if BMF_OS_WINDOWS   // D3D11
 static void test_draw2d_d3d11_text_font(bmf_test* t) {
     enum { W = FONT_TEST_SHEET_W, H = FONT_TEST_SHEET_H, MAX_BOXES = 16 };
     bmf_bake_result result;
@@ -509,6 +510,7 @@ static void test_draw2d_d3d11_text_font(bmf_test* t) {
     bmf_draw2d_shutdown();
     bmf_gpu_shutdown();
 }
+#endif
 
 // ---------------------------------------------------------------- draw2d.bench_text_font
 // Submit + sort + upload + batch of 1000 characters (10 lines of 100) with the fixture font on the

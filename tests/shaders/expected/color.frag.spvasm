@@ -1,0 +1,60 @@
+; Expected SPIR-V of tests/shaders/color.bsl, fragment stage (task 3-04a, shader.spirv_module).
+; Written by hand from the source and the mapping in tools/shader/shader_spirv.c; every
+; instruction is explained after its ';'. Header words checked separately (bound 32).
+OpCapability Shader                                   ; graphics shaders
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %1 "main" %2 %6 %7              ; every Input and Output variable of the stage
+OpExecutionMode %1 OriginUpperLeft                    ; FragCoord's origin is the upper left (SV_Position's; Vulkan requires it)
+OpName %2 "input.position"                            ; vs_out.position read in the fragment stage
+OpName %6 "input.color"                               ; the varying at location 0
+OpName %7 "output.color"                              ; ps_out.color : target(0)
+OpName %9 "ps_out"
+OpMemberName %9 0 "color"
+OpName %10 "vs_out"
+OpMemberName %10 0 "position"
+OpMemberName %10 1 "color"
+OpName %12 "ps_main"
+OpName %13 "input"
+OpName %15 "output"
+OpName %1 "main"
+OpDecorate %2 BuiltIn FragCoord                       ; position = the pixel center in target pixels, y down
+OpDecorate %6 Location 0                              ; matches the vertex stage's output location 0
+OpDecorate %7 Location 0                              ; target(0) = color attachment 0
+%3 = OpTypeFloat 32
+%4 = OpTypeVector %3 4                                ; float4
+%5 = OpTypePointer Input %4
+%2 = OpVariable %5 Input                              ; FragCoord
+%6 = OpVariable %5 Input                              ; input.color
+%8 = OpTypePointer Output %4
+%7 = OpVariable %8 Output                             ; output.color
+%9 = OpTypeStruct %4                                  ; ps_out { float4 color; }
+%10 = OpTypeStruct %4 %4                              ; vs_out { float4 position; float4 color; }
+%11 = OpTypeFunction %9 %10                           ; ps_out (vs_out)
+%16 = OpTypePointer Function %9
+%17 = OpConstantNull %9                               ; zero ps_out
+%18 = OpTypeInt 32 1                                  ; int (access chain indices)
+%19 = OpConstant %18 0                                ; member 0
+%20 = OpTypePointer Function %4
+%24 = OpTypeVoid
+%25 = OpTypeFunction %24                              ; void main()
+%12 = OpFunction %9 None %11                          ; ps_out ps_main(vs_out input)
+%13 = OpFunctionParameter %10
+%14 = OpLabel
+%15 = OpVariable %16 Function                         ; ps_out output
+OpStore %15 %17                                       ; `ps_out output;` = zero
+%21 = OpAccessChain %20 %15 %19                       ; &output.color
+%22 = OpCompositeExtract %4 %13 1                     ; input.color
+OpStore %21 %22                                       ; output.color = input.color
+%23 = OpLoad %9 %15
+OpReturnValue %23                                     ; return output
+OpFunctionEnd
+%1 = OpFunction %24 None %25                          ; void main()
+%26 = OpLabel
+%27 = OpLoad %4 %2                                    ; FragCoord ...
+%28 = OpLoad %4 %6                                    ; ... and the varying ...
+%29 = OpCompositeConstruct %10 %27 %28                ; ... into a vs_out
+%30 = OpFunctionCall %9 %12 %29                       ; ps_main(input)
+%31 = OpCompositeExtract %4 %30 0                     ; result.color ...
+OpStore %7 %31                                        ; ... to color attachment 0
+OpReturn
+OpFunctionEnd

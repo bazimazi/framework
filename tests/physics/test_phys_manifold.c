@@ -268,12 +268,19 @@ static void test_phys_distance_gjk(bmf_test* t) {
         for (i32 s = 0; s < 2; s++) {
             bmf_v2 points[8];
             i32 n = bmf_rng_range_i32(&rng, 3, 8);
-            for (i32 i = 0; i < n; i++) points[i] = bmf_v2_make(bmf_rng_f32(&rng) * 2.0f - 1.0f, bmf_rng_f32(&rng) * 2.0f - 1.0f);
+            for (i32 i = 0; i < n; i++) {
+                f32 y = bmf_rng_f32(&rng) * 2.0f - 1.0f;   // y first, as win64 always drew (3-22c)
+                f32 x = bmf_rng_f32(&rng) * 2.0f - 1.0f;
+                points[i] = bmf_v2_make(x, y);
+            }
             bmf_phys_hull hull = bmf_phys_hull_compute(points, n);
             if (hull.count == 0) { s--; continue; }
             shapes[s].type = BMF_PHYS_SHAPE_POLYGON;
             shapes[s].polygon = bmf_phys_polygon_make(&hull, 0.0f);
-            transforms[s] = phys_test_at(bmf_rng_f32(&rng) * 6.0f - 3.0f, bmf_rng_f32(&rng) * 6.0f - 3.0f, bmf_rng_f32(&rng) * 6.2831853f);
+            f32 angle = bmf_rng_f32(&rng) * 6.2831853f;   // angle, y, x: win64's order (3-22c)
+            f32 y = bmf_rng_f32(&rng) * 6.0f - 3.0f;
+            f32 x = bmf_rng_f32(&rng) * 6.0f - 3.0f;
+            transforms[s] = phys_test_at(x, y, angle);
         }
         bmf_phys_proxy pa = bmf_phys_proxy_make(&shapes[0]), pb = bmf_phys_proxy_make(&shapes[1]);
         bmf_phys_distance_result d = bmf_phys_distance(&pa, transforms[0], &pb, transforms[1], 0);
@@ -366,17 +373,32 @@ static void test_phys_shape_cast(bmf_test* t) {
 // Random pairs of circles, capsules, polygons (sharp or rounded) and segments, checked against
 // GJK: no missed contact (overlapping or closer than the speculative distance gives points), the
 // deepest point's separation equals the rounded distance when the shapes are apart, and the
-// normal agrees with GJK's.
-static bmf_phys_geometry phys_test_random_shape(bmf_rng* rng, b32 allow_segment) {
+// normal is GJK's or the reference face physics2d.h's tie rule allows (see the loop).
+// The random numbers are drawn one statement at a time, in a fixed order (task 3-22b): C leaves
+// the order of argument evaluation open, and clang evaluates right to left for the Windows ABI
+// but left to right for Linux and wasm, so draws inside one argument list made different shapes
+// on each target. The test runs both orders on every target (task 3-22c): `last_first` is the
+// order the Windows runner always used (last argument first: the pairs this test was written and
+// tuned with), the other is the one Linux and wasm used before 3-22b (it holds round 8025 of seed
+// 0x1B02/9, the tie-rule case in the loop below).
+static bmf_phys_geometry phys_test_random_shape(bmf_rng* rng, b32 allow_segment, b32 last_first) {
     for (;;) {
         i32 kind = bmf_rng_range_i32(rng, 0, allow_segment ? 3 : 2);
         f32 radius = bmf_rng_f32(rng) < 0.5f ? 0.0f : 0.05f + 0.3f * bmf_rng_f32(rng);
-        if (kind == 0) return phys_test_circle(bmf_rng_f32(rng) * 0.4f - 0.2f, bmf_rng_f32(rng) * 0.4f - 0.2f, 0.1f + 0.5f * bmf_rng_f32(rng));
-        if (kind == 1) return phys_test_capsule(-0.2f - bmf_rng_f32(rng), bmf_rng_f32(rng) * 0.4f - 0.2f, 0.2f + bmf_rng_f32(rng), bmf_rng_f32(rng) * 0.4f - 0.2f, 0.05f + 0.4f * bmf_rng_f32(rng));
-        if (kind == 3) return phys_test_segment(-1.0f - bmf_rng_f32(rng), bmf_rng_f32(rng) - 0.5f, 1.0f + bmf_rng_f32(rng), bmf_rng_f32(rng) - 0.5f);
+        f32 v[5];   // the shape's numbers in argument order, drawn last first or first first
+        i32 count = kind == 0 ? 3 : kind == 1 ? 5 : kind == 3 ? 4 : 0;
+        for (i32 k = 0; k < count; k++) v[last_first ? count - 1 - k : k] = bmf_rng_f32(rng);
+        if (kind == 0) return phys_test_circle(v[0] * 0.4f - 0.2f, v[1] * 0.4f - 0.2f, 0.1f + 0.5f * v[2]);
+        if (kind == 1) return phys_test_capsule(-0.2f - v[0], v[1] * 0.4f - 0.2f, 0.2f + v[2], v[3] * 0.4f - 0.2f, 0.05f + 0.4f * v[4]);
+        if (kind == 3) return phys_test_segment(-1.0f - v[0], v[1] - 0.5f, 1.0f + v[2], v[3] - 0.5f);
         bmf_v2 points[8];
         i32 n = bmf_rng_range_i32(rng, 3, 8);
-        for (i32 i = 0; i < n; i++) points[i] = bmf_v2_make(bmf_rng_f32(rng) * 2.0f - 1.0f, bmf_rng_f32(rng) * 2.0f - 1.0f);
+        for (i32 i = 0; i < n; i++) {
+            f32 first = bmf_rng_f32(rng);
+            f32 second = bmf_rng_f32(rng);
+            f32 x = last_first ? second : first, y = last_first ? first : second;
+            points[i] = bmf_v2_make(x * 2.0f - 1.0f, y * 2.0f - 1.0f);
+        }
         bmf_phys_hull hull = bmf_phys_hull_compute(points, n);
         if (hull.count == 0) continue;
         bmf_phys_geometry g = { 0 };
@@ -386,49 +408,86 @@ static bmf_phys_geometry phys_test_random_shape(bmf_rng* rng, b32 allow_segment)
     }
 }
 
+// The rounded gap between the two proxies along unit axis n (from A to B): min over B of n.b minus
+// max over A of n.a, minus both radii. Never more than their distance (it is a projection of it).
+static f32 phys_test_axis_gap(const bmf_phys_proxy* pa, bmf_phys_transform xa, const bmf_phys_proxy* pb, bmf_phys_transform xb, bmf_v2 n) {
+    f32 a_max = -BMF_F32_MAX, b_min = BMF_F32_MAX;
+    for (i32 i = 0; i < pa->count; i++) a_max = bmf_fmaxf(a_max, bmf_v2_dot(n, bmf_phys_transform_point(xa, pa->points[i])));
+    for (i32 i = 0; i < pb->count; i++) b_min = bmf_fminf(b_min, bmf_v2_dot(n, bmf_phys_transform_point(xb, pb->points[i])));
+    return b_min - a_max - pa->radius - pb->radius;
+}
+
 static void test_phys_manifold_random(bmf_test* t) {
     const f32 spec = BMF_PHYS_SPECULATIVE_DISTANCE;
-    bmf_rng rng;
-    bmf_rng_seed(&rng, 0x1B02u, 9u);
-    i32 overlapping = 0, near = 0, apart = 0;
-    f32 worst_separation_error = 0.0f;
-    for (i32 round = 0; round < 20000; round++) {
-        bmf_phys_geometry a = phys_test_random_shape(&rng, 1);
-        bmf_phys_geometry b = phys_test_random_shape(&rng, a.type != BMF_PHYS_SHAPE_SEGMENT);
-        bmf_phys_transform xa = phys_test_at(bmf_rng_f32(&rng) - 0.5f, bmf_rng_f32(&rng) - 0.5f, bmf_rng_f32(&rng) * 6.2831853f);
-        bmf_phys_transform xb = phys_test_at(bmf_rng_f32(&rng) * 4.0f - 2.0f, bmf_rng_f32(&rng) * 4.0f - 2.0f, bmf_rng_f32(&rng) * 6.2831853f);
-        bmf_phys_proxy pa = bmf_phys_proxy_make(&a), pb = bmf_phys_proxy_make(&b);
-        bmf_phys_distance_result d = bmf_phys_distance(&pa, xa, &pb, xb, 1);
-        bmf_phys_manifold m = bmf_phys_collide(&a, xa, &b, xb, spec);
-        char message[256];
-        b32 ok = m.point_count <= 2;
-        if (m.point_count > 0) ok = ok && bmf_fabsf(bmf_v2_length(m.normal) - 1.0f) <= 1e-5f && phys_test_max_separation(&m) <= spec + 1e-6f;
-        if (d.distance == 0.0f) {
-            overlapping++;
-            ok = ok && m.point_count > 0 && phys_test_min_separation(&m) <= 1e-4f;
-        } else if (d.distance < spec - 1e-4f) {
-            near++;
-            ok = ok && m.point_count > 0;
-        } else {
-            apart++;
+    char note[512];
+    i32 note_length = 0;
+    for (i32 order = 0; order < 2; order++) {
+        b32 last_first = order == 0;
+        bmf_rng rng;
+        bmf_rng_seed(&rng, 0x1B02u, 9u);
+        i32 overlapping = 0, near = 0, apart = 0, tie_faces = 0;
+        f32 worst_separation_error = 0.0f, worst_dot = 1.0f;
+        for (i32 round = 0; round < 20000; round++) {
+            bmf_phys_geometry a = phys_test_random_shape(&rng, 1, last_first);
+            bmf_phys_geometry b = phys_test_random_shape(&rng, a.type != BMF_PHYS_SHAPE_SEGMENT, last_first);
+            f32 v[6];   // xa: x, y, angle, then xb: x, y, angle (each transform's three drawn last first or first first)
+            for (i32 k = 0; k < 3; k++) v[last_first ? 2 - k : k] = bmf_rng_f32(&rng);
+            for (i32 k = 0; k < 3; k++) v[last_first ? 5 - k : 3 + k] = bmf_rng_f32(&rng);
+            bmf_phys_transform xa = phys_test_at(v[0] - 0.5f, v[1] - 0.5f, v[2] * 6.2831853f);
+            bmf_phys_transform xb = phys_test_at(v[3] * 4.0f - 2.0f, v[4] * 4.0f - 2.0f, v[5] * 6.2831853f);
+            bmf_phys_proxy pa = bmf_phys_proxy_make(&a), pb = bmf_phys_proxy_make(&b);
+            bmf_phys_distance_result d = bmf_phys_distance(&pa, xa, &pb, xb, 1);
+            bmf_phys_manifold m = bmf_phys_collide(&a, xa, &b, xb, spec);
+            char message[320];
+            b32 ok = m.point_count <= 2;
+            if (m.point_count > 0) ok = ok && bmf_fabsf(bmf_v2_length(m.normal) - 1.0f) <= 1e-5f && phys_test_max_separation(&m) <= spec + 1e-6f;
+            if (d.distance == 0.0f) {
+                overlapping++;
+                ok = ok && m.point_count > 0 && phys_test_min_separation(&m) <= 1e-4f;
+            } else if (d.distance < spec - 1e-4f) {
+                near++;
+                ok = ok && m.point_count > 0;
+            } else {
+                apart++;
+            }
+            f32 gap = 0.0f;
+            if (ok && m.point_count > 0 && d.distance > 1e-3f) {
+                f32 error = bmf_fabsf(phys_test_min_separation(&m) - d.distance);
+                worst_separation_error = bmf_fmaxf(worst_separation_error, error);
+                f32 dot = bmf_v2_dot(m.normal, d.normal);
+                worst_dot = bmf_fminf(worst_dot, dot);
+                // The normal (task 3-22c). physics2d.h's tie rule keeps the first polygon's
+                // reference face unless the other's separates more by over BMF_PHYS_LINEAR_SLOP / 2,
+                // so the face stays the same from speculative to touching (warm starting keeps its
+                // ids). When the closest features are a vertex of the first shape and the inside of
+                // the other's face, the first shape's face can win although it is not GJK's axis
+                // (round 8025, first first: a polygon vertex 17.4 mm from a segment, 4.5 mm from its
+                // end; dot 0.9795). Its axis gap g is then at least d - slop / 2 (d: the distance,
+                // which the other face's axis gives exactly; no axis gives more), and the face can
+                // tilt by up to acos(1 - slop / (2 d)) when the segment's end is that close: no
+                // fixed angle bounds it. So: every normal's axis gap is within half the slop of d,
+                // and a normal more than 8 degrees from GJK's (dot <= 0.99) must be such a face,
+                // its gap visibly below d.
+                gap = phys_test_axis_gap(&pa, xa, &pb, xb, m.normal);
+                b32 tie_face = dot <= 0.99f;
+                tie_faces += tie_face ? 1 : 0;
+                ok = error <= 1e-3f && gap >= d.distance - 0.5f * BMF_PHYS_LINEAR_SLOP - 1e-5f && gap <= d.distance + 1e-5f &&
+                     (!tie_face || gap < d.distance - 1e-4f);
+            }
+            if (!ok) {
+                bmf_fmt_buf(message, (i32)sizeof message, "%s, round %i: types %i/%i, GJK distance %f, %i points, min separation %f, normal (%f, %f) vs GJK (%f, %f), axis gap %f",
+                            last_first ? "last first" : "first first", round, a.type, b.type, d.distance, m.point_count, m.point_count ? phys_test_min_separation(&m) : 0.0f,
+                            m.normal.x, m.normal.y, d.normal.x, d.normal.y, gap);
+                bmf_check(t, 0, __FILE__, __LINE__, message);
+                return;
+            }
         }
-        if (ok && m.point_count > 0 && d.distance > 1e-3f) {
-            f32 error = bmf_fabsf(phys_test_min_separation(&m) - d.distance);
-            worst_separation_error = bmf_fmaxf(worst_separation_error, error);
-            ok = error <= 1e-3f && bmf_v2_dot(m.normal, d.normal) > 0.99f;
-        }
-        if (!ok) {
-            bmf_fmt_buf(message, (i32)sizeof message, "round %i: types %i/%i, GJK distance %f, %i points, min separation %f, normal (%f, %f) vs GJK (%f, %f)",
-                        round, a.type, b.type, d.distance, m.point_count, m.point_count ? phys_test_min_separation(&m) : 0.0f,
-                        m.normal.x, m.normal.y, d.normal.x, d.normal.y);
-            bmf_check(t, 0, __FILE__, __LINE__, message);
-            return;
-        }
+        note_length += bmf_fmt_buf(note + note_length, (i32)sizeof note - note_length,
+                                   "%s%s: %i overlapping, %i within the speculative distance, %i apart; max |separation - distance| %f m; min normal dot %f (%i tie-rule faces)",
+                                   order ? "; " : "", last_first ? "last first" : "first first", overlapping, near, apart, worst_separation_error, worst_dot, tie_faces);
+        bmf_check(t, overlapping > 1000 && near > 50, __FILE__, __LINE__, "the random pairs cover overlap and near contact");
     }
-    char note[160];
-    bmf_fmt_buf(note, (i32)sizeof note, "%i overlapping, %i within the speculative distance, %i apart; max |separation - distance| %f m", overlapping, near, apart, worst_separation_error);
     bmf_test_note(t, note);
-    bmf_check(t, overlapping > 1000 && near > 50, __FILE__, __LINE__, "the random pairs cover overlap and near contact");
 }
 
 // A box and a circle slid across a flat chain of 8 segments (7 joints), resting 5 mm deep: at

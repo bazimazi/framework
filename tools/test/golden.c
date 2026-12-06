@@ -9,7 +9,12 @@
 //   - lint: simulation sources must not use bmf_fast_*, rdtsc, __builtin_fma, FMA or rcp/rsqrt
 //     intrinsics (_mm*fmadd*, _mm*_rcp*, ...; task 2-50) or raw float-to-int
 //     casts (D-37 rules 1, 4, 9, 12); scanned: src/physics2d/*.c and every game or bench scene .c
-//     file with a line "// bmf-lint: sim" (the whole file is treated as simulation code);
+//     file with a line "// bmf-lint: sim" (the whole file is treated as simulation code); and
+//     every .c/.h under src/, tests/, games/ and tools/ must not call with two arguments that each
+//     draw from a stream or each pass one pointer to a non-const pointer parameter (tasks 3-22c
+//     and 3-05, lint.arg_order.<root>: argument order differs by ABI); and every .c/.h under
+//     src/, tests/ and games/ must not override the build's FP mode with a pragma or attribute
+//     (task 3-36a, lint.fp_mode.<root>);
 //   - every tests/*.bmfr: `game.exe --replay F --verify` must exit 0 (all checkpoints match);
 //   - every tests/*.bmfr again at another window size (task 2-03, golden.<g>.<replay>.resized):
 //     `--headless --control --size 517x293 --tick-rate R --simd baseline`, `replay F`, `step <its ticks>`:
@@ -22,6 +27,19 @@
 //     off by more than 2, and at most 0.1% of the pixels may differ (SPEC §15). A failure writes
 //     the actual image and a diff image to out/test/golden/.
 //   - a script without recordings fails (run the update).
+//   - on Vulkan (task 3-15, A-19), for the games under games/ that are not test scenes (no '_'
+//     prefix: hello and the four ported games): every replay played through the protocol with a
+//     rendered frame after each tick (`--replay F --verify --control --headless --gpu vulkan
+//     --hardware-gpu`, `profile <its ticks>`: the checkpoints must match, golden.<g>.<replay>.vulkan)
+//     and every golden shot rendered there (golden.<g>.<shot>.vulkan) and compared with its d3d11
+//     golden at the cross-backend parity tolerance (16 per channel on at most 0.5 % of pixels; the
+//     largest difference is reported). Hardware images are never stored (A-19). A machine that cannot
+//     start Vulkan passes these loudly: one line per game says why.
+// build.c then verifies the same replays on Linux in WSL (golden.<g>.<replay>.linux, task 3-23)
+// and on wasm in headless Edge (.wasm, task 1B-46): golden_linux_gate and golden_wasm_gate. The
+// Linux gate then starts the linux64 runner in WSL with `--golden-linux` (golden_linux_main, task
+// 3-29): every golden shot rendered on lavapipe and compared with its d3d11 golden at the parity
+// tolerance (golden.<g>.<shot>.linux).
 // Engine goldens (images rendered by unit tests on WARP, e.g. the draw2d sheets) live in
 // tests/golden/d3d11/<name>.png and are checked by test_golden_image from the unit test itself.
 //
@@ -46,6 +64,8 @@ enum {
     GOLDEN_OUTPUT = 1 << 20,              // captured output of one game process
 };
 static const f64 GOLDEN_MAX_FRACTION = 0.001;   // of pixels that may differ
+enum { GOLDEN_PARITY_TOLERANCE = 16 };          // the cross-backend parity tolerance (A-19, webgpu.goldens): per channel ...
+static const f64 GOLDEN_PARITY_MAX_FRACTION = 0.005;   // ... on at most 0.5 % of pixels
 
 static const char* golden_update_name;    // --update-golden NAME, or 0
 static char golden_root_dir[1024];        // the framework root, '/' separators, no trailing '/'
@@ -137,8 +157,10 @@ static b32 golden_write(const char* path, const void* data, i64 size, i64 ignore
 // *max_channel_diff and *pixels_over (each may be 0) get the largest channel difference and the
 // pixels over the tolerance, also when it passes (task 2-60: drift within the tolerance is
 // reported, so it is seen before a re-record hides it); -1 and 0 when the images were not compared.
-static b32 golden_compare_image(const char* golden_path, const u8* actual, i32 width, i32 height, const char* out_stem,
-                                char* message, i32 message_capacity, i32* max_channel_diff, i64* pixels_over) {
+// `tolerance` per channel and `max_fraction` of the pixels: the golden tolerance, or the
+// cross-backend parity tolerance for hardware Vulkan shots (task 3-15).
+static b32 golden_compare_image_within(const char* golden_path, const u8* actual, i32 width, i32 height, const char* out_stem,
+                                       char* message, i32 message_capacity, i32* max_channel_diff, i64* pixels_over, i32 tolerance, f64 max_fraction) {
     if (max_channel_diff) *max_channel_diff = -1;
     if (pixels_over) *pixels_over = 0;
     i64 mark = bmf_arena_mark(&golden_arena);
@@ -156,8 +178,8 @@ static b32 golden_compare_image(const char* golden_path, const u8* actual, i32 w
         if (!golden_png_read(file.ptr, file.len, expected, bytes, &gw, &gh)) {
             bmf_fmt_buf(message, message_capacity, "golden '%s' is not a readable PNG", golden_path);
         } else {
-            bmf_image_diff_result r = bmf_image_diff(expected, actual, width, height, GOLDEN_TOLERANCE, diff);
-            ok = r.differing_fraction <= GOLDEN_MAX_FRACTION;
+            bmf_image_diff_result r = bmf_image_diff(expected, actual, width, height, tolerance, diff);
+            ok = r.differing_fraction <= max_fraction;
             if (max_channel_diff) *max_channel_diff = r.max_channel_diff;
             if (pixels_over) *pixels_over = r.differing;
             if (!ok) {
@@ -172,13 +194,20 @@ static b32 golden_compare_image(const char* golden_path, const u8* actual, i32 w
                 bmf_platform_file_write_atomic(path, png, bmf_png_write_fast(diff, width, height, png, png_capacity));
                 bmf_fmt_buf(message, message_capacity,
                             "%li of %li pixels differ by more than %i (%f%%, at most %f%%), largest channel difference %i, first at (%i, %i); actual %s.png, diff %s.diff.png",
-                            r.differing, r.pixels, (i32)GOLDEN_TOLERANCE, r.differing_fraction * 100.0, GOLDEN_MAX_FRACTION * 100.0,
+                            r.differing, r.pixels, tolerance, r.differing_fraction * 100.0, max_fraction * 100.0,
                             r.max_channel_diff, r.first_x, r.first_y, out_stem, out_stem);
             }
         }
     }
     bmf_arena_pop_to(&golden_arena, mark);
     return ok;
+}
+
+// golden_compare_image_within at the golden tolerance (2 per channel, 0.1 % of the pixels).
+static b32 golden_compare_image(const char* golden_path, const u8* actual, i32 width, i32 height, const char* out_stem,
+                                char* message, i32 message_capacity, i32* max_channel_diff, i64* pixels_over) {
+    return golden_compare_image_within(golden_path, actual, width, height, out_stem, message, message_capacity, max_channel_diff, pixels_over,
+                                       GOLDEN_TOLERANCE, GOLDEN_MAX_FRACTION);
 }
 
 // Compares `rgba` with tests/golden/<backend>/<name>.png (A-08: one golden set per backend), or
@@ -328,9 +357,384 @@ static i32 golden_lint_source(const char* label, const char* text, i32 len, char
     return findings;
 }
 
+// ---------------------------------------------------------------- lint: floating-point mode overrides (task 3-36a)
+// D-09 sets the floating-point mode once for the whole build (-ffp-contract=off, -fno-fast-math,
+// and build.c refuses the contraction and fast-math flags), so a simulation result does not depend
+// on the file it is computed in. A pragma or attribute can still change the mode for part of a
+// file: 3-36 planted `#pragma clang fp contract(fast)` in phys_solver.c and got 64 fused
+// instructions on arm64 and 20 failing replays. The rule refuses, outside comments and strings:
+//   - `#pragma clang fp ...` (contract, reassociate, reciprocal, exceptions, eval_method, ...),
+//     `#pragma STDC FP_CONTRACT | FENV_ACCESS | FENV_ROUND | CX_LIMITED_RANGE` (any value: the
+//     build already says it), `#pragma float_control`, `#pragma fp_contract`, `#pragma fenv_access`,
+//     `#pragma clang optimize` and `#pragma GCC optimize`; the same through `_Pragma("...")`;
+//   - the attributes `optnone` and `optimize(...)` (and their `__x__` spellings), and a
+//     `target("...")` attribute whose string names `fma` (it would let the code generator fuse).
+// Scope (golden_lint_fp_mode): every .c and .h under src/, tests/ and games/, not only the files
+// the simulation lint scans: the runtime is one unity build (src/bmf.c includes every module), so
+// a file-scope pragma in any module reaches every file included after it, physics2d among them.
+// tools/ (host code) is not scanned.
+
+// The message for a pragma whose text (after `pragma`, s[0..n)) changes the FP mode, else 0.
+static const char* golden_lint_fp_pragma(const char* s, i32 n) {
+    char words[2][32] = { { 0 }, { 0 } };
+    i32 at = 0;
+    for (i32 w = 0; w < 2; w++) {
+        while (at < n && (s[at] == ' ' || s[at] == '\t')) at++;
+        i32 length = 0;
+        while (at < n && golden_lint_ident_char(s[at])) {
+            if (length < 31) words[w][length++] = s[at];
+            at++;
+        }
+        words[w][length] = 0;
+    }
+    bmf_str first = bmf_str_from_cstr(words[0]), second = bmf_str_from_cstr(words[1]);
+    if (bmf_str_eq_cstr(first, "clang") && bmf_str_eq_cstr(second, "fp")) return "#pragma clang fp changes the FP mode the build sets (D-09, D-37 rule 9)";
+    if (bmf_str_eq_cstr(first, "STDC") && (bmf_str_eq_cstr(second, "FP_CONTRACT") || bmf_str_eq_cstr(second, "FENV_ACCESS") ||
+                                           bmf_str_eq_cstr(second, "FENV_ROUND") || bmf_str_eq_cstr(second, "CX_LIMITED_RANGE")))
+        return "#pragma STDC FP mode changes the FP mode the build sets (D-09, D-37 rule 9)";
+    if (bmf_str_eq_cstr(first, "float_control") || bmf_str_eq_cstr(first, "fp_contract") || bmf_str_eq_cstr(first, "fenv_access"))
+        return "an FP-mode pragma changes the FP mode the build sets (D-09, D-37 rule 9)";
+    if ((bmf_str_eq_cstr(first, "clang") || bmf_str_eq_cstr(first, "GCC")) && bmf_str_eq_cstr(second, "optimize"))
+        return "an optimize pragma changes code generation for part of a file (D-09)";
+    return 0;
+}
+
+// Scans one source (label = its path for messages); returns the findings, written as
+// "label:line: what" lines into report (as many as fit), like golden_lint_source.
+static i32 golden_lint_fp_mode_source(const char* label, const char* text, i32 len, char* report, i32 report_capacity) {
+    i64 mark = bmf_arena_mark(&golden_arena);
+    char* s = (char*)bmf_arena_push_aligned(&golden_arena, len + 1, 16);
+    golden_lint_strip(text, len, s);   // same offsets as text: comments and strings blanked
+    s[len] = 0;
+    i32 findings = 0, used = 0, line = 1;
+    b32 line_start = 1;   // only blanks so far on this line
+    for (i32 i = 0; i < len; i++) {
+        char c = s[i];
+        if (c == '\n') { line++; line_start = 1; continue; }
+        const char* what = 0;
+        if (line_start && c == '#') {
+            i32 j = i + 1;
+            while (j < len && (s[j] == ' ' || s[j] == '\t')) j++;
+            if (j + 6 <= len && bmf_str_starts_with(bmf_str_make(s + j, len - j), bmf_str_from_cstr("pragma")) && (j + 6 == len || !golden_lint_ident_char(s[j + 6]))) {
+                i32 end = j + 6;
+                while (end < len && s[end] != '\n') end++;
+                what = golden_lint_fp_pragma(s + j + 6, end - (j + 6));
+                if (what) i = end - 1;   // one finding per pragma line (its words are not scanned again)
+            }
+        }
+        if (c != ' ' && c != '\t' && c != '\r') line_start = 0;
+        if (!what && golden_lint_ident_char(c) && (i == 0 || !golden_lint_ident_char(s[i - 1]))) {
+            i32 end = i;
+            while (end < len && golden_lint_ident_char(s[end])) end++;
+            bmf_str word = bmf_str_make(s + i, end - i);
+            // The string argument after the word, if one follows `(`: raw text (s has it blanked).
+            i32 open = end;
+            while (open < len && (s[open] == ' ' || s[open] == '\t')) open++;
+            i32 quote = open + 1;
+            while (quote < len && (text[quote] == ' ' || text[quote] == '\t')) quote++;
+            b32 has_string = open < len && s[open] == '(' && quote < len && text[quote] == '"';
+            i32 string_end = quote + 1;
+            while (has_string && string_end < len && text[string_end] != '"' && text[string_end] != '\n') string_end++;
+            bmf_str argument = has_string ? bmf_str_make(text + quote + 1, string_end - quote - 1) : bmf_str_make(text, 0);
+            if (bmf_str_eq_cstr(word, "_Pragma") && has_string) what = golden_lint_fp_pragma((const char*)argument.ptr, argument.len);
+            else if (bmf_str_eq_cstr(word, "optnone") || bmf_str_eq_cstr(word, "__optnone__"))
+                what = "the optnone attribute changes code generation for part of a file (D-09)";
+            else if ((bmf_str_eq_cstr(word, "optimize") || bmf_str_eq_cstr(word, "__optimize__")) && open < len && s[open] == '(' &&
+                     (has_string || (quote < len && text[quote] >= '0' && text[quote] <= '9')))
+                what = "the optimize attribute changes code generation for part of a file (D-09)";
+            else if ((bmf_str_eq_cstr(word, "target") || bmf_str_eq_cstr(word, "__target__")) && has_string &&
+                     bmf_str_find(argument, bmf_str_from_cstr("fma"), 0) >= 0)
+                what = "a target attribute with fma lets the compiler fuse multiply-adds (D-37 rule 9)";
+            i = end - 1;   // the rest of the word is not a new word
+        }
+        if (!what) continue;
+        findings++;
+        if (used < report_capacity - 1) used += bmf_fmt_buf(report + used, report_capacity - used, "%s:%i: %s\n", label, line, what);
+    }
+    bmf_arena_pop_to(&golden_arena, mark);
+    return findings;
+}
+
+// ---------------------------------------------------------------- lint: argument order (task 3-22c)
+// C leaves the order in which a call's arguments are evaluated open, and clang uses two: right to
+// left for the Windows x64 ABI, left to right for Linux and wasm32. Two draws from one stream in
+// one argument list (`bmf_v2_make(bmf_rng_f32(r), bmf_rng_f32(r))`) therefore give swapped values
+// on the other targets. The rule: in a call's argument list, at most one argument may contain a
+// call of a stream-drawing function, which is one whose name has an `_`-separated part `rng`,
+// `rand`, `random` or `next` (bmf_rng_*, ib_rng_next, math_random_bits, decode_test_next,
+// bmf_str_split_next, ...), or one declared or defined in the same file with a `bmf_rng*`
+// parameter. Operands of one expression and the elements of an initializer list are not checked:
+// clang evaluates those left to right on every target. Scanned: every .c and .h file under src/,
+// tests/, games/ and tools/ (golden_lint_arg_order); comments and string literals are skipped.
+// Draw into locals one statement at a time instead, in the order wanted.
+//
+// The same rule for state behind a pointer (follow-ups from 3-04, the shape of 3-04's SPIR-V id
+// allocation bug, `emit(w, type_id(w, ...), new_id(w))`): at most one argument may contain a call
+// that passes a given pointer expression (the same text, blanks ignored) to a non-const pointer
+// parameter. A function's pointer parameters come from its declarations and definitions in every
+// scanned file (golden_lint_signatures: `name(params)` after a return type, followed by `{` or
+// `;`); a parameter is a non-const pointer when it holds a `*` with no `const` before the first one.
+// Passing the pointer itself as an argument (`emit(w, ...)`) is fine: the callee runs after all its
+// arguments. Function-like macros are not seen.
+
+// 1 when s[0..n) is a name of a stream-drawing function (the parts above, or one of `local`).
+static b32 golden_lint_draw_name(const char* s, i32 n, char (*local)[64], i32 local_count) {
+    for (i32 i = 0; i < local_count; i++) if (bmf_str_eq_cstr(bmf_str_make(s, n), local[i])) return 1;
+    for (i32 start = 0; start < n;) {
+        i32 end = start;
+        while (end < n && s[end] != '_') end++;
+        bmf_str part = bmf_str_make(s + start, end - start);
+        if (bmf_str_eq_cstr(part, "rng") || bmf_str_eq_cstr(part, "rand") || bmf_str_eq_cstr(part, "random") || bmf_str_eq_cstr(part, "next")) return 1;
+        start = end + 1;
+    }
+    return 0;
+}
+
+// The index of the ')' matching the '(' at `open` in s[0..len), or len.
+static i32 golden_lint_close(const char* s, i32 len, i32 open) {
+    i32 depth = 0;
+    for (i32 k = open; k < len; k++) {
+        if (s[k] == '(') depth++;
+        else if (s[k] == ')' && --depth == 0) return k;
+    }
+    return len;
+}
+
+// Function signatures: name -> bit p set when parameter p is a non-const pointer. An
+// open-addressing table (FNV-1a) filled from every scanned file; names in several files (static
+// functions) get the union of their bits.
+enum { GOLDEN_SIGNATURE_SLOTS = 16384 };
+typedef struct golden_signature { char name[64]; u32 pointer_params; } golden_signature;
+static golden_signature golden_signatures[GOLDEN_SIGNATURE_SLOTS];
+static i32 golden_signature_count;
+
+static golden_signature* golden_signature_slot(const char* name, i32 n, b32 insert) {
+    if (n <= 0 || n >= 64) return 0;
+    u32 h = 2166136261u;
+    for (i32 i = 0; i < n; i++) { h ^= (u8)name[i]; h *= 16777619u; }
+    for (u32 probe = 0; probe < GOLDEN_SIGNATURE_SLOTS; probe++) {
+        golden_signature* g = &golden_signatures[(h + probe) & (GOLDEN_SIGNATURE_SLOTS - 1)];
+        if (!g->name[0]) {
+            if (!insert || golden_signature_count >= GOLDEN_SIGNATURE_SLOTS / 2) return 0;
+            bmf_memcpy(g->name, name, n);
+            g->name[n] = 0;
+            golden_signature_count++;
+            return g;
+        }
+        if (bmf_str_eq_cstr(bmf_str_make(name, n), g->name)) return g;
+    }
+    return 0;
+}
+
+// Empties the table (unit tests).
+static void golden_lint_signatures_reset(void) {
+    bmf_memset(golden_signatures, 0, sizeof golden_signatures);
+    golden_signature_count = 0;
+}
+
+// Adds the declarations and definitions of the stripped source s[0..len) to the table: a name
+// whose statement starts with its return type (identifiers and `*` only, back to a `;`, `{`, `}`,
+// a preprocessor line or the start of the file, with at least one identifier and no statement
+// keyword such as `return`), then its parenthesized parameters, then `{` or `;`. So `x = a * f(p);`
+// is a call, `u32 f(T* p);` and `static T* f(T* p) {` are declarations.
+static void golden_lint_signatures(const char* s, i32 len) {
+    static const char* const statement_words[] = { "return", "else", "case", "do", "goto", "sizeof", "define", "if", "while", "for", "switch", "typedef" };
+    for (i32 i = 0; i < len; i++) {
+        if (s[i] != '(') continue;
+        i32 name_end = i;
+        while (name_end > 0 && (s[name_end - 1] == ' ' || s[name_end - 1] == '\t')) name_end--;
+        i32 name_start = name_end;
+        while (name_start > 0 && golden_lint_ident_char(s[name_start - 1])) name_start--;
+        if (name_start == name_end || name_end - name_start >= 64 || (s[name_start] >= '0' && s[name_start] <= '9')) continue;
+        // Walk back over the return type to where its statement starts.
+        i32 q = name_start, words = 0;
+        b32 declaration = 0, statement = 0;
+        for (;;) {
+            if (q == 0) { declaration = 1; break; }
+            char c = s[q - 1];
+            if (c == ';' || c == '{' || c == '}') { declaration = 1; break; }
+            if (c == '\n') {
+                // A preprocessor line ends the walk too (`#include` above a definition).
+                i32 line_start = q - 1;
+                while (line_start > 0 && s[line_start - 1] != '\n') line_start--;
+                i32 first = line_start;
+                while (first < q - 1 && (s[first] == ' ' || s[first] == '\t')) first++;
+                if (s[first] == '#' && !(q >= 2 && s[q - 2] == '\\')) { declaration = 1; break; }
+                q--;
+                continue;
+            }
+            if (c == ' ' || c == '\t' || c == '\r' || c == '*') { q--; continue; }
+            if (!golden_lint_ident_char(c)) break;
+            i32 word_end = q;
+            while (q > 0 && golden_lint_ident_char(s[q - 1])) q--;
+            bmf_str word = bmf_str_make(s + q, word_end - q);
+            for (i32 k = 0; k < (i32)(sizeof statement_words / sizeof statement_words[0]) && !statement; k++) statement = bmf_str_eq_cstr(word, statement_words[k]);
+            words++;
+        }
+        if (!declaration || statement || words == 0) continue;
+        i32 close = golden_lint_close(s, len, i);
+        i32 after = close + 1;
+        while (after < len && (s[after] == ' ' || s[after] == '\t' || s[after] == '\r' || s[after] == '\n')) after++;
+        if (close >= len || after >= len || (s[after] != '{' && s[after] != ';')) continue;
+        u32 bits = 0;
+        i32 param = 0, start = i + 1, depth = 0;
+        for (i32 k = i + 1; k <= close; k++) {
+            if (s[k] == '(' || s[k] == '[') depth++;
+            else if ((s[k] == ')' || s[k] == ']') && k != close) depth--;
+            if (k != close && !(s[k] == ',' && depth == 0)) continue;
+            // s[start..k): one parameter.
+            i32 star = start;
+            while (star < k && s[star] != '*') star++;
+            b32 constant = 0;
+            for (i32 c = start; c + 5 <= star && !constant; c++)
+                constant = bmf_str_starts_with(bmf_str_make(s + c, star - c), bmf_str_from_cstr("const")) && (c == start || !golden_lint_ident_char(s[c - 1])) &&
+                           (c + 5 == star || !golden_lint_ident_char(s[c + 5]));
+            if (star < k && !constant && param < 32) bits |= 1u << param;
+            param++;
+            start = k + 1;
+        }
+        if (!bits) continue;
+        golden_signature* g = golden_signature_slot(s + name_start, name_end - name_start, 1);
+        if (g) g->pointer_params |= bits;
+    }
+}
+
+// The rule above on one source (label = its path for messages). Returns the number of findings and
+// writes "label:line: what" lines into report (as many as fit). The file's own signatures join the
+// table first (golden_lint_arg_order adds every scanned file's before checking any).
+static i32 golden_lint_arg_order_source(const char* label, const char* text, i32 len, char* report, i32 report_capacity) {
+    i64 mark = bmf_arena_mark(&golden_arena);
+    char* s = (char*)bmf_arena_push_aligned(&golden_arena, len + 1, 16);
+    golden_lint_strip(text, len, s);
+    s[len] = 0;
+    golden_lint_signatures(s, len);
+    // Pass 1: the file's own functions with a bmf_rng* parameter: a name, its parenthesized list
+    // holding `bmf_rng` then `*`, then `{` or `;`.
+    static char local[64][64];
+    i32 local_count = 0;
+    for (i32 i = 0; i < len; i++) {
+        if (s[i] != '(') continue;
+        i32 name_end = i;
+        while (name_end > 0 && (s[name_end - 1] == ' ' || s[name_end - 1] == '\t')) name_end--;
+        i32 name_start = name_end;
+        while (name_start > 0 && golden_lint_ident_char(s[name_start - 1])) name_start--;
+        if (name_start == name_end || name_end - name_start >= 64) continue;
+        i32 close = golden_lint_close(s, len, i);
+        b32 takes_rng = 0;
+        for (i32 k = i + 1; k + 7 <= close && !takes_rng; k++) {
+            if (!bmf_str_starts_with(bmf_str_make(s + k, close - k), bmf_str_from_cstr("bmf_rng")) || golden_lint_ident_char(s[k - 1])) continue;
+            i32 m = k + 7;
+            while (m < close && (s[m] == ' ' || s[m] == '\t')) m++;
+            takes_rng = m < close && s[m] == '*';
+        }
+        i32 after = close + 1;
+        while (after < len && (s[after] == ' ' || s[after] == '\t' || s[after] == '\r' || s[after] == '\n')) after++;
+        if (!takes_rng || after >= len || (s[after] != '{' && s[after] != ';') || local_count >= 64) continue;
+        bmf_memcpy(local[local_count], s + name_start, name_end - name_start);
+        local[local_count][name_end - name_start] = 0;
+        local_count++;
+    }
+    // Pass 2: every call (a name that is not a keyword, then '('): its top-level arguments, each
+    // checked for a call of a drawing function anywhere inside it, and for the pointers its calls
+    // pass to non-const pointer parameters.
+    static const char* const keywords[] = { "if", "while", "for", "switch", "return", "sizeof", "_Alignof", "alignof", "defined", "_Static_assert",
+                                            "typeof", "offsetof", "__attribute__", "do", "else", "case" };
+    typedef struct { i32 argument; bmf_str function; char object[64]; } golden_pointer_use;
+    static golden_pointer_use uses[64];
+    i32 findings = 0, used = 0, line = 1;
+    for (i32 i = 0; i < len; i++) {
+        if (s[i] == '\n') { line++; continue; }
+        if (s[i] != '(') continue;
+        i32 name_end = i;
+        while (name_end > 0 && (s[name_end - 1] == ' ' || s[name_end - 1] == '\t')) name_end--;
+        i32 name_start = name_end;
+        while (name_start > 0 && golden_lint_ident_char(s[name_start - 1])) name_start--;
+        if (name_start == name_end || (s[name_start] >= '0' && s[name_start] <= '9')) continue;
+        bmf_str name = bmf_str_make(s + name_start, name_end - name_start);
+        b32 keyword = 0;
+        for (i32 k = 0; k < (i32)(sizeof keywords / sizeof keywords[0]) && !keyword; k++) keyword = bmf_str_eq_cstr(name, keywords[k]);
+        if (keyword) continue;
+        i32 close = golden_lint_close(s, len, i);
+        i32 drawing_arguments = 0, depth = 0, argument = 0, use_count = 0;
+        b32 drawn = 0;   // the current argument holds a draw
+        bmf_str first = { 0 }, second = { 0 };
+        for (i32 k = i + 1; k <= close; k++) {
+            char c = s[k];
+            if (k == close || (c == ',' && depth == 0)) {
+                drawing_arguments += drawn ? 1 : 0;
+                drawn = 0;
+                argument++;
+                continue;
+            }
+            if (c == '(' || c == '[' || c == '{') depth++;
+            else if (c == ')' || c == ']' || c == '}') depth--;
+            if (c != '(') continue;
+            i32 e = k;
+            while (e > i + 1 && (s[e - 1] == ' ' || s[e - 1] == '\t')) e--;
+            i32 b = e;
+            while (b > i + 1 && golden_lint_ident_char(s[b - 1])) b--;
+            if (b == e) continue;
+            if (!drawn && golden_lint_draw_name(s + b, e - b, local, local_count)) {
+                drawn = 1;
+                if (drawing_arguments == 0) first = bmf_str_make(s + b, e - b);
+                else if (drawing_arguments == 1) second = bmf_str_make(s + b, e - b);
+            }
+            // The pointers this inner call passes to its non-const pointer parameters.
+            golden_signature* g = golden_signature_slot(s + b, e - b, 0);
+            if (!g) continue;
+            i32 inner_close = golden_lint_close(s, close, k);
+            i32 param = 0, start = k + 1, inner_depth = 0;
+            for (i32 m = k + 1; m <= inner_close && m < close; m++) {
+                if (s[m] == '(' || s[m] == '[' || s[m] == '{') inner_depth++;
+                else if ((s[m] == ')' || s[m] == ']' || s[m] == '}') && m != inner_close) inner_depth--;
+                if (m != inner_close && !(s[m] == ',' && inner_depth == 0)) continue;
+                if (param < 32 && ((g->pointer_params >> param) & 1) && use_count < 64) {
+                    golden_pointer_use* u = &uses[use_count];
+                    i32 n = 0;
+                    for (i32 q = start; q < m && n < 63; q++) if (s[q] != ' ' && s[q] != '\t' && s[q] != '\n' && s[q] != '\r') u->object[n++] = s[q];
+                    u->object[n] = 0;
+                    u->argument = argument;
+                    u->function = bmf_str_make(s + b, e - b);
+                    if (n > 0) use_count++;
+                }
+                param++;
+                start = m + 1;
+            }
+        }
+        // Two arguments passing the same pointer to non-const pointer parameters.
+        i32 shared = -1, other = -1;
+        for (i32 a = 0; a < use_count && shared < 0; a++)
+            for (i32 b = a + 1; b < use_count && shared < 0; b++)
+                if (uses[a].argument != uses[b].argument && bmf_cstr_eq(uses[a].object, uses[b].object)) { shared = a; other = b; }
+        if (drawing_arguments < 2 && shared < 0) continue;
+        findings++;
+        if (used >= report_capacity - 1) continue;
+        if (drawing_arguments >= 2)
+            used += bmf_fmt_buf(report + used, report_capacity - used, "%s:%i: %S(...): %i arguments draw (%S, %S): argument order differs by ABI (win64 right to left, Linux and wasm left to right); draw into locals first\n",
+                                label, line, name, drawing_arguments, first, second);
+        else
+            used += bmf_fmt_buf(report + used, report_capacity - used, "%s:%i: %S(...): 2 arguments pass '%s' to a non-const pointer parameter (%S, %S): argument order differs by ABI (win64 right to left, Linux and wasm left to right); call them into locals first\n",
+                                label, line, name, uses[shared].object, uses[shared].function, uses[other].function);
+    }
+    bmf_arena_pop_to(&golden_arena, mark);
+    return findings;
+}
+
 // ---------------------------------------------------------------- processes and directories
 // Runs `"exe" args` with `input` on stdin; stdout and stderr into golden_output. Returns the exit
 // code (0xFFFFFFFF when it did not start).
+#if BMF_OS_LINUX || BMF_OS_ANDROID   // the Linux core (processes, files) is Android's too (task 3-32)
+// Linux (task 3-22b): test_linux_spawn (test_main.c) with `args` split as test_linux_split does;
+// 256 + the signal when a signal ended the process.
+static u32 golden_spawn(const char* exe, const char* args, const char* stdin_text, i32 stdin_length) {
+    static char words[4096];
+    const char* argv[64];
+    argv[0] = exe;
+    i32 count = 1 + test_linux_split(args, words, (i32)sizeof words, argv + 1, 62);
+    argv[count] = 0;
+    return test_linux_spawn(argv, stdin_text, stdin_length, golden_output, GOLDEN_OUTPUT);
+}
+#else
 static u32 golden_spawn(const char* exe, const char* args, const char* stdin_text, i32 stdin_length) {
     static char command[4096];
     static WCHAR wide_exe[1024], wide_command[4096];
@@ -378,15 +782,36 @@ static u32 golden_spawn(const char* exe, const char* args, const char* stdin_tex
     CloseHandle(pi.hThread);
     return code;
 }
+#endif
 
+#if !(BMF_OS_LINUX || BMF_OS_ANDROID)
 // Byte order of two NUL-terminated names: < 0, 0, > 0.
 static i32 golden_name_compare(const char* a, const char* b) {
     while (*a && *a == *b) { a++; b++; }
     return (i32)(u8)*a - (i32)(u8)*b;
 }
+#endif
 
 // Names (not paths) in `dir` ending in `suffix` (directories when `dirs`), sorted. Returns the count.
 static i32 golden_list(const char* dir, const char* suffix, b32 dirs, char (*names)[128], i32 capacity) {
+#if BMF_OS_LINUX || BMF_OS_ANDROID   // the Linux core (processes, files) is Android's too (task 3-32)
+    // bmf_platform_dir_list sorts in byte order already (task 3-22a).
+    golden_init();
+    i64 mark = bmf_arena_mark(&golden_arena);
+    bmf_dir_entry* entries = 0;
+    i32 entry_count = 0, count = 0;
+    if (bmf_platform_dir_list(dir, &golden_arena, &entries, &entry_count) == BMF_OK) {
+        for (i32 i = 0; i < entry_count; i++) {
+            const char* name = entries[i].name;
+            i32 m = bmf_cstr_len(name);
+            if (m > 127 || name[0] == '.' || (entries[i].is_dir != 0) != (dirs != 0) || !bmf_str_ends_with(bmf_str_from_cstr(name), bmf_str_from_cstr(suffix)) || count >= capacity) continue;
+            bmf_memcpy(names[count], name, (i64)m + 1);
+            count++;
+        }
+    }
+    bmf_arena_pop_to(&golden_arena, mark);
+    return count;
+#else
     char pattern[1200];
     WCHAR wide[1200];
     bmf_fmt_buf(pattern, (i32)sizeof pattern, "%s/*", dir);
@@ -417,6 +842,7 @@ static i32 golden_list(const char* dir, const char* suffix, b32 dirs, char (*nam
             bmf_memcpy(names[j - 1], tmp, 128);
         }
     return count;
+#endif
 }
 
 // ---------------------------------------------------------------- results
@@ -460,6 +886,45 @@ static void golden_result_image(const char* name, b32 ok, i64 ms, const char* me
     golden_run++;
     golden_passed++;
     golden_inexact++;
+}
+
+// golden_result for a Vulkan (hardware) check (task 3-15): its largest channel difference from the
+// d3d11 golden and the pixels beyond the parity tolerance are always reported (images: -1 for a
+// replay), and never counted as inexact: hardware drivers differ from WARP by design (A-19).
+static void golden_result_parity(const char* name, b32 ok, i64 ms, const char* message, i32 max_channel_diff, i64 pixels_over) {
+    if (!ok || max_channel_diff < 0) { golden_result(name, ok, ms, message); return; }
+    char line[1024];
+    bmf_json_writer w;
+    bmf_json_init(&w, line, (i32)sizeof line - 1);
+    bmf_json_object_begin(&w);
+    bmf_json_key(&w, "test"); bmf_json_string(&w, name);
+    bmf_json_key(&w, "ok"); bmf_json_i64(&w, 1);
+    bmf_json_key(&w, "ms"); bmf_json_i64(&w, ms);
+    bmf_json_key(&w, "max_channel_diff"); bmf_json_i64(&w, max_channel_diff);
+    bmf_json_key(&w, "pixels_over_parity"); bmf_json_i64(&w, pixels_over);
+    bmf_json_object_end(&w);
+    line[w.len] = '\n';
+    line[w.len + 1] = 0;
+    test_out(line);
+    golden_run++;
+    golden_passed++;
+}
+
+// Vulkan for the .vulkan checks (task 3-15): 0 not tried yet, 1 starts, -1 cannot start here
+// (golden_vulkan_reason says why: the start line's gpu_backend_unavailable detail).
+static i32 golden_vulkan_state;
+static char golden_vulkan_reason[512];
+
+// 1 when `golden_output` (a run with --gpu vulkan) says Vulkan cannot start here; remembers why.
+static b32 golden_vulkan_unavailable(void) {
+    i32 at = bmf_str_find(bmf_str_from_cstr(golden_output), bmf_str_from_cstr("gpu_backend_unavailable"), 0);
+    if (at < 0) return 0;
+    while (at > 0 && golden_output[at - 1] != '\n') at--;
+    i32 end = at;
+    while (golden_output[end] && golden_output[end] != '\n') end++;
+    bmf_fmt_buf(golden_vulkan_reason, (i32)sizeof golden_vulkan_reason, "%S", bmf_str_make(golden_output + at, end - at));
+    golden_vulkan_state = -1;
+    return 1;
 }
 
 // The last `count` lines of golden_output (for failure messages).
@@ -646,11 +1111,19 @@ static b32 golden_record(const char* game, const char* exe, const char* tests_di
 }
 
 // Checks one .shot golden: plays its replay to the tick, shoots and compares with the .png.
-static void golden_check_shot(const char* game, const char* exe, const char* tests_dir, const char* shot_name) {
+// `kind` GOLDEN_SHOT_VULKAN (task 3-15): rendered with --gpu vulkan --hardware-gpu, compared at the
+// parity tolerance, named golden.<g>.<shot>.vulkan. GOLDEN_SHOT_LINUX (task 3-29, the Linux runner
+// in WSL): `exe` is the linux64 release --agent build, rendered with --gpu vulkan (lavapipe there),
+// compared with the d3d11 golden at the parity tolerance, named golden.<g>.<shot>.linux.
+typedef enum golden_shot_kind { GOLDEN_SHOT_D3D11 = 0, GOLDEN_SHOT_VULKAN = 1, GOLDEN_SHOT_LINUX = 2 } golden_shot_kind;
+static void golden_check_shot(const char* game, const char* exe, const char* tests_dir, const char* shot_name, golden_shot_kind kind) {
+    b32 vulkan = kind == GOLDEN_SHOT_VULKAN;
+    b32 parity = kind != GOLDEN_SHOT_D3D11;
     i64 start = bmf_platform_time_ns();
     char name[256], path[1200], message[2048];
     i32 stem_length = bmf_cstr_len(shot_name) - 5;   // without ".shot"
-    bmf_fmt_buf(name, (i32)sizeof name, "golden.%s.%S", game, bmf_str_make(shot_name, stem_length));
+    bmf_fmt_buf(name, (i32)sizeof name, "golden.%s.%S%s", game, bmf_str_make(shot_name, stem_length),
+                kind == GOLDEN_SHOT_VULKAN ? ".vulkan" : kind == GOLDEN_SHOT_LINUX ? (BMF_OS_ANDROID ? ".android" : ".linux") : "");
     bmf_fmt_buf(path, (i32)sizeof path, "%s/golden/d3d11/%s", tests_dir, shot_name);
     i64 mark = bmf_arena_mark(&golden_arena);
     bmf_str sidecar;
@@ -688,11 +1161,16 @@ static void golden_check_shot(const char* game, const char* exe, const char* tes
     }
     char shot_path[1200], args[1400], requests[1400];
     bmf_fmt_buf(shot_path, (i32)sizeof shot_path, "%s/out/test/golden/%s.check.png", golden_root_dir, name);
-    bmf_fmt_buf(args, (i32)sizeof args, "--replay \"%s\" --control --headless --size %lix%li", replay_path, width, height);
+    bmf_fmt_buf(args, (i32)sizeof args, "--replay \"%s\" --control --headless --size %lix%li%s", replay_path, width, height,
+                vulkan ? " --gpu vulkan --hardware-gpu" : kind == GOLDEN_SHOT_LINUX ? " --gpu vulkan" : "");
     i32 length = bmf_fmt_buf(requests, (i32)sizeof requests, "step %li\nshot %s\nquit\n", tick - h.start_tick, shot_path);
     u32 code = golden_spawn(exe, args, requests, length);
     bmf_str png;
     i32 w = 0, hgt = 0;
+    if (vulkan && code != 0 && golden_vulkan_unavailable()) {
+        bmf_arena_pop_to(&golden_arena, mark);
+        return;   // reported once per game by golden_game
+    }
     if (code != 0 || !golden_read(shot_path, &png)) {
         bmf_fmt_buf(message, (i32)sizeof message, "playing '%s' to tick %li failed (exit %u): %s", replay_path, tick, code, golden_output_tail(3));
         golden_result(name, 0, (bmf_platform_time_ns() - start) / 1000000, message);
@@ -707,11 +1185,13 @@ static void golden_check_shot(const char* game, const char* exe, const char* tes
     bmf_fmt_buf(out_stem, (i32)sizeof out_stem, "%s/out/test/golden/%s", golden_root_dir, name);
     i32 max_channel_diff = -1;
     i64 pixels_over = 0;
-    if (ok) ok = golden_compare_image(golden_png, actual, w, hgt, out_stem, message, (i32)sizeof message, &max_channel_diff, &pixels_over);
+    if (ok) ok = golden_compare_image_within(golden_png, actual, w, hgt, out_stem, message, (i32)sizeof message, &max_channel_diff, &pixels_over,
+                                             parity ? (i32)GOLDEN_PARITY_TOLERANCE : (i32)GOLDEN_TOLERANCE, parity ? GOLDEN_PARITY_MAX_FRACTION : GOLDEN_MAX_FRACTION);
     else bmf_fmt_buf(message, (i32)sizeof message, "the shot '%s' is not a readable %lix%li PNG", shot_path, width, height);
     bmf_platform_file_delete(shot_path);
     bmf_arena_pop_to(&golden_arena, mark);
-    golden_result_image(name, ok, (bmf_platform_time_ns() - start) / 1000000, message, max_channel_diff, pixels_over);
+    if (parity) golden_result_parity(name, ok, (bmf_platform_time_ns() - start) / 1000000, message, max_channel_diff, pixels_over);
+    else golden_result_image(name, ok, (bmf_platform_time_ns() - start) / 1000000, message, max_channel_diff, pixels_over);
 }
 
 // Updates (when selected) and checks the goldens of one game (`parent` "games") or bench scene
@@ -766,7 +1246,8 @@ static void golden_game(const char* parent, const char* game, const char* filter
         }
     }
 
-    // Replays.
+    // Replays. Vulkan checks (task 3-15) for the games that are not test scenes.
+    b32 vulkan = bmf_cstr_eq(parent, "games") && game[0] != '_';
     i32 replay_count = golden_list(tests_dir, ".bmfr", 0, names, GOLDEN_MAX_NAMES);
     for (i32 i = 0; i < replay_count; i++) {
         bmf_fmt_buf(name, (i32)sizeof name, "golden.%s.%S", game, bmf_str_make(names[i], bmf_cstr_len(names[i]) - 5));
@@ -803,6 +1284,24 @@ static void golden_game(const char* parent, const char* game, const char* filter
         while (at > 0 && golden_output[at - 1] != '\n') at--;
         bmf_fmt_buf(message, (i32)sizeof message, "replay at 517x293 with --simd baseline, exit %u: %s", code, at >= 0 ? golden_output + at : golden_output_tail(3));
         golden_result(name, code == 0 && verified, (bmf_platform_time_ns() - start) / 1000000, message);
+
+        // On Vulkan (task 3-15): the replay through the protocol with a rendered frame after each
+        // tick (`profile`), its checkpoints verified; any Vulkan panic or crash fails it.
+        if (!vulkan || golden_vulkan_state < 0) continue;
+        bmf_fmt_buf(name, (i32)sizeof name, "golden.%s.%S.vulkan", game, bmf_str_make(names[i], bmf_cstr_len(names[i]) - 5));
+        start = bmf_platform_time_ns();
+        requests_length = bmf_fmt_buf(requests, (i32)sizeof requests, "profile %li\nquit\n", header.end_tick - header.start_tick);
+        char vulkan_args[1400];
+        bmf_fmt_buf(vulkan_args, (i32)sizeof vulkan_args, "--replay \"%s\" --verify --control --headless --gpu vulkan --hardware-gpu", replay_path);
+        code = golden_spawn(exe, vulkan_args, requests, requests_length);
+        if (code != 0 && golden_vulkan_unavailable()) continue;
+        golden_vulkan_state = 1;
+        verified = bmf_str_find(bmf_str_from_cstr(golden_output), bmf_str_from_cstr("\"verify\":\"ok\""), 0) >= 0 &&
+                   bmf_str_find(bmf_str_from_cstr(golden_output), bmf_str_from_cstr("\"gpu\":\"vulkan\""), 0) >= 0;
+        at = bmf_str_find(bmf_str_from_cstr(golden_output), bmf_str_from_cstr("\"verify\":\"mismatch\""), 0);
+        while (at > 0 && golden_output[at - 1] != '\n') at--;
+        bmf_fmt_buf(message, (i32)sizeof message, "replay with a Vulkan frame per tick, exit %u: %s", code, at >= 0 ? golden_output + at : golden_output_tail(3));
+        golden_result_parity(name, code == 0 && verified, (bmf_platform_time_ns() - start) / 1000000, message, -1, 0);
     }
 
     // Images.
@@ -811,8 +1310,24 @@ static void golden_game(const char* parent, const char* game, const char* filter
     i32 shot_count = golden_list(golden_dir, ".shot", 0, names, GOLDEN_MAX_NAMES);
     for (i32 i = 0; i < shot_count; i++) {
         bmf_fmt_buf(name, (i32)sizeof name, "golden.%s.%S", game, bmf_str_make(names[i], bmf_cstr_len(names[i]) - 5));
-        if (bmf_str_find(bmf_str_from_cstr(name), bmf_str_from_cstr(filter), 0) < 0) continue;
-        golden_check_shot(game, exe, tests_dir, names[i]);
+        if (bmf_str_find(bmf_str_from_cstr(name), bmf_str_from_cstr(filter), 0) >= 0) golden_check_shot(game, exe, tests_dir, names[i], GOLDEN_SHOT_D3D11);
+        if (!vulkan || golden_vulkan_state < 0) continue;
+        bmf_fmt_buf(name, (i32)sizeof name, "golden.%s.%S.vulkan", game, bmf_str_make(names[i], bmf_cstr_len(names[i]) - 5));
+        if (bmf_str_find(bmf_str_from_cstr(name), bmf_str_from_cstr(filter), 0) >= 0) golden_check_shot(game, exe, tests_dir, names[i], GOLDEN_SHOT_VULKAN);
+    }
+    if (vulkan && golden_vulkan_state < 0) {   // a loud skip, once per game (not a test: nothing ran)
+        char line[1400];
+        bmf_json_writer w;
+        bmf_json_init(&w, line, (i32)sizeof line - 2);
+        bmf_json_object_begin(&w);
+        bmf_fmt_buf(name, (i32)sizeof name, "golden.%s.vulkan", game);
+        bmf_json_key(&w, "test"); bmf_json_string(&w, name);
+        bmf_json_key(&w, "skipped"); bmf_json_string(&w, "this machine cannot start Vulkan: the .vulkan checks did not run (A-19)");
+        bmf_json_key(&w, "detail"); bmf_json_string(&w, golden_vulkan_reason);
+        bmf_json_object_end(&w);
+        line[w.len] = '\n';
+        line[w.len + 1] = 0;
+        test_out(line);
     }
 }
 
@@ -848,6 +1363,113 @@ static void golden_lint(const char* filter) {
                 bmf_arena_pop_to(&golden_arena, mark);
             }
         }
+    }
+}
+
+// The argument-order rule (golden_lint_arg_order_source) over every .c and .h file under src/,
+// tests/, games/ and (since the follow-ups from 3-04) tools/, subfolders included. A first walk
+// over all four roots fills the signature table (golden_lint_signatures), so a call is checked
+// against functions declared in any scanned file. One result per root: lint.arg_order.<root>,
+// its message the findings; the note-free pass line says nothing when there are none.
+static void golden_lint_arg_order(const char* filter) {
+    enum { ROOTS = 4 };
+    static const char* const roots[ROOTS] = { "src", "tests", "games", "tools" };
+    static char stack[256][256];          // folders still to scan, relative to the root
+    static char entries[GOLDEN_MAX_NAMES][128];
+    static char report[6000];
+    b32 any = 0;
+    for (i32 r = 0; r < ROOTS; r++) {
+        char name[128];
+        bmf_fmt_buf(name, (i32)sizeof name, "lint.arg_order.%s", roots[r]);
+        any |= bmf_str_find(bmf_str_from_cstr(name), bmf_str_from_cstr(filter), 0) >= 0;
+    }
+    if (!any) return;
+    for (i32 r = 0; r < ROOTS * 2; r++) {
+        b32 signatures = r < ROOTS;   // the first walk only fills the signature table
+        const char* root = roots[r % ROOTS];
+        char name[128];
+        bmf_fmt_buf(name, (i32)sizeof name, "lint.arg_order.%s", root);
+        if (!signatures && bmf_str_find(bmf_str_from_cstr(name), bmf_str_from_cstr(filter), 0) < 0) continue;
+        i64 start = bmf_platform_time_ns();
+        i32 stack_count = 0, findings = 0, files = 0, used = 0;
+        report[0] = 0;
+        bmf_fmt_buf(stack[stack_count++], 256, "%s", root);
+        while (stack_count > 0) {
+            char relative[256], dir[1200];
+            bmf_fmt_buf(relative, (i32)sizeof relative, "%s", stack[--stack_count]);
+            bmf_fmt_buf(dir, (i32)sizeof dir, "%s/%s", golden_root_dir, relative);
+            i32 sub_count = golden_list(dir, "", 1, entries, GOLDEN_MAX_NAMES);
+            for (i32 i = 0; i < sub_count && stack_count < 256; i++) bmf_fmt_buf(stack[stack_count++], 256, "%s/%s", relative, entries[i]);
+            for (i32 suffix = 0; suffix < 2; suffix++) {
+                i32 count = golden_list(dir, suffix == 0 ? ".c" : ".h", 0, entries, GOLDEN_MAX_NAMES);
+                for (i32 f = 0; f < count; f++) {
+                    char path[1400], label[400];
+                    bmf_fmt_buf(path, (i32)sizeof path, "%s/%s", dir, entries[f]);
+                    bmf_fmt_buf(label, (i32)sizeof label, "%s/%s", relative, entries[f]);
+                    i64 mark = bmf_arena_mark(&golden_arena);
+                    bmf_str text = { 0 };
+                    b32 read = golden_read(path, &text);
+                    if (read && signatures) {
+                        char* stripped = (char*)bmf_arena_push_aligned(&golden_arena, text.len + 1, 16);
+                        golden_lint_strip((const char*)text.ptr, text.len, stripped);
+                        stripped[text.len] = 0;
+                        golden_lint_signatures(stripped, text.len);
+                    } else if (read) {
+                        files++;
+                        findings += golden_lint_arg_order_source(label, (const char*)text.ptr, text.len, report + used, (i32)sizeof report - used);
+                        used = bmf_cstr_len(report);
+                    }
+                    bmf_arena_pop_to(&golden_arena, mark);
+                }
+            }
+        }
+        if (signatures) continue;
+        if (files == 0) bmf_fmt_buf(report, (i32)sizeof report, "no .c or .h file found under %s", root);
+        golden_result(name, findings == 0 && files > 0, (bmf_platform_time_ns() - start) / 1000000, report);
+    }
+}
+
+// The FP-mode rule (golden_lint_fp_mode_source, task 3-36a) over every .c and .h file under src/,
+// tests/ and games/, subfolders included. One result per root: lint.fp_mode.<root>.
+static void golden_lint_fp_mode(const char* filter) {
+    enum { ROOTS = 3 };
+    static const char* const roots[ROOTS] = { "src", "tests", "games" };
+    static char stack[256][256];          // folders still to scan, relative to the root
+    static char entries[GOLDEN_MAX_NAMES][128];
+    static char report[4000];
+    for (i32 r = 0; r < ROOTS; r++) {
+        char name[128];
+        bmf_fmt_buf(name, (i32)sizeof name, "lint.fp_mode.%s", roots[r]);
+        if (bmf_str_find(bmf_str_from_cstr(name), bmf_str_from_cstr(filter), 0) < 0) continue;
+        i64 start = bmf_platform_time_ns();
+        i32 stack_count = 0, findings = 0, files = 0, used = 0;
+        report[0] = 0;
+        bmf_fmt_buf(stack[stack_count++], 256, "%s", roots[r]);
+        while (stack_count > 0) {
+            char relative[256], dir[1200];
+            bmf_fmt_buf(relative, (i32)sizeof relative, "%s", stack[--stack_count]);
+            bmf_fmt_buf(dir, (i32)sizeof dir, "%s/%s", golden_root_dir, relative);
+            i32 sub_count = golden_list(dir, "", 1, entries, GOLDEN_MAX_NAMES);
+            for (i32 i = 0; i < sub_count && stack_count < 256; i++) bmf_fmt_buf(stack[stack_count++], 256, "%s/%s", relative, entries[i]);
+            for (i32 suffix = 0; suffix < 2; suffix++) {
+                i32 count = golden_list(dir, suffix == 0 ? ".c" : ".h", 0, entries, GOLDEN_MAX_NAMES);
+                for (i32 f = 0; f < count; f++) {
+                    char path[1400], label[400];
+                    bmf_fmt_buf(path, (i32)sizeof path, "%s/%s", dir, entries[f]);
+                    bmf_fmt_buf(label, (i32)sizeof label, "%s/%s", relative, entries[f]);
+                    i64 mark = bmf_arena_mark(&golden_arena);
+                    bmf_str text = { 0 };
+                    if (golden_read(path, &text)) {
+                        files++;
+                        findings += golden_lint_fp_mode_source(label, (const char*)text.ptr, text.len, report + used, (i32)sizeof report - used);
+                        used = bmf_cstr_len(report);
+                    }
+                    bmf_arena_pop_to(&golden_arena, mark);
+                }
+            }
+        }
+        if (files == 0) bmf_fmt_buf(report, (i32)sizeof report, "no .c or .h file found under %s", roots[r]);
+        golden_result(name, findings == 0 && files > 0, (bmf_platform_time_ns() - start) / 1000000, report);
     }
 }
 
@@ -984,6 +1606,8 @@ static i32 golden_main(const char* filter) {
     }
     if (!golden_update_name) {
         golden_lint(filter);
+        golden_lint_arg_order(filter);
+        golden_lint_fp_mode(filter);
         golden_fixtures(filter);
     }
     char dir[1200];
@@ -1004,6 +1628,59 @@ static i32 golden_main(const char* filter) {
     char summary[256];
     bmf_fmt_buf(summary, (i32)sizeof summary, "{\"goldens\":%i,\"passed\":%i,\"failed\":%i,\"inexact\":%i,\"ms\":%li}\n",
                 golden_run, golden_passed, golden_run - golden_passed, golden_inexact, (bmf_platform_time_ns() - start) / 1000000);
+    test_out(summary);
+    return golden_run == golden_passed ? 0 : 1;
+}
+
+// `test --golden-linux [filter]` (task 3-29; the linux64 runner in WSL, started by build.c's .linux
+// gate after the replays): every golden shot of every game and bench scene (games/*/tests/golden/
+// d3d11/*.shot) rendered by the game's linux64 release --agent build with Vulkan (lavapipe in WSL)
+// and compared with its d3d11 golden at the cross-backend parity tolerance (golden_check_shot,
+// GOLDEN_SHOT_LINUX): golden.<g>.<shot>.linux. A failure writes the actual and diff images to
+// out/test/golden/. Then {"linux_golden_images":N,"passed":P,"failed":F,"ms":T}. Exit 0 if all passed.
+// Android (task 3-33): the same mode in the Android test runner on a phone (the Owner hardware check
+// of 3-33): the games' android-arm64-release-agent runners on the phone's Vulkan driver,
+// golden.<g>.<shot>.android, same tolerance.
+static i32 golden_linux_main(const char* filter) {
+    golden_init();
+    i64 start = bmf_platform_time_ns();
+    char dir[1200], name[256], message[1400];
+    // The shots are written under out/test/golden/ (a fresh tree copied to a phone has no out/test/golden).
+    const char* out_dirs[3] = { "out", "out/test", "out/test/golden" };
+    for (i32 k = 0; k < 3; k++) {
+        bmf_fmt_buf(dir, (i32)sizeof dir, "%s/%s", golden_root_dir, out_dirs[k]);
+        bmf_platform_dir_create(dir);
+    }
+    static char games[GOLDEN_MAX_NAMES][128], shots[GOLDEN_MAX_NAMES][128];
+    const char* parents[2] = { "games", "tests/bench" };
+    for (i32 p = 0; p < 2; p++) {
+        bmf_fmt_buf(dir, (i32)sizeof dir, "%s/%s", golden_root_dir, parents[p]);
+        i32 game_count = golden_list(dir, "", 1, games, GOLDEN_MAX_NAMES);
+        for (i32 g = 0; g < game_count; g++) {
+            char tests_dir[1200], golden_dir[1200], exe[1200];
+            bmf_fmt_buf(tests_dir, (i32)sizeof tests_dir, "%s/%s/%s/tests", golden_root_dir, parents[p], games[g]);
+            bmf_fmt_buf(golden_dir, (i32)sizeof golden_dir, "%s/golden/d3d11", tests_dir);
+            // Android (task 3-33): the same check on a phone through adb shell, with the games' arm64
+            // runners (build android release <g> --agent) and the phone's Vulkan driver: .android.
+            bmf_fmt_buf(exe, (i32)sizeof exe, BMF_OS_ANDROID ? "%s/out/%s/android-arm64-release-agent/game" : "%s/out/%s/linux64-release-agent/game", golden_root_dir, games[g]);
+            i32 shot_count = golden_list(golden_dir, ".shot", 0, shots, GOLDEN_MAX_NAMES);
+            bmf_file_info info;
+            b32 built = bmf_platform_file_info(exe, &info) == BMF_OK;
+            for (i32 i = 0; i < shot_count; i++) {
+                bmf_fmt_buf(name, (i32)sizeof name, BMF_OS_ANDROID ? "golden.%s.%S.android" : "golden.%s.%S.linux", games[g], bmf_str_make(shots[i], bmf_cstr_len(shots[i]) - 5));
+                if (bmf_str_find(bmf_str_from_cstr(name), bmf_str_from_cstr(filter), 0) < 0) continue;
+                if (!built) {
+                    bmf_fmt_buf(message, (i32)sizeof message, BMF_OS_ANDROID ? "'%s' is not built (build android release %s/%s --agent, then adb push it there)" : "'%s' is not built (build linux64 release %s/%s --agent)", exe, parents[p], games[g]);
+                    golden_result(name, 0, 0, message);
+                    continue;
+                }
+                golden_check_shot(games[g], exe, tests_dir, shots[i], GOLDEN_SHOT_LINUX);
+            }
+        }
+    }
+    char summary[256];
+    bmf_fmt_buf(summary, (i32)sizeof summary, "{\"linux_golden_images\":%i,\"passed\":%i,\"failed\":%i,\"ms\":%li}\n",
+                golden_run, golden_passed, golden_run - golden_passed, (bmf_platform_time_ns() - start) / 1000000);
     test_out(summary);
     return golden_run == golden_passed ? 0 : 1;
 }

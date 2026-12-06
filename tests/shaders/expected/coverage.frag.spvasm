@@ -1,0 +1,153 @@
+; Expected SPIR-V of tests/shaders/coverage.bsl, fragment stage: every construct and intrinsic of the language (task 3-04b, shader.spirv_coverage). Read line by line
+; against tests/shaders/coverage.bsl: operator grouping and signedness (S/U/F opcodes), shift amounts masked
+; with 31 unless constant, literal splats as constant composites, the structured loops (header, condition
+; block, body, continue block with the step, merge) and the if / else-if selections with their merge
+; blocks, the early return in the fragment stage, assigned locals as Function variables, the rest SSA.
+; Header words: the test checks magic, version and generator; the comment lines are not compared.
+OpCapability Shader
+%46 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %1 "main" %2 %6 %7 %10 %13 %15
+OpExecutionMode %1 OriginUpperLeft
+OpName %2 "input.position"
+OpName %6 "input.color"
+OpName %7 "input.index"
+OpName %10 "input.flags"
+OpName %13 "input.weight"
+OpName %15 "output.color"
+OpName %19 "coverage_frame"
+OpMemberName %19 0 "tint"
+OpMemberName %19 1 "scale"
+OpMemberName %19 2 "bias"
+OpMemberName %19 3 "mask"
+OpMemberName %19 4 "axis"
+OpMemberName %19 5 "amount"
+OpName %20 "coverage_frame"
+OpName %23 "image"
+OpName %26 "image_sampler"
+OpName %28 "ps_out"
+OpMemberName %28 0 "color"
+OpName %29 "vs_out"
+OpMemberName %29 0 "position"
+OpMemberName %29 1 "color"
+OpMemberName %29 2 "index"
+OpMemberName %29 3 "flags"
+OpMemberName %29 4 "weight"
+OpName %31 "ps_main"
+OpName %32 "input"
+OpName %34 "output"
+OpName %1 "main"
+OpDecorate %2 BuiltIn FragCoord
+OpDecorate %6 Location 0
+OpDecorate %7 Location 1
+OpDecorate %7 Flat
+OpDecorate %10 Location 2
+OpDecorate %10 Flat
+OpDecorate %13 Location 3
+OpDecorate %15 Location 0
+OpDecorate %19 Block
+OpMemberDecorate %19 0 Offset 0
+OpMemberDecorate %19 1 Offset 16
+OpMemberDecorate %19 2 Offset 24
+OpMemberDecorate %19 3 Offset 28
+OpMemberDecorate %19 4 Offset 32
+OpMemberDecorate %19 5 Offset 44
+OpDecorate %20 DescriptorSet 0
+OpDecorate %20 Binding 1
+OpDecorate %23 DescriptorSet 0
+OpDecorate %23 Binding 10
+OpDecorate %26 DescriptorSet 0
+OpDecorate %26 Binding 17
+%3 = OpTypeFloat 32
+%4 = OpTypeVector %3 4
+%5 = OpTypePointer Input %4
+%2 = OpVariable %5 Input
+%6 = OpVariable %5 Input
+%8 = OpTypeInt 32 1
+%9 = OpTypePointer Input %8
+%7 = OpVariable %9 Input
+%11 = OpTypeInt 32 0
+%12 = OpTypePointer Input %11
+%10 = OpVariable %12 Input
+%14 = OpTypePointer Input %3
+%13 = OpVariable %14 Input
+%16 = OpTypePointer Output %4
+%15 = OpVariable %16 Output
+%17 = OpTypeVector %3 2
+%18 = OpTypeVector %3 3
+%19 = OpTypeStruct %4 %17 %8 %11 %18 %3
+%21 = OpTypePointer Uniform %19
+%20 = OpVariable %21 Uniform
+%22 = OpTypeImage %3 2D 0 0 0 1 Unknown
+%24 = OpTypePointer UniformConstant %22
+%23 = OpVariable %24 UniformConstant
+%25 = OpTypeSampler
+%27 = OpTypePointer UniformConstant %25
+%26 = OpVariable %27 UniformConstant
+%28 = OpTypeStruct %4
+%29 = OpTypeStruct %4 %4 %8 %11 %3
+%30 = OpTypeFunction %28 %29
+%35 = OpTypePointer Function %28
+%36 = OpConstantNull %28
+%37 = OpTypeSampledImage %22
+%40 = OpConstant %3 0.0
+%48 = OpConstant %8 0
+%49 = OpTypePointer Function %4
+%53 = OpConstant %8 5
+%54 = OpTypePointer Uniform %3
+%60 = OpConstant %3 1.0
+%63 = OpTypeBool
+%65 = OpConstant %8 3
+%70 = OpTypePointer Function %3
+%73 = OpTypeVoid
+%74 = OpTypeFunction %73
+%31 = OpFunction %28 None %30
+%32 = OpFunctionParameter %29
+%33 = OpLabel
+%34 = OpVariable %35 Function
+OpStore %34 %36
+%38 = OpCompositeExtract %4 %32 1
+%39 = OpVectorShuffle %17 %38 %38 0 1
+%41 = OpLoad %22 %23
+%42 = OpLoad %25 %26
+%43 = OpSampledImage %37 %41 %42
+%44 = OpImageSampleExplicitLod %4 %43 %39 Lod %40
+%45 = OpCompositeExtract %11 %32 3
+%47 = OpExtInst %17 %46 UnpackHalf2x16 %45
+%50 = OpAccessChain %49 %34 %48
+%51 = OpCompositeExtract %3 %32 4
+%52 = OpVectorTimesScalar %4 %44 %51
+%55 = OpAccessChain %54 %20 %53
+%56 = OpLoad %3 %55
+%57 = OpVectorTimesScalar %4 %52 %56
+%58 = OpCompositeExtract %8 %32 2
+%59 = OpConvertSToF %3 %58
+%61 = OpCompositeConstruct %4 %47 %59 %60
+%62 = OpFAdd %4 %57 %61
+OpStore %50 %62
+%64 = OpCompositeExtract %8 %32 2
+%66 = OpIEqual %63 %64 %65
+OpSelectionMerge %68 None
+OpBranchConditional %66 %67 %68
+%67 = OpLabel
+%69 = OpLoad %28 %34
+OpReturnValue %69
+%68 = OpLabel
+%71 = OpAccessChain %70 %34 %48 %65
+OpStore %71 %60
+%72 = OpLoad %28 %34
+OpReturnValue %72
+OpFunctionEnd
+%1 = OpFunction %73 None %74
+%75 = OpLabel
+%76 = OpLoad %4 %2
+%77 = OpLoad %4 %6
+%78 = OpLoad %8 %7
+%79 = OpLoad %11 %10
+%80 = OpLoad %3 %13
+%81 = OpCompositeConstruct %29 %76 %77 %78 %79 %80
+%82 = OpFunctionCall %28 %31 %81
+%83 = OpCompositeExtract %4 %82 0
+OpStore %15 %83
+OpReturn
+OpFunctionEnd

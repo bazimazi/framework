@@ -2,8 +2,11 @@
 // - memcpy, memset, memmove, memcmp: clang emits calls for struct copies, zero-init and loops.
 //   They are marked no_builtin so the optimizer cannot turn their bodies back into calls to
 //   themselves (infinite recursion).
-// - _fltused (x64): MSVC ABI marker referenced by any float use.
-// - __chkstk (x64): stack probe for frames larger than 4 KiB.
+// - _fltused (Windows x64): MSVC ABI marker referenced by any float use.
+// - __chkstk (Windows x64): stack probe for frames larger than 4 KiB.
+// On Linux (task 3-21) the mem functions stay hidden (-fvisibility=hidden; the debug exe, built
+// with default visibility, exports bmf_* only): an exported memcpy would interpose glibc's in
+// every system library loaded later. game.so carries its own copies, so it imports bmf_* only.
 // Under BMF_SANITIZE the CRT provides all of these (ASan intercepts the mem functions), so none
 // is defined here (D-09).
 #include "../bmf.h"
@@ -38,6 +41,7 @@ __attribute__((no_builtin)) void* memmove(void* dst, const void* src, size_t n) 
     return dst;
 }
 
+#if BMF_OS_WINDOWS   // MSVC ABI only: Linux needs neither (-fstack-clash-protection probes inline)
 int _fltused = 0x9875;
 
 // MSVC x64 stack probe. In: RAX = frame size. Touches every 4 KiB page from the caller's RSP
@@ -64,6 +68,7 @@ __asm__(
     "    pop %rcx\n"
     "    ret\n"
 );
+#endif // BMF_OS_WINDOWS
 
 #else
 // Portable versions (wasm32, arm64): byte loops. wasm normally inlines memory.copy/fill for
@@ -92,6 +97,16 @@ __attribute__((no_builtin)) void* memmove(void* dst, const void* src, size_t n) 
     }
     return dst;
 }
+#endif
+
+#if BMF_OS_MACOS || BMF_OS_IOS
+// Darwin (task 3-40): LLVM lowers a zero memset to a call of __bzero on x86_64 macOS and of bzero
+// on arm64 macOS and iOS (Darwin's libSystem has both; they are not ours to call, D-03), so the
+// runtime carries its own, hidden like the mem functions.
+void __bzero(void* dst, size_t n);
+void bzero(void* dst, size_t n);
+__attribute__((no_builtin)) void __bzero(void* dst, size_t n) { memset(dst, 0, n); }
+__attribute__((no_builtin)) void bzero(void* dst, size_t n) { memset(dst, 0, n); }
 #endif
 
 __attribute__((no_builtin)) int memcmp(const void* a, const void* b, size_t n) {

@@ -1,0 +1,21 @@
+texture2d(0) source stages fragment
+sampler(0) source_sampler stages fragment
+struct vs_in vertex_input
+  uint id vertex_index
+struct vs_out varyings
+  float4 position position
+  float2 uv location(0)
+struct ps_out fragment_output
+  float4 color target(0)
+function vertex vs_out vs_main(vs_in input)
+  block
+    var float2 uv = (construct:float2 (construct:float (&:uint (.id:uint input:vs_in) 1:uint)) (construct:float (>>:uint (.id:uint input:vs_in) 1:uint)))
+    var vs_out output
+    assign = (.position:float4 output:vs_out) (construct:float4 (-:float (*:float (.x:float uv:float2) 2.0:float) 1.0:float) (-:float 1.0:float (*:float (.y:float uv:float2) 2.0:float)) 0.0:float 1.0:float)
+    assign = (.uv:float2 output:vs_out) uv:float2
+    return output:vs_out
+function fragment ps_out ps_main(vs_out input)
+  block
+    var ps_out output
+    assign = (.color:float4 output:ps_out) (sample_level:float4 source:texture2d source_sampler:sampler (.uv:float2 input:vs_out) 0.0:float)
+    return output:ps_out

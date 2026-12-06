@@ -1,0 +1,62 @@
+<!doctype html>
+<!-- wgsl_check.html: the `wgsl` host check of build test (task 3-02). serve.exe (control mode)
+     serves it as index.html next to list.txt and the WGSL files shader.exe generated. For each file
+     the page creates the shader module (compilation messages = errors) and a render pipeline from
+     vs_main and ps_main: one vertex buffer with an attribute for every @location of vs_main's input
+     struct (formats from the member types), an rgba8unorm target, layout "auto". Each file gives
+     one line {"wgsl":NAME,"ok":0|1,"errors":[...]} through the dev server's bridge (the same
+     WebSocket protocol as bmf_web.js: 'h' hello, 'o' stdout text, 'x' exit code); the exit code is
+     the number of failed files (0 = all valid). -->
+<meta charset="utf-8">
+<title>WGSL check</title>
+<script type="module">
+const ws = new WebSocket("ws://" + location.host + "/ws");
+await new Promise(resolve => { ws.onopen = resolve; });
+ws.send("h");
+const print = line => ws.send("o" + line + "\n");
+const FORMATS = { f32: "float32", vec2f: "float32x2", vec3f: "float32x3", vec4f: "float32x4", u32: "uint32", i32: "sint32",
+                  vec2u: "uint32x2", vec3u: "uint32x3", vec4u: "uint32x4", vec2i: "sint32x2", vec3i: "sint32x3", vec4i: "sint32x4" };
+const SIZES = { float32: 4, float32x2: 8, float32x3: 12, float32x4: 16, uint32: 4, sint32: 4, uint32x2: 8, uint32x3: 12, uint32x4: 16,
+                sint32x2: 8, sint32x3: 12, sint32x4: 16 };
+let failed = 0;
+try {
+    const adapter = await navigator.gpu.requestAdapter();
+    const device = await adapter.requestDevice();
+    const names = (await (await fetch("list.txt")).text()).split("\n").map(s => s.trim()).filter(Boolean);
+    for (const name of names) {
+        const code = await (await fetch(name)).text();
+        const errors = [];
+        device.pushErrorScope("validation");
+        const module = device.createShaderModule({ code });
+        const info = await module.getCompilationInfo();
+        for (const m of info.messages) if (m.type === "error") errors.push(`${name}:${m.lineNum}:${m.linePos}: error: ${m.message}`);
+        // The vertex input struct of vs_main and its @location members.
+        const input = /fn vs_main\(\w+: (\w+)\)/.exec(code);
+        const attributes = [];
+        let offset = 0;
+        if (input) {
+            const body = new RegExp("struct " + input[1] + " \\{([^}]*)\\}").exec(code);
+            for (const m of (body ? body[1] : "").matchAll(/@location\((\d+)\) \w+: (\w+)/g)) {
+                const format = FORMATS[m[2]];
+                if (!format) { errors.push(`${name}: no vertex format for ${m[2]}`); continue; }
+                attributes.push({ shaderLocation: Number(m[1]), offset, format });
+                offset += SIZES[format];
+            }
+        }
+        device.createRenderPipeline({
+            layout: "auto",
+            vertex: { module, entryPoint: "vs_main", buffers: attributes.length ? [{ arrayStride: offset, attributes }] : [] },
+            fragment: { module, entryPoint: "ps_main", targets: [{ format: "rgba8unorm" }] },
+            primitive: { topology: "triangle-strip" },
+        });
+        const error = await device.popErrorScope();
+        if (error) errors.push(`${name}: ${error.message}`);
+        if (errors.length) failed++;
+        print(JSON.stringify({ wgsl: name, ok: errors.length ? 0 : 1, attributes: attributes.length, errors }));
+    }
+} catch (e) {
+    failed++;
+    print(JSON.stringify({ wgsl: "(page)", ok: 0, errors: [String(e)] }));
+}
+ws.send("x" + failed);
+</script>

@@ -1,0 +1,6 @@
+# games/_math golden scenario (task 3-22d): the saturating conversions. 100 ticks with `convert`
+# held: every tick 1 000 samples also go through bmf_f32_to_i32 (mostly outside the i32 range,
+# infinities and NaN included) and bmf_color_from_v4, plus the edges around +-2^31. No images:
+# the checkpoint hashes are the test (win64, Linux and wasm must agree).
+press convert 100
+step 100

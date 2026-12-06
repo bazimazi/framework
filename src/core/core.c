@@ -166,8 +166,10 @@ typedef struct core_flag {
 
 static const core_flag CORE_FLAGS[] = {
     { "--headless", "", "no window: offscreen target (D3D11 WARP), ticks as fast as possible" },
-    { "--control", "", "control protocol on stdin/stdout, starts paused (one request per line; `help` lists the commands)" },
-    { "--no-gpu", "", "null GPU backend (D-38): simulation only, the fastest tests" },
+    { "--control", "[socket]", "control protocol on stdin/stdout, starts paused (one request per line; `help` lists the commands); with socket: on the abstract Unix socket @bmf.<game> (Linux, Android; build android-control)" },
+    { "--gpu", "NAME", "GPU backend: d3d11, vulkan (Linux, Android; win64 debug and --agent builds), webgpu or null (default: the platform's)" },
+    { "--window", "NAME", "Linux window system: x11, wayland or auto (default: Wayland when WAYLAND_DISPLAY is set, else X11)" },
+    { "--no-gpu", "", "null GPU backend (D-38, = --gpu null): simulation only, the fastest tests" },
     { "--hardware-gpu", "", "with --headless: the hardware GPU instead of WARP (WARP when there is none; goldens are WARP images)" },
     { "--replay", "FILE", "play a .bmfr replay (made by `record` or the golden tests)" },
     { "--verify", "", "with --replay: check every recorded state hash (exit code 1 on a mismatch)" },
@@ -212,15 +214,19 @@ bmf_err bmf_core_parse_args(i32 count, const char* const* values, bmf_core_optio
     for (i32 i = 1; i < count; i++) {
         const char* flag = values[i];
         if (bmf_cstr_eq(flag, "--headless")) { out->headless = 1; continue; }
-        if (bmf_cstr_eq(flag, "--control")) { out->control = 1; continue; }
-        if (bmf_cstr_eq(flag, "--no-gpu")) { out->no_gpu = 1; continue; }
+        if (bmf_cstr_eq(flag, "--control")) {
+            out->control = 1;
+            if (i + 1 < count && bmf_cstr_eq(values[i + 1], "socket")) { out->control_socket = 1; i++; }   // task 3-35
+            continue;
+        }
+        if (bmf_cstr_eq(flag, "--no-gpu")) { out->gpu = BMF_CORE_GPU_NULL; continue; }
         if (bmf_cstr_eq(flag, "--hardware-gpu")) { out->hardware_gpu = 1; continue; }
         if (bmf_cstr_eq(flag, "--verify")) { out->verify = 1; continue; }
         if (bmf_cstr_eq(flag, "--profile")) { out->profile = 1; continue; }
         b32 takes_value = bmf_cstr_eq(flag, "--replay") || bmf_cstr_eq(flag, "--seed") ||
                           bmf_cstr_eq(flag, "--tick-rate") || bmf_cstr_eq(flag, "--scale") || bmf_cstr_eq(flag, "--size") ||
                           bmf_cstr_eq(flag, "--jobs") || bmf_cstr_eq(flag, "--save") || bmf_cstr_eq(flag, "--utc-day") ||
-                          bmf_cstr_eq(flag, "--simd");
+                          bmf_cstr_eq(flag, "--simd") || bmf_cstr_eq(flag, "--gpu") || bmf_cstr_eq(flag, "--window");
         if (!takes_value) {
             char names[512];
             i32 names_length = 0;
@@ -271,6 +277,23 @@ bmf_err bmf_core_parse_args(i32 count, const char* const* values, bmf_core_optio
                 return BMF_ERR_INVALID;
             }
             out->jobs = jobs;
+        } else if (bmf_cstr_eq(flag, "--gpu")) {
+            static const char* const names[5] = { 0, "null", "d3d11", "vulkan", "webgpu" };   // by bmf_core_gpu
+            out->gpu = BMF_CORE_GPU_DEFAULT;
+            for (i32 g = 1; g < 5; g++)
+                if (bmf_cstr_eq(value, names[g])) out->gpu = (bmf_core_gpu)g;
+            if (out->gpu == BMF_CORE_GPU_DEFAULT) {
+                bmf_fmt_buf(error, error_capacity, "--gpu \"%s\": expected d3d11, vulkan, webgpu or null", value);
+                return BMF_ERR_INVALID;
+            }
+        } else if (bmf_cstr_eq(flag, "--window")) {
+            if (bmf_cstr_eq(value, "auto")) out->window_system = BMF_WINDOW_SYSTEM_DEFAULT;
+            else if (BMF_OS_LINUX && bmf_cstr_eq(value, "x11")) out->window_system = BMF_WINDOW_SYSTEM_X11;
+            else if (BMF_OS_LINUX && bmf_cstr_eq(value, "wayland")) out->window_system = BMF_WINDOW_SYSTEM_WAYLAND;
+            else {
+                bmf_fmt_buf(error, error_capacity, BMF_OS_LINUX ? "--window \"%s\": expected x11, wayland or auto" : "--window \"%s\": only auto here (x11 and wayland are Linux window systems)", value);
+                return BMF_ERR_INVALID;
+            }
         } else if (bmf_cstr_eq(flag, "--simd")) {
             if (!bmf_cstr_eq(value, "baseline") && !bmf_cstr_eq(value, "auto")) {
                 bmf_fmt_buf(error, error_capacity, "--simd \"%s\": expected baseline or auto", value);
@@ -885,9 +908,21 @@ void bmf_core_print_error(const char* code, const char* detail) {
 
 // ---------------------------------------------------------------- game DLL (native debug)
 #if defined(BMF_GAME_LINK_DLL)
+// Linux (task 3-22b) never unloads a library (docs/decisions.md 2026-12-05) and dlopen of a path
+// that is loaded already returns that library, so every load there uses a new name: game_<n>.so
+// with n counting the loads; the previous copy's file is deleted after a swap (its mapping stays).
+// Windows alternates game_0.dll and game_1.dll and unloads the old one.
+#if BMF_OS_LINUX
+static const char CORE_DLL_SOURCE[] = "game.so";
+#else
+static const char CORE_DLL_SOURCE[] = "game.dll";
+#endif
+
 static struct {
-    char source_path[BMF_PLATFORM_PATH_MAX * 3];      // <exe dir>game.dll, written by the build
-    char copy_paths[2][BMF_PLATFORM_PATH_MAX * 3];    // <exe dir>game_0.dll, game_1.dll
+    char source_path[BMF_PLATFORM_PATH_MAX * 3];      // <exe dir>game.dll (game.so), written by the build
+    char copy_paths[2][BMF_PLATFORM_PATH_MAX * 3];    // <exe dir>game_0.dll, game_1.dll (Linux: game_<loads>.so)
+    char dir[BMF_PLATFORM_PATH_MAX * 3];              // <exe dir>
+    i32 loads;                                        // copies loaded so far (names the Linux copies)
     i32 current;                                      // index of the loaded copy
     bmf_library library;
     u64 game_build_id;                                // bmf_game_build_id() of the loaded copy
@@ -898,6 +933,10 @@ static struct {
 
 // Copies game.dll to copy `index`, loads it and calls bmf_game(). On failure nothing stays loaded.
 static const bmf_game_desc* core_dll_load(i32 index, bmf_library* out_library, u64* out_build_id, char* error, i32 error_capacity) {
+#if BMF_OS_LINUX
+    bmf_fmt_buf(core_dll.copy_paths[index], (i32)sizeof core_dll.copy_paths[index], "%sgame_%i.so", core_dll.dir, core_dll.loads);
+#endif
+    core_dll.loads++;
     bmf_file_map map;
     bmf_err err = bmf_platform_file_map(core_dll.source_path, &map);
     if (err != BMF_OK) {
@@ -937,7 +976,8 @@ const bmf_game_desc* bmf_core_dll_open(char* error, i32 error_capacity) {
         bmf_fmt_buf(error, error_capacity, "cannot find the folder of the exe");
         return 0;
     }
-    bmf_fmt_buf(core_dll.source_path, (i32)sizeof core_dll.source_path, "%sgame.dll", dir);
+    bmf_fmt_buf(core_dll.dir, (i32)sizeof core_dll.dir, "%s", dir);
+    bmf_fmt_buf(core_dll.source_path, (i32)sizeof core_dll.source_path, "%s%s", dir, CORE_DLL_SOURCE);
     bmf_fmt_buf(core_dll.copy_paths[0], (i32)sizeof core_dll.copy_paths[0], "%sgame_0.dll", dir);
     bmf_fmt_buf(core_dll.copy_paths[1], (i32)sizeof core_dll.copy_paths[1], "%sgame_1.dll", dir);
     bmf_platform_file_watch_init(&core_dll.watch, core_dll.source_path, bmf_platform_time_ns());
@@ -964,11 +1004,13 @@ static bmf_core_swap_result core_dll_reload_now(i64 since_ns, char* error, i32 e
     bmf_core_swap_result result = game ? bmf_core_swap_game(game, error, error_capacity) : BMF_CORE_SWAP_REJECTED;
     if (result == BMF_CORE_SWAP_REJECTED) {
         if (library) bmf_platform_library_unload(library);
+        if (BMF_OS_LINUX) bmf_platform_file_delete(core_dll.copy_paths[next]);   // stays loaded, unused (never unloaded)
         core_dll.game_build_id = old_build_id;
         bmf_json_key(&w, "state"); bmf_json_string(&w, "rejected");
         bmf_json_key(&w, "detail"); bmf_json_string(&w, error);
     } else {
         bmf_platform_library_unload(core_dll.library);
+        if (BMF_OS_LINUX) bmf_platform_file_delete(core_dll.copy_paths[core_dll.current]);   // the old copy's mapping stays
         core_dll.library = library;
         core_dll.current = next;
         bmf_json_key(&w, "state"); bmf_json_string(&w, result == BMF_CORE_SWAP_KEPT ? "kept" : "reset");
@@ -1013,6 +1055,18 @@ u64 bmf_core_build_id(void) {
 }
 
 // ---------------------------------------------------------------- display and frame loop
+// The GPU backend of a run (task 3-10): the explicit --gpu choice, else the platform's.
+static bmf_gpu_backend core_gpu_backend(bmf_core_gpu gpu) {
+    switch (gpu) {
+    case BMF_CORE_GPU_NULL: return BMF_GPU_BACKEND_NULL;
+    case BMF_CORE_GPU_D3D11: return BMF_GPU_BACKEND_D3D11;
+    case BMF_CORE_GPU_VULKAN: return BMF_GPU_BACKEND_VULKAN;
+    case BMF_CORE_GPU_WEBGPU: return BMF_GPU_BACKEND_WEBGPU;
+    case BMF_CORE_GPU_DEFAULT: break;
+    }
+    return BMF_OS_WEB ? BMF_GPU_BACKEND_WEBGPU : BMF_OS_WINDOWS ? BMF_GPU_BACKEND_D3D11 : BMF_OS_LINUX || BMF_OS_ANDROID ? BMF_GPU_BACKEND_VULKAN : BMF_GPU_BACKEND_NULL;   // Android: task 3-33
+}
+
 bmf_err bmf_core_display_open(char* error, i32 error_capacity) {
     BMF_ASSERT(core.running && !core.display_open);
     error[0] = 0;
@@ -1020,9 +1074,10 @@ bmf_err bmf_core_display_open(char* error, i32 error_capacity) {
     i32 height = core.options.height > 0 ? core.options.height : BMF_CORE_DEFAULT_HEIGHT;
     bmf_window_size size = { width, height, 1.0f };
     if (!core.options.headless) {
-        bmf_window_desc window = { core.game.name, width, height, 0 };
+        bmf_window_desc window = { core.game.name, width, height, 0, (bmf_window_system)core.options.window_system };
         if (!bmf_platform_window_open(&window)) {
-            bmf_fmt_buf(error, error_capacity, "the window could not be opened");
+            const char* why = bmf_platform_window_failure();
+            bmf_fmt_buf(error, error_capacity, why[0] ? "the window could not be opened: %s" : "the window could not be opened", why);
             return BMF_ERR_IO;
         }
         core.window_open = 1;
@@ -1030,15 +1085,24 @@ bmf_err bmf_core_display_open(char* error, i32 error_capacity) {
     }
     bmf_gpu_desc gpu;
     bmf_memset(&gpu, 0, sizeof gpu);
-    gpu.backend = core.options.no_gpu ? BMF_GPU_BACKEND_NULL : BMF_OS_WEB ? BMF_GPU_BACKEND_WEBGPU : BMF_GPU_BACKEND_D3D11;
+    gpu.backend = core_gpu_backend(core.options.gpu);
     gpu.window = core.window_open ? bmf_platform_window_native() : 0;
     gpu.surface_width = size.width > 0 ? size.width : 1;
     gpu.surface_height = size.height > 0 ? size.height : 1;
-    gpu.software = core.options.headless && !core.options.hardware_gpu;   // --hardware-gpu (task 2-06): hardware first, WARP as the fallback
+    gpu.software = core.options.headless && !core.options.hardware_gpu;   // --hardware-gpu (task 2-06): hardware first, WARP (a CPU device) as the fallback
     gpu.vsync = !core.options.headless;
     gpu.debug_layer = BMF_DEBUG;
     gpu.timing = BMF_PROTOCOL_ENABLED;   // GPU pass times for `profile` (task 2-40): debug and BMF_AGENT builds
     if (bmf_gpu_init(&gpu) != BMF_OK) {
+        if (core.options.gpu != BMF_CORE_GPU_DEFAULT) {   // an explicit --gpu backend never falls back (task 3-10)
+            bmf_fmt_buf(error, error_capacity, "--gpu %s: %s", bmf_gpu_backend_name(gpu.backend), bmf_gpu_unavailable_reason());
+            if (core.window_open) bmf_platform_window_close();
+            core.window_open = 0;
+            return BMF_ERR_UNSUPPORTED;
+        }
+        // The default backend could not start (Linux or Android without a usable Vulkan device): say
+        // why, since a phone shows no picture then (task 3-33).
+        bmf_log(BMF_LOG_WARN, "gpu: %s unavailable, the null backend instead: %s", bmf_gpu_backend_name(gpu.backend), bmf_gpu_unavailable_reason());
         gpu.backend = BMF_GPU_BACKEND_NULL;
         bmf_gpu_init(&gpu);   // the null backend always starts
     }
@@ -1202,7 +1266,8 @@ b32 bmf_core_frame(void) {
     core_frame_finish(frame_start);
     // An occluded window (covered, locked session) presents nothing and begin_frame does not
     // wait then: sleep instead of spinning. The clock still runs, so ticks keep real time.
-    if (!surface_usable && core.window_open) bmf_platform_sleep_ns(16000000);
+    // The null backend in a window (--gpu null, or no Vulkan device on Linux) presents nothing either.
+    if ((!surface_usable || bmf_gpu_backend_active() == BMF_GPU_BACKEND_NULL) && core.window_open) bmf_platform_sleep_ns(16000000);
     if (protocol_running && core.options.headless) bmf_platform_sleep_ns(1000000);   // real time without vsync
     return !core.quit;
 }
@@ -1220,8 +1285,19 @@ bmf_err bmf_core_capture_begin(i32 width, i32 height) {
     b32 same_size = width == core.view.width && height == core.view.height;
     bmf_draw2d_view view = { width, height, same_size ? core.view.dpi_scale : 1.0f };
     bmf_gpu_texture target = { 0 };
-    b32 temporary = !(same_size && core.offscreen.id);
-    if (temporary) {
+    // A windowed shot of the view's size (task 3-27) is the frame presented to the window: rendered
+    // into the surface, read back before end_frame presents it, where the backend can read its
+    // surface (bmf_gpu_surface_readable: Vulkan). Otherwise, or when the window cannot be shown
+    // this frame (minimized, a resize not applied yet), an offscreen render as headless.
+    b32 window_shot = core.window_open && same_size && bmf_gpu_surface_readable();
+    if (window_shot && !bmf_gpu_begin_frame()) {
+        bmf_gpu_end_frame();
+        window_shot = 0;
+    }
+    b32 temporary = !window_shot && !(same_size && core.offscreen.id);
+    if (window_shot) {
+        target = bmf_gpu_surface();
+    } else if (temporary) {
         bmf_gpu_texture_desc desc;
         bmf_memset(&desc, 0, sizeof desc);
         desc.format = bmf_gpu_surface_format();
@@ -1235,7 +1311,7 @@ bmf_err bmf_core_capture_begin(i32 width, i32 height) {
     }
     core.view = view;   // what bmf_core_draw gives the game as ctx.view_size
     bmf_draw2d_begin_frame(&core.memory.frame, view);
-    bmf_gpu_begin_frame();
+    if (!window_shot) bmf_gpu_begin_frame();
     bmf_core_draw(bmf_core_alpha());
     bmf_gpu_pass_desc pass;
     bmf_memset(&pass, 0, sizeof pass);
@@ -1305,6 +1381,14 @@ i32 bmf_core_run_begin(const bmf_game_desc* game, const bmf_core_options* option
                                                                 : "--replay needs a debug build or a release build with BMF_AGENT=1");
         return 1;
     }
+    // An explicit --gpu backend this build does not have stops the run before anything starts
+    // (task 3-10; one that is compiled but cannot start stops it at bmf_core_display_open).
+    bmf_gpu_backend backend = core_gpu_backend(options->gpu);
+    if (options->gpu != BMF_CORE_GPU_DEFAULT && bmf_gpu_backend_missing(backend)) {
+        bmf_fmt_buf(error, (i32)sizeof error, "--gpu %s: %s", bmf_gpu_backend_name(backend), bmf_gpu_backend_missing(backend));
+        bmf_core_print_error("gpu_backend_unavailable", error);
+        return 1;
+    }
     bmf_core_options run_options = *options;
 #if BMF_PROTOCOL_ENABLED
     if (options->replay_path) {
@@ -1325,6 +1409,18 @@ i32 bmf_core_run_begin(const bmf_game_desc* game, const bmf_core_options* option
         return 1;
     }
 #if BMF_PROTOCOL_ENABLED
+    // --control socket (task 3-35): listening before the window opens, so a client that connects
+    // early gets the start line (and an error line) the moment it comes.
+    if (options->control_socket) {
+        char socket_name[128];
+        bmf_fmt_buf(socket_name, (i32)sizeof socket_name, "bmf.%s", core.game.name);
+        if (bmf_platform_control_socket_open(socket_name, error, (i32)sizeof error) != BMF_OK) {
+            bmf_core_print_error("control_socket_failed", error);
+            return 1;
+        }
+    }
+#endif
+#if BMF_PROTOCOL_ENABLED
     if (options->replay_path && options->verify && !options->control) {
         // Verification needs no display: every tick as fast as possible, then the verdict.
         if (bmf_replay_play_begin(options->replay_path, 1, error, (i32)sizeof error) != BMF_OK) {
@@ -1336,8 +1432,9 @@ i32 bmf_core_run_begin(const bmf_game_desc* game, const bmf_core_options* option
         return bmf_replay_verified() ? 0 : 1;
     }
 #endif
-    if (bmf_core_display_open(error, (i32)sizeof error) != BMF_OK) {
-        bmf_core_print_error("window_failed", error);
+    err = bmf_core_display_open(error, (i32)sizeof error);
+    if (err != BMF_OK) {
+        bmf_core_print_error(err == BMF_ERR_UNSUPPORTED ? "gpu_backend_unavailable" : "window_failed", error);
         return 1;
     }
 #if BMF_PROTOCOL_ENABLED
@@ -1348,14 +1445,26 @@ i32 bmf_core_run_begin(const bmf_game_desc* game, const bmf_core_options* option
     }
 #endif
     bmf_core_audio_open(core.options.headless);   // headless: the null device (agents hear nothing)
-    // The game's baked assets, when there are any: <exe folder>/game.pak (1B-32). A damaged pak
-    // stops the run (a silent fallback would hide it).
+    // The game's baked assets, when there are any: <exe folder>/game.pak (1B-32); in an Android APK
+    // its stored assets/game.pak, viewed through AAssetManager (task 3-32a). A damaged pak stops the
+    // run (a silent fallback would hide it).
+    bmf_file_map apk_pak = { 0, 0 };
+#if BMF_OS_ANDROID
+    apk_pak = bmf_android_pak();
+#endif
     char pak_path[BMF_PLATFORM_PATH_MAX];
-    i32 exe_dir_length = bmf_platform_exe_dir(pak_path, (i32)sizeof pak_path - 16);
+    i32 exe_dir_length = apk_pak.data ? 0 : bmf_platform_exe_dir(pak_path, (i32)sizeof pak_path - 16);
     bmf_file_info pak_info;
     if (exe_dir_length > 0) bmf_memcpy(pak_path + exe_dir_length, "game.pak", 9);
-    if (exe_dir_length > 0 && bmf_platform_file_info(pak_path, &pak_info) == BMF_OK &&
-        bmf_asset_open_file(pak_path, 1, error, (i32)sizeof error) != BMF_OK) {
+    b32 pak_failed = 0;
+    if (apk_pak.data) {
+        char reason[BMF_CORE_ERROR_MAX];
+        pak_failed = bmf_asset_open_memory(apk_pak.data, apk_pak.size, 1, reason, (i32)sizeof reason) != BMF_OK;
+        if (pak_failed) bmf_fmt_buf(error, (i32)sizeof error, "assets/game.pak (APK): %s", reason);
+    } else if (exe_dir_length > 0 && bmf_platform_file_info(pak_path, &pak_info) == BMF_OK) {
+        pak_failed = bmf_asset_open_file(pak_path, 1, error, (i32)sizeof error) != BMF_OK;
+    }
+    if (pak_failed) {
         bmf_core_audio_close();
         bmf_core_print_error("pak_invalid", error);
         bmf_core_display_close();
@@ -1370,7 +1479,9 @@ i32 bmf_core_run_begin(const bmf_game_desc* game, const bmf_core_options* option
     bmf_json_key(&w, "tick_rate"); bmf_json_i64(&w, core.ctx.tick_rate);
     bmf_json_key(&w, "seed"); bmf_json_u64(&w, core.ctx.seed);
     bmf_json_key(&w, "mode"); bmf_json_string(&w, core.options.headless ? "headless" : "windowed");
-    bmf_json_key(&w, "gpu"); bmf_json_string(&w, bmf_gpu_backend_active() == BMF_GPU_BACKEND_D3D11 ? "d3d11" : bmf_gpu_backend_active() == BMF_GPU_BACKEND_WEBGPU ? "webgpu" : "null");
+    if (core.window_open) { bmf_json_key(&w, "window"); bmf_json_string(&w, bmf_platform_window_system()); }   // win32, x11, wayland, web (task 3-24)
+    bmf_json_key(&w, "gpu"); bmf_json_string(&w, bmf_gpu_backend_name(bmf_gpu_backend_active()));
+    bmf_json_key(&w, "software"); bmf_json_i64(&w, bmf_gpu_adapter_software() ? 1 : 0);
     bmf_json_key(&w, "assets"); bmf_json_i64(&w, bmf_asset_count());
 #if defined(BMF_GAME_LINK_DLL)
     bmf_json_key(&w, "link"); bmf_json_string(&w, "dll");
@@ -1416,6 +1527,7 @@ i32 bmf_core_run_end(void) {
     bmf_json_key(&w, "frames"); bmf_json_i64(&w, core.stats.frames);
     bmf_json_object_end(&w);
     core_write_line(&w, line);
+    bmf_platform_control_socket_close();   // --control socket: the client sees the end after the quit line (task 3-35)
     bmf_core_audio_close();   // voices may play pak sounds: stop them before the pak goes
     bmf_asset_close();
     bmf_core_display_close();

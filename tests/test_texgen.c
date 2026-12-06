@@ -459,6 +459,7 @@ static void test_texgen_atlas(bmf_test* t) {
     bmf_tex_gen_atlas_release();
 }
 
+#if BMF_OS_WINDOWS   // D3D11
 // ---------------------------------------------------------------- asset.texgen_d3d11
 // The sample sprites drawn on WARP through draw2d: scaled up (bilinear), rotated and tinted over
 // a gray background. The solid red sprite drawn 4x must stay pure red up to 1 pixel inside its
@@ -507,3 +508,4 @@ static void test_texgen_d3d11(bmf_test* t) {
     bmf_draw2d_shutdown();
     bmf_gpu_shutdown();
 }
+#endif

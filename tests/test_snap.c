@@ -163,7 +163,9 @@ static void test_snap_slots(bmf_test* t) {
 }
 
 // ---------------------------------------------------------------- snap.nonfinite
+#if BMF_OS_WINDOWS || BMF_OS_LINUX
 static void crash_test_delete_dump(const char* text);   // tests/test_crash.c
+#endif
 
 static void test_snap_nonfinite(bmf_test* t) {
     char hash[128];
@@ -185,7 +187,7 @@ static void test_snap_nonfinite(bmf_test* t) {
     snap_test_hash(t, hash, (i32)sizeof hash, __LINE__);   // finite again before the checkpoint at tick 60
     snap_test_finish();
 
-#if BMF_OS_WINDOWS && BMF_DEBUG
+#if (BMF_OS_WINDOWS || BMF_OS_LINUX) && BMF_DEBUG
     // Every other hash pass asserts in debug builds: here the session recording's checkpoint at tick 60.
     static char out[1 << 14];
     const char* script = "set numerator 0\nset divisor 0\nstep 70\nhash\n";

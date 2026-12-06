@@ -1,0 +1,109 @@
+; Expected SPIR-V of tests/shaders/color.bsl, vertex stage (task 3-04a, shader.spirv_module).
+; Written by hand from the source and the mapping in tools/shader/shader_spirv.c; every
+; instruction is explained after its ';'. The test compares the disassembly with this file with
+; the comments (and blank lines) removed; the header words are checked separately (magic
+; 0x07230203, version 0x00010000, generator 0x424d0001, bound 64, schema 0).
+OpCapability Shader                                   ; the only capability: graphics shaders
+OpMemoryModel Logical GLSL450                         ; logical addressing (no pointers in values), the GLSL memory model
+OpEntryPoint Vertex %1 "main" %2 %6 %9 %11            ; entry %1 "main"; interface: every Input and Output variable
+OpName %2 "input.position"                            ; vs_in.position : attr(0)
+OpName %6 "input.color"                               ; vs_in.color : attr(1)
+OpName %9 "output.position"                           ; vs_out.position : position
+OpName %11 "output.color"                             ; vs_out.color, varying location 0
+OpName %12 "params"                                   ; the uniform(0) block's struct type ...
+OpMemberName %12 0 "target_size"                      ; ... and its members in source order
+OpMemberName %12 1 "depth"
+OpMemberName %12 2 "unused"
+OpName %13 "params"                                   ; the uniform block variable
+OpName %15 "vs_out"                                   ; the varyings struct (a plain struct: the function's return type)
+OpMemberName %15 0 "position"
+OpMemberName %15 1 "color"
+OpName %16 "vs_in"                                    ; the vertex input struct (the function's parameter type)
+OpMemberName %16 0 "position"
+OpMemberName %16 1 "color"
+OpName %18 "vs_main"                                  ; the source's vertex function
+OpName %19 "input"                                    ; its parameter
+OpName %21 "output"                                   ; its local `vs_out output;` (assigned: a Function variable)
+OpName %1 "main"                                      ; the entry point wrapper
+OpDecorate %2 Location 0                              ; attr(0) = vertex location 0
+OpDecorate %6 Location 1                              ; attr(1)
+OpDecorate %9 BuiltIn Position                        ; position = clip-space Position (D3D's y up; the backend flips the viewport)
+OpDecorate %11 Location 0                             ; the first varying after position: location 0
+OpDecorate %12 Block                                  ; uniform blocks are Block structs ...
+OpMemberDecorate %12 0 Offset 0                       ; ... with the checker's std140 offsets: float2 at 0
+OpMemberDecorate %12 1 Offset 8                       ; float at 8
+OpMemberDecorate %12 2 Offset 12                      ; float at 12 (16 bytes in all)
+OpDecorate %13 DescriptorSet 0                        ; every resource is in set 0 ...
+OpDecorate %13 Binding 0                              ; ... uniform(0) at binding 0
+%3 = OpTypeFloat 32                                   ; float
+%4 = OpTypeVector %3 2                                ; float2
+%5 = OpTypePointer Input %4                           ; pointer types per storage class and pointee, each once
+%2 = OpVariable %5 Input                              ; input.position (float2)
+%7 = OpTypeVector %3 4                                ; float4
+%8 = OpTypePointer Input %7
+%6 = OpVariable %8 Input                              ; input.color (float4)
+%10 = OpTypePointer Output %7
+%9 = OpVariable %10 Output                            ; output.position
+%11 = OpVariable %10 Output                           ; output.color
+%12 = OpTypeStruct %4 %3 %3                           ; params { float2 target_size; float depth; float unused; }
+%14 = OpTypePointer Uniform %12
+%13 = OpVariable %14 Uniform                          ; the uniform(0) block
+%15 = OpTypeStruct %7 %7                              ; vs_out { float4 position; float4 color; }
+%16 = OpTypeStruct %4 %7                              ; vs_in { float2 position; float4 color; }
+%17 = OpTypeFunction %15 %16                          ; vs_out (vs_in)
+%22 = OpTypePointer Function %15                      ; the local's pointer type
+%23 = OpConstantNull %15                              ; zero for a local declared without a value
+%24 = OpTypeInt 32 1                                  ; int: access chain indices are int constants
+%25 = OpConstant %24 0                                ; member 0
+%26 = OpTypePointer Function %7                       ; pointer to output.position / output.color
+%30 = OpTypePointer Uniform %4                        ; pointer to target_size
+%35 = OpConstant %3 2.0                               ; the literal 2.0 (each constant once)
+%37 = OpConstant %3 1.0                               ; the literal 1.0
+%47 = OpConstant %24 1                                ; member 1
+%48 = OpTypePointer Uniform %3                        ; pointer to depth
+%55 = OpTypeVoid                                      ; main's return type
+%56 = OpTypeFunction %55                              ; void main()
+%18 = OpFunction %15 None %17                         ; vs_out vs_main(vs_in input)
+%19 = OpFunctionParameter %16                         ; input (never assigned: used as an SSA value)
+%20 = OpLabel                                         ; the first block
+%21 = OpVariable %22 Function                         ; vs_out output (Function variables come first)
+OpStore %21 %23                                       ; `vs_out output;` = zero
+%27 = OpAccessChain %26 %21 %25                       ; &output.position (the target is evaluated first)
+%28 = OpCompositeExtract %4 %19 0                     ; input.position
+%29 = OpCompositeExtract %3 %28 0                     ; .x
+%31 = OpAccessChain %30 %13 %25                       ; &target_size in the uniform block
+%32 = OpLoad %4 %31                                   ; target_size
+%33 = OpCompositeExtract %3 %32 0                     ; .x
+%34 = OpFDiv %3 %29 %33                               ; input.position.x / target_size.x
+%36 = OpFMul %3 %34 %35                               ; ... * 2.0
+%38 = OpFSub %3 %36 %37                               ; ... - 1.0
+%39 = OpCompositeExtract %4 %19 0                     ; input.position (again: every read is evaluated where it is written)
+%40 = OpCompositeExtract %3 %39 1                     ; .y
+%41 = OpAccessChain %30 %13 %25                       ; &target_size
+%42 = OpLoad %4 %41
+%43 = OpCompositeExtract %3 %42 1                     ; target_size.y
+%44 = OpFDiv %3 %40 %43                               ; input.position.y / target_size.y
+%45 = OpFMul %3 %44 %35                               ; ... * 2.0
+%46 = OpFSub %3 %37 %45                               ; 1.0 - ...
+%49 = OpAccessChain %48 %13 %47                       ; &depth
+%50 = OpLoad %3 %49                                   ; depth
+%51 = OpCompositeConstruct %7 %38 %46 %50 %37         ; float4(x, y, depth, 1.0)
+OpStore %27 %51                                       ; output.position = ...
+%52 = OpAccessChain %26 %21 %47                       ; &output.color
+%53 = OpCompositeExtract %7 %19 1                     ; input.color
+OpStore %52 %53                                       ; output.color = input.color
+%54 = OpLoad %15 %21                                  ; output
+OpReturnValue %54                                     ; return output
+OpFunctionEnd
+%1 = OpFunction %55 None %56                          ; void main()
+%57 = OpLabel
+%58 = OpLoad %4 %2                                    ; the inputs ...
+%59 = OpLoad %7 %6
+%60 = OpCompositeConstruct %16 %58 %59                ; ... into a vs_in
+%61 = OpFunctionCall %15 %18 %60                      ; vs_main(input)
+%62 = OpCompositeExtract %7 %61 0                     ; result.position ...
+OpStore %9 %62                                        ; ... to the Position output
+%63 = OpCompositeExtract %7 %61 1                     ; result.color ...
+OpStore %11 %63                                       ; ... to location 0
+OpReturn
+OpFunctionEnd

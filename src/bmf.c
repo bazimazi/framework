@@ -2,7 +2,8 @@
 // build.c writes a generated root that defines exactly one build mode and then includes this
 // file (and, depending on the mode, the game's game.c or the test runner after it):
 //   BMF_BUILD_RUNTIME_EXE   the runtime exe; plus BMF_GAME_LINK_DLL (debug, D-13) or
-//                           BMF_GAME_LINK_STATIC (release: game.c is included after this file)
+//                           BMF_GAME_LINK_STATIC (release: game.c is included after this file);
+//                           on Android also the APK's libbmf.so, with BMF_ANDROID_ACTIVITY (3-31)
 //   BMF_BUILD_GAME_DLL      a game DLL for hot reload (game.c is included after this file)
 //   BMF_BUILD_TESTS         the unit-test runner (tools/test/test_main.c provides the entry)
 //   BMF_BUILD_TOOL          a tool built on the engine (the baker: tools/bake/bake_main.c provides
@@ -73,9 +74,49 @@
 #include "platform/web/web_platform.c"
 #include "platform/web/web_audio.c"
 #endif
+// Android shares the Linux core files (system calls, memory, files, time, threads, crash reports;
+// task 3-31) and has its own window, input, lifecycle and audio (task 3-32): no X11, Wayland,
+// evdev, PipeWire or ALSA code is compiled for it.
+#if BMF_OS_LINUX || BMF_OS_ANDROID
+#include "platform/linux/linux_syscall.h"
+#endif
+#if BMF_OS_ANDROID
+#include "platform/android/android_api.h"
+#endif
+#if BMF_OS_LINUX || BMF_OS_ANDROID
+#include "platform/linux/linux_core.c"
+#include "platform/linux/linux_crash.c"
+#include "platform/linux/linux_control.c"   // `--control socket` (task 3-35)
+#endif
+#if BMF_OS_LINUX
+#include "platform/linux/linux_gamepad.c"
+#include "platform/linux/linux_window.c"
+#include "platform/linux/linux_x11.c"
+#include "platform/linux/linux_wayland.c"
+#include "platform/linux/linux_audio.c"
+#endif
+#if BMF_OS_ANDROID || defined(BMF_BUILD_TESTS)
+#include "platform/android/android_input.c"   // pure: Android callbacks and input to bmf events (every test runner tests it)
+#endif
+#if BMF_OS_ANDROID
+#include "platform/android/android_main.c"    // window, events, gamepads; with BMF_ANDROID_ACTIVITY the APK's entry
+#endif
+#if BMF_OS_ANDROID || defined(BMF_BUILD_TESTS)
+#include "platform/android/android_audio.c"   // AAudio (task 3-34); its rules run against a fake stream in every test runner
+#endif
+// macOS and iOS (task 3-40): the platform skeleton, completed by 3-42 (macOS) and 3-45 (iOS).
+#if BMF_OS_MACOS || BMF_OS_IOS
+#include "platform/apple/apple_core.c"
+#endif
 
 #if BMF_OS_WINDOWS
 #include "gpu/d3d11/gpu_d3d11.c"
+#endif
+#if BMF_OS_MACOS || BMF_OS_IOS
+#include "out/gen/shaders_ids.h"   // the shader ids only: Apple has the null GPU until Metal (3-43; build.c)
+#endif
+#if BMF_GPU_HAS_VULKAN
+#include "gpu/vulkan/gpu_vulkan.c"   // win64 debug and BMF_AGENT builds (A-15), every Linux build (3-27; gpu.h)
 #endif
 #if BMF_OS_WEB
 #include "out/gen/shaders_web.h"   // shader ids and WGSL sources (build.c)
@@ -133,6 +174,29 @@
 #error "bmf.c: the web has no DLLs: web runtimes link the game statically (build.c does this)"
 #endif
 #include "platform/web/web_main.c"
+#endif
+#if defined(BMF_BUILD_RUNTIME_EXE) && BMF_OS_LINUX
+#include "platform/linux/linux_main.c"
+#endif
+// Android (task 3-31): the headless runner `game` (an executable for adb shell) enters like Linux;
+// the APK's libbmf.so (BMF_ANDROID_ACTIVITY) enters at ANativeActivity_onCreate (android_main.c,
+// included with the platform files above, task 3-32a). Both link the game statically (no hot reload
+// on a phone).
+#if defined(BMF_BUILD_RUNTIME_EXE) && BMF_OS_ANDROID
+#if defined(BMF_GAME_LINK_DLL)
+#error "bmf.c: Android runtimes link the game statically (build.c does this)"
+#endif
+#if !defined(BMF_ANDROID_ACTIVITY)
+#include "platform/linux/linux_main.c"
+#endif
+#endif
+// macOS and iOS (task 3-40): LC_MAIN enters at bmf_apple_main (apple_core.c); every configuration
+// links the game statically (build.c).
+#if defined(BMF_BUILD_RUNTIME_EXE) && (BMF_OS_MACOS || BMF_OS_IOS)
+#if defined(BMF_GAME_LINK_DLL)
+#error "bmf.c: Apple runtimes link the game statically (build.c does this)"
+#endif
+#include "platform/apple/apple_main.c"
 #endif
 
 #if defined(BMF_BUILD_GAME_DLL) && BMF_OS_WINDOWS

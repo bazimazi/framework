@@ -3,7 +3,7 @@
 //
 // Games call the bmf_draw_* functions during their draw callback; the engine brackets a frame
 // with bmf_draw2d_begin_frame and renders with bmf_draw2d_flush inside a GPU pass. Every shape is
-// one 48-byte instance of a single pipeline (draw2d.hlsl); the pixel shader picks an SDF by
+// one 48-byte instance of a single pipeline (shaders/draw2d.bsl); the fragment function picks an SDF by
 // `kind` (task 1A-20b).
 //
 // Order: each submit names a layer (0..255). Instances draw in layer order. Within a layer they
@@ -60,7 +60,7 @@ typedef enum bmf_draw_kind {
     BMF_DRAW_KIND_COUNT = 7,
 } bmf_draw_kind;
 
-// One instance, 48 bytes, the per-instance vertex stream of draw2d.hlsl (locations in brackets).
+// One instance, 48 bytes, the per-instance vertex stream of shaders/draw2d.bsl (attr locations in brackets).
 // All lengths are target pixels. f16 fields are IEEE half floats (round to nearest even,
 // saturated to 65504).
 typedef struct bmf_draw_instance {

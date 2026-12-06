@@ -1,0 +1,81 @@
+; Expected SPIR-V of tests/shaders/texture.bsl, fragment stage: a full-target quad from vertex_index, sampled with sample_level (task 3-04b,
+; shader.spirv_coverage): OpTypeImage/OpTypeSampler in UniformConstant at bindings 8+N / 16+N, combined
+; by OpSampledImage and read with OpImageSampleExplicitLod Lod.
+; Header words: the test checks magic, version and generator; the comment lines are not compared.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %1 "main" %2 %6 %9
+OpExecutionMode %1 OriginUpperLeft
+OpName %2 "input.position"
+OpName %6 "input.uv"
+OpName %9 "output.color"
+OpName %12 "source"
+OpName %15 "source_sampler"
+OpName %17 "ps_out"
+OpMemberName %17 0 "color"
+OpName %18 "vs_out"
+OpMemberName %18 0 "position"
+OpMemberName %18 1 "uv"
+OpName %20 "ps_main"
+OpName %21 "input"
+OpName %23 "output"
+OpName %1 "main"
+OpDecorate %2 BuiltIn FragCoord
+OpDecorate %6 Location 0
+OpDecorate %9 Location 0
+OpDecorate %12 DescriptorSet 0
+OpDecorate %12 Binding 8
+OpDecorate %15 DescriptorSet 0
+OpDecorate %15 Binding 16
+%3 = OpTypeFloat 32
+%4 = OpTypeVector %3 4
+%5 = OpTypePointer Input %4
+%2 = OpVariable %5 Input
+%7 = OpTypeVector %3 2
+%8 = OpTypePointer Input %7
+%6 = OpVariable %8 Input
+%10 = OpTypePointer Output %4
+%9 = OpVariable %10 Output
+%11 = OpTypeImage %3 2D 0 0 0 1 Unknown
+%13 = OpTypePointer UniformConstant %11
+%12 = OpVariable %13 UniformConstant
+%14 = OpTypeSampler
+%16 = OpTypePointer UniformConstant %14
+%15 = OpVariable %16 UniformConstant
+%17 = OpTypeStruct %4
+%18 = OpTypeStruct %4 %7
+%19 = OpTypeFunction %17 %18
+%24 = OpTypePointer Function %17
+%25 = OpConstantNull %17
+%26 = OpTypeInt 32 1
+%27 = OpConstant %26 0
+%28 = OpTypePointer Function %4
+%30 = OpTypeSampledImage %11
+%32 = OpConstant %3 0.0
+%38 = OpTypeVoid
+%39 = OpTypeFunction %38
+%20 = OpFunction %17 None %19
+%21 = OpFunctionParameter %18
+%22 = OpLabel
+%23 = OpVariable %24 Function
+OpStore %23 %25
+%29 = OpAccessChain %28 %23 %27
+%31 = OpCompositeExtract %7 %21 1
+%33 = OpLoad %11 %12
+%34 = OpLoad %14 %15
+%35 = OpSampledImage %30 %33 %34
+%36 = OpImageSampleExplicitLod %4 %35 %31 Lod %32
+OpStore %29 %36
+%37 = OpLoad %17 %23
+OpReturnValue %37
+OpFunctionEnd
+%1 = OpFunction %38 None %39
+%40 = OpLabel
+%41 = OpLoad %4 %2
+%42 = OpLoad %7 %6
+%43 = OpCompositeConstruct %18 %41 %42
+%44 = OpFunctionCall %17 %20 %43
+%45 = OpCompositeExtract %4 %44 0
+OpStore %9 %45
+OpReturn
+OpFunctionEnd

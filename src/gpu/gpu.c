@@ -2,12 +2,14 @@
 // state, stats. With BMF_GPU_BACKEND_NULL this file is the whole backend: it validates and
 // counts every call and renders nothing.
 //
-// Backend contract (tasks 1A-14 D3D11, 1B-42 WebGPU): each backend keeps its native objects in
-// arrays indexed by the pool slot index of the frontend handle. Every public function below
-// validates first, then updates frontend state, then (where marked `backend:`) calls the active
-// backend with slot indices and already-validated descriptors. A backend never re-validates and
-// never sees an invalid handle. Backend files are included before this one (bmf.c) and define
-// static gpu_<backend>_* functions; each call site names the backend explicitly.
+// Backend contract (tasks 1A-14 D3D11, 1B-42 WebGPU, M20 Vulkan): each backend keeps its native
+// objects in arrays indexed by the pool slot index of the frontend handle. Every public function
+// below validates first, then updates frontend state, then (where marked `backend:`) calls the
+// active backend with slot indices and already-validated descriptors. A backend never
+// re-validates and never sees an invalid handle. Backend files are included before this one
+// (bmf.c) and define static gpu_<backend>_* functions. Each call site is a switch on the backend
+// picked at init (task 3-10, `--gpu`) with one case per compiled backend (BMF_GPU_HAS_*, gpu.h);
+// the null backend is the default case and does nothing.
 //
 // Validation runs in debug builds only (BMF_ASSERT); each assert's expression carries a message
 // naming the function and the rule. Release builds keep only the bookkeeping.
@@ -45,6 +47,8 @@ typedef struct gpu_timing_slot {
 static struct {
     b32 running;
     bmf_gpu_desc desc;
+    const char* adapter;           // the device's name (bmf_gpu_adapter_name), "" for the null backend
+    b32 software;                  // a software rasterizer (bmf_gpu_adapter_software)
     bmf_gpu_texture surface;
     bmf_gpu_format surface_format;
 
@@ -76,8 +80,6 @@ static struct {
     // Timing (task 2-40).
     b32 timing_on;
     const char* timing_reason;     // why timing_on is 0
-    const char* timing_adapter;
-    b32 timing_software;
     b32 timing_frame;              // the frame in progress is timed (its slot was free)
     i32 timing_pass;               // the current pass's index among the frame's timed passes, -1 = untimed
     u64 timing_pop_frame;          // the next frame bmf_gpu_timing_pop looks at
@@ -165,16 +167,23 @@ void bmf_gpu_test_timing_fake(const bmf_gpu_test_timing* fake) {
 // Timestamp `index` of the frame in `slot`: 2p at pass p's begin, 2p + 1 at its end. D3D11 ends a
 // timestamp query; WebGPU writes both stamps through the pass descriptor (nothing here).
 static void gpu_timing_backend_stamp(i32 slot, i32 index) {
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_timing_stamp(slot, index);
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: gpu_d3d11_timing_stamp(slot, index); break;
+#endif
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_timing_stamp(slot, index); break;
 #endif
 #if defined(BMF_BUILD_TESTS)
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_NULL) {
+    case BMF_GPU_BACKEND_NULL: {
         u64 frame = gpu_frontend.timing[slot].frame;
         gpu_fake_timing.clock += index % 2 == 0 ? 7u : (frame * 16 + (u64)(index / 2) + 1) * 1000;
         gpu_fake_timing.ticks[slot][index] = gpu_fake_timing.clock;
+        break;
     }
 #endif
+    default: break;   // WebGPU: nothing here (the pass descriptor writes both stamps)
+    }
     (void)slot;
     (void)index;
 }
@@ -183,18 +192,23 @@ static void gpu_timing_backend_stamp(i32 slot, i32 index) {
 // fake ignores its latency). GPU_TIMING_READ_OK fills ticks[0 .. 2 * pass_count) and the ticks
 // per second; READ_INVALID = a disjoint frame; READ_PENDING = not back yet.
 static i32 gpu_timing_backend_read(i32 slot, const gpu_timing_slot* s, u64* ticks, u64* frequency, b32 flush) {
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) return gpu_d3d11_timing_read(slot, s->pass_count, ticks, frequency, flush);
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: return gpu_d3d11_timing_read(slot, s->pass_count, ticks, frequency, flush);
 #endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) {
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN:
+        if (s->pass_count == 0) return GPU_TIMING_READ_OK;   // nothing was written for this frame
+        return gpu_vulkan_timing_read(slot, s->pass_count, ticks, frequency, flush);
+#endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU:
         if (s->pass_count == 0) return GPU_TIMING_READ_OK;   // nothing was resolved for this frame
         *frequency = 1000000000ull;                           // WebGPU timestamps are nanoseconds
         return gpu_webgpu_timing_read(slot, s->pass_count, ticks);
-    }
 #endif
 #if defined(BMF_BUILD_TESTS)
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_NULL) {
+    case BMF_GPU_BACKEND_NULL: {
         if (s->pass_count == 0) return GPU_TIMING_READ_OK;   // nothing was measured (like WebGPU)
         if (!flush && gpu_frontend.last.frames < s->frame + (u64)gpu_test_timing.latency_frames) return GPU_TIMING_READ_PENDING;
         // Like D3D11: the stamps and the frequency are read either way; the disjoint flag decides.
@@ -204,6 +218,8 @@ static i32 gpu_timing_backend_read(i32 slot, const gpu_timing_slot* s, u64* tick
         return disjoint ? GPU_TIMING_READ_INVALID : GPU_TIMING_READ_OK;
     }
 #endif
+    default: break;
+    }
     (void)slot;
     (void)s;
     (void)ticks;
@@ -255,26 +271,61 @@ static void gpu_timing_poll(u64 through_frame, b32 flush) {
 }
 
 // ---------------------------------------------------------------- init and surface
+// Why the last bmf_gpu_init failed (bmf_gpu_unavailable_reason). Outside gpu_frontend, which a
+// failed init clears.
+static const char* gpu_unavailable_reason = "";
+
+const char* bmf_gpu_backend_missing(bmf_gpu_backend backend) {
+    switch (backend) {
+    case BMF_GPU_BACKEND_NULL: return 0;
+    case BMF_GPU_BACKEND_D3D11: return BMF_GPU_HAS_D3D11 ? 0 : "D3D11 exists in Windows builds only";
+    case BMF_GPU_BACKEND_WEBGPU: return BMF_GPU_HAS_WEBGPU ? 0 : "WebGPU exists in web builds only";
+    case BMF_GPU_BACKEND_VULKAN:
+        return BMF_GPU_HAS_VULKAN ? 0
+                                  : "Vulkan is compiled into win64 debug and --agent builds only (A-15: shipping Windows builds are D3D11 "
+                                    "only; every Linux build has it, task 3-27; Android: task 3-33)";
+    case BMF_GPU_BACKEND_COUNT: break;
+    }
+    return "unknown backend";
+}
+
+const char* bmf_gpu_backend_name(bmf_gpu_backend backend) {
+    switch (backend) {
+    case BMF_GPU_BACKEND_NULL: return "null";
+    case BMF_GPU_BACKEND_D3D11: return "d3d11";
+    case BMF_GPU_BACKEND_WEBGPU: return "webgpu";
+    case BMF_GPU_BACKEND_VULKAN: return "vulkan";
+    case BMF_GPU_BACKEND_COUNT: break;
+    }
+    return "unknown";
+}
+
+const char* bmf_gpu_unavailable_reason(void) { return gpu_unavailable_reason; }
+
 bmf_err bmf_gpu_init(const bmf_gpu_desc* desc) {
     BMF_ASSERT(!gpu_frontend.running && "bmf_gpu_init: already running (call bmf_gpu_shutdown first)");
-    BMF_ASSERT((u32)desc->backend <= BMF_GPU_BACKEND_WEBGPU && "bmf_gpu_init: unknown backend");
+    BMF_ASSERT((u32)desc->backend < BMF_GPU_BACKEND_COUNT && "bmf_gpu_init: unknown backend");
     BMF_ASSERT((!desc->window || (desc->surface_width > 0 && desc->surface_height > 0)) &&
                "bmf_gpu_init: a window needs surface_width and surface_height > 0");
-#if !BMF_OS_WINDOWS
-    if (desc->backend == BMF_GPU_BACKEND_D3D11) return BMF_ERR_UNSUPPORTED;
-#endif
+    gpu_unavailable_reason = "";
+    if (bmf_gpu_backend_missing(desc->backend)) {
+        gpu_unavailable_reason = bmf_gpu_backend_missing(desc->backend);
+        return BMF_ERR_UNSUPPORTED;
+    }
     bmf_gpu_format surface_format = BMF_GPU_FORMAT_BGRA8_UNORM;
-#if BMF_OS_WEB
+#if BMF_GPU_HAS_WEBGPU
     // backend: the page acquired the device before start; WebGPU chooses the canvas format.
-    if (desc->backend == BMF_GPU_BACKEND_WEBGPU && gpu_webgpu_init(desc, &surface_format) != BMF_OK) return BMF_ERR_UNSUPPORTED;
-#else
-    if (desc->backend == BMF_GPU_BACKEND_WEBGPU) return BMF_ERR_UNSUPPORTED;
+    if (desc->backend == BMF_GPU_BACKEND_WEBGPU && gpu_webgpu_init(desc, &surface_format) != BMF_OK) {
+        gpu_unavailable_reason = "the page has no WebGPU device";
+        return BMF_ERR_UNSUPPORTED;
+    }
 #endif
 
     bmf_memset(&gpu_frontend, 0, sizeof gpu_frontend);
     gpu_frontend.running = 1;
     gpu_frontend.desc = *desc;
     gpu_frontend.surface_format = surface_format;
+    gpu_frontend.adapter = "";
     bmf_pool_init(&gpu_frontend.buffer_pool, gpu_frontend.buffer_slots, BMF_GPU_MAX_BUFFERS);
     bmf_pool_init(&gpu_frontend.texture_pool, gpu_frontend.texture_slots, BMF_GPU_MAX_TEXTURES);
     bmf_pool_init(&gpu_frontend.sampler_pool, gpu_frontend.sampler_slots, BMF_GPU_MAX_SAMPLERS);
@@ -292,47 +343,81 @@ bmf_err bmf_gpu_init(const bmf_gpu_desc* desc) {
         info->is_surface = 1;
         info->label = "surface";
     }
-#if BMF_OS_WINDOWS
-    if (desc->backend == BMF_GPU_BACKEND_D3D11) {
-        i32 surface_slot = desc->window ? gpu_handle_slot(gpu_frontend.surface.id) : -1;
-        bmf_err err = gpu_d3d11_init(desc, surface_slot);
-        if (err != BMF_OK) {
-            bmf_memset(&gpu_frontend, 0, sizeof gpu_frontend);
-            return err;
-        }
-    }
+    // backend: the device, and the swapchain with a window.
+    i32 surface_slot = desc->window ? gpu_handle_slot(gpu_frontend.surface.id) : -1;
+    bmf_err err = BMF_OK;
+    switch (desc->backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11:
+        err = gpu_d3d11_init(desc, surface_slot);
+        if (err != BMF_OK) gpu_unavailable_reason = "no D3D11 device (d3d11.dll missing, or neither the hardware nor WARP has the D3D11.1 runtime)";
+        gpu_frontend.adapter = gpu_d3d11.adapter_name;
+        gpu_frontend.software = gpu_d3d11.warp;
+        break;
 #endif
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN:
+        err = gpu_vulkan_init(desc, surface_slot);
+        if (err != BMF_OK) gpu_unavailable_reason = gpu_vulkan_unavailable;
+        gpu_frontend.adapter = gpu_vulkan.adapter_name;
+        gpu_frontend.software = gpu_vulkan.software;
+        // The window's images can be copied from (task 3-27: bmf_gpu_surface_readable).
+        if (err == BMF_OK && surface_slot >= 0 && gpu_vulkan.surface_readable)
+            gpu_frontend.textures[surface_slot].usage |= BMF_GPU_TEXTURE_COPY_SRC;
+        // Android's surfaces have no BGRA (task 3-33): the swapchain is R8G8B8A8_UNORM, and pipelines
+        // that render to the surface must say so (bmf_gpu_surface_format).
+        if (err == BMF_OK && surface_slot >= 0 && gpu_vulkan.surface_format == VK_FORMAT_R8G8B8A8_UNORM) {
+            gpu_frontend.surface_format = BMF_GPU_FORMAT_RGBA8_UNORM;
+            gpu_frontend.textures[surface_slot].format = BMF_GPU_FORMAT_RGBA8_UNORM;
+        }
+        break;
+#endif
+    default: break;
+    }
+    (void)surface_slot;
+    if (err != BMF_OK) {
+        bmf_memset(&gpu_frontend, 0, sizeof gpu_frontend);
+        return err;
+    }
 
     // Timing (task 2-40): on when requested and the backend can measure; else the reason.
     gpu_frontend.timing_reason = "not requested (bmf_gpu_desc.timing: debug and BMF_AGENT builds)";
-    gpu_frontend.timing_adapter = "";
     gpu_frontend.timing_pass = -1;
     gpu_frontend.timing_pop_frame = 1;
     gpu_frontend.timing_poll_frame = 1;
     if (desc->timing) {
-        if (desc->backend == BMF_GPU_BACKEND_NULL) {
+        switch (desc->backend) {
+        case BMF_GPU_BACKEND_NULL:
             gpu_frontend.timing_reason = "the null backend has no GPU (--no-gpu, or no device)";
 #if defined(BMF_BUILD_TESTS)
             if (gpu_test_timing.on) {
                 gpu_frontend.timing_on = 1;
-                gpu_frontend.timing_adapter = "fake clock (tests)";
+                gpu_frontend.adapter = "fake clock (tests)";
             }
 #endif
-        }
-#if BMF_OS_WINDOWS
-        if (desc->backend == BMF_GPU_BACKEND_D3D11) {
+            break;
+#if BMF_GPU_HAS_D3D11
+        case BMF_GPU_BACKEND_D3D11:
             gpu_frontend.timing_on = gpu_d3d11_timing_init();
             gpu_frontend.timing_reason = "the D3D11 device cannot create timestamp queries";
-            gpu_frontend.timing_adapter = gpu_d3d11.adapter_name;
-            gpu_frontend.timing_software = gpu_d3d11.warp;
-        }
+            break;
 #endif
-#if BMF_OS_WEB
-        if (desc->backend == BMF_GPU_BACKEND_WEBGPU) {
-            gpu_frontend.timing_on = gpu_webgpu_timing_init(&gpu_frontend.timing_adapter, &gpu_frontend.timing_software);
+#if BMF_GPU_HAS_WEBGPU
+        case BMF_GPU_BACKEND_WEBGPU:
+            gpu_frontend.timing_on = gpu_webgpu_timing_init(&gpu_frontend.adapter, &gpu_frontend.software);
             gpu_frontend.timing_reason = "the WebGPU device has no timestamp-query feature";
-        }
+            break;
 #endif
+#if BMF_GPU_HAS_VULKAN
+        case BMF_GPU_BACKEND_VULKAN:
+            gpu_frontend.timing_on = gpu_vulkan_timing_init();
+            gpu_frontend.timing_reason = gpu_vulkan_timing_unavailable;
+            break;
+#endif
+        default:
+            gpu_frontend.timing_reason = "this backend has no pass timing";
+            break;
+        }
     }
     return BMF_OK;
 }
@@ -341,18 +426,34 @@ void bmf_gpu_shutdown(void) {
     BMF_ASSERT(gpu_frontend.running && "bmf_gpu_shutdown: not running");
     BMF_ASSERT(!gpu_frontend.in_frame && "bmf_gpu_shutdown: inside a frame (call bmf_gpu_end_frame first)");
     // backend: release every live object, then the device.
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_shutdown();
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: gpu_d3d11_shutdown(); break;
 #endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_destroy(-1, -1);   // every object
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_shutdown(); break;
 #endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_destroy(-1, -1); break;   // every object
+#endif
+    default: break;
+    }
     bmf_memset(&gpu_frontend, 0, sizeof gpu_frontend);
 }
 
 bmf_gpu_backend bmf_gpu_backend_active(void) {
     BMF_ASSERT(gpu_frontend.running && "bmf_gpu_backend_active: not running");
     return gpu_frontend.desc.backend;
+}
+
+const char* bmf_gpu_adapter_name(void) {
+    BMF_ASSERT(gpu_frontend.running && "bmf_gpu_adapter_name: not running");
+    return gpu_frontend.adapter;
+}
+
+b32 bmf_gpu_adapter_software(void) {
+    BMF_ASSERT(gpu_frontend.running && "bmf_gpu_adapter_software: not running");
+    return gpu_frontend.software;
 }
 
 bmf_gpu_texture bmf_gpu_surface(void) {
@@ -365,6 +466,12 @@ bmf_gpu_format bmf_gpu_surface_format(void) {
     return gpu_frontend.surface_format;
 }
 
+b32 bmf_gpu_surface_readable(void) {
+    BMF_ASSERT(gpu_frontend.running && "bmf_gpu_surface_readable: not running");
+    if (!gpu_frontend.surface.id) return 0;
+    return (gpu_frontend.textures[gpu_handle_slot(gpu_frontend.surface.id)].usage & BMF_GPU_TEXTURE_COPY_SRC) != 0;
+}
+
 void bmf_gpu_surface_resize(i32 width, i32 height) {
     BMF_ASSERT(gpu_frontend.running && gpu_frontend.surface.id != 0 && "bmf_gpu_surface_resize: no surface (started without a window)");
     BMF_ASSERT(!gpu_frontend.in_frame && "bmf_gpu_surface_resize: inside a frame");
@@ -373,9 +480,15 @@ void bmf_gpu_surface_resize(i32 width, i32 height) {
     gpu_texture_info* info = &gpu_frontend.textures[gpu_handle_slot(gpu_frontend.surface.id)];
     info->width = width;
     info->height = height;
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_surface_resize(width, height);
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: gpu_d3d11_surface_resize(width, height); break;
 #endif
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_surface_resize(width, height); break;
+#endif
+    default: break;
+    }
 }
 
 // ---------------------------------------------------------------- buffers
@@ -399,24 +512,36 @@ bmf_gpu_buffer bmf_gpu_buffer_create(const bmf_gpu_buffer_desc* desc) {
     info->write_period = ~0ull;   // never written: the next write is its period's first
     info->write_end = 0;
     info->label = desc->label;
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_buffer_create(gpu_handle_slot(h.id), desc);
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: gpu_d3d11_buffer_create(gpu_handle_slot(h.id), desc); break;
 #endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_buffer_create(gpu_handle_slot(h.id), desc);
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_buffer_create(gpu_handle_slot(h.id), desc); break;
 #endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_buffer_create(gpu_handle_slot(h.id), desc); break;
+#endif
+    default: break;
+    }
     return h;
 }
 
 void bmf_gpu_buffer_destroy(bmf_gpu_buffer buffer) {
     BMF_ASSERT(gpu_frontend.running && gpu_buffer_live(buffer) && "bmf_gpu_buffer_destroy: handle is not a live buffer");
     BMF_ASSERT(!gpu_frontend.in_frame && "bmf_gpu_buffer_destroy: inside a frame");
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_buffer_destroy(gpu_handle_slot(buffer.id));
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: gpu_d3d11_buffer_destroy(gpu_handle_slot(buffer.id)); break;
 #endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_destroy(GPU_WEBGPU_BUFFER, gpu_handle_slot(buffer.id));
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_buffer_destroy(gpu_handle_slot(buffer.id)); break;
 #endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_destroy(GPU_WEBGPU_BUFFER, gpu_handle_slot(buffer.id)); break;
+#endif
+    default: break;
+    }
     bmf_pool_free(&gpu_frontend.buffer_pool, gpu_frontend.buffer_slots, buffer.id);
 }
 
@@ -434,12 +559,18 @@ void bmf_gpu_buffer_write(bmf_gpu_buffer buffer, i32 offset, const void* data, i
     info->write_period = gpu_frontend.write_period;
     info->write_end = offset + size;
     gpu_frontend.frame.bytes_written += size;
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_buffer_write(gpu_handle_slot(buffer.id), offset, data, size, first_in_period);
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: gpu_d3d11_buffer_write(gpu_handle_slot(buffer.id), offset, data, size, first_in_period); break;
 #endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_buffer_write(gpu_handle_slot(buffer.id), offset, data, size);
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_buffer_write(gpu_handle_slot(buffer.id), offset, data, size, first_in_period); break;
 #endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_buffer_write(gpu_handle_slot(buffer.id), offset, data, size); break;
+#endif
+    default: break;
+    }
     (void)first_in_period;
 }
 
@@ -464,12 +595,18 @@ bmf_gpu_texture bmf_gpu_texture_create(const bmf_gpu_texture_desc* desc) {
     info->height = desc->height;
     info->is_surface = 0;
     info->label = desc->label;
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_texture_create(gpu_handle_slot(h.id), desc);
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: gpu_d3d11_texture_create(gpu_handle_slot(h.id), desc); break;
 #endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_texture_create(gpu_handle_slot(h.id), desc);
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_texture_create(gpu_handle_slot(h.id), desc); break;
 #endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_texture_create(gpu_handle_slot(h.id), desc); break;
+#endif
+    default: break;
+    }
     return h;
 }
 
@@ -479,12 +616,18 @@ void bmf_gpu_texture_destroy(bmf_gpu_texture texture) {
     BMF_ASSERT(!gpu_frontend.in_frame && "bmf_gpu_texture_destroy: inside a frame");
     BMF_ASSERT(!(gpu_frontend.read_in_flight && gpu_frontend.read_texture.id == texture.id) &&
                "bmf_gpu_texture_destroy: a read of this texture is in flight (finish it with bmf_gpu_texture_read_end)");
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_texture_destroy(gpu_handle_slot(texture.id));
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: gpu_d3d11_texture_destroy(gpu_handle_slot(texture.id)); break;
 #endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_destroy(GPU_WEBGPU_TEXTURE, gpu_handle_slot(texture.id));
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_texture_destroy(gpu_handle_slot(texture.id)); break;
 #endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_destroy(GPU_WEBGPU_TEXTURE, gpu_handle_slot(texture.id)); break;
+#endif
+    default: break;
+    }
     bmf_pool_free(&gpu_frontend.texture_pool, gpu_frontend.texture_slots, texture.id);
 }
 
@@ -503,24 +646,36 @@ bmf_gpu_sampler bmf_gpu_sampler_create(const bmf_gpu_sampler_desc* desc) {
     bmf_gpu_sampler h = { bmf_pool_alloc(&gpu_frontend.sampler_pool, gpu_frontend.sampler_slots) };
     if (h.id == 0) bmf_panic("bmf_gpu_sampler_create: sampler pool full (BMF_GPU_MAX_SAMPLERS)");
     gpu_frontend.samplers[gpu_handle_slot(h.id)] = *desc;
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_sampler_create(gpu_handle_slot(h.id), desc);
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: gpu_d3d11_sampler_create(gpu_handle_slot(h.id), desc); break;
 #endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_sampler_create(gpu_handle_slot(h.id), desc);
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_sampler_create(gpu_handle_slot(h.id), desc); break;
 #endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_sampler_create(gpu_handle_slot(h.id), desc); break;
+#endif
+    default: break;
+    }
     return h;
 }
 
 void bmf_gpu_sampler_destroy(bmf_gpu_sampler sampler) {
     BMF_ASSERT(gpu_frontend.running && gpu_sampler_live(sampler) && "bmf_gpu_sampler_destroy: handle is not a live sampler");
     BMF_ASSERT(!gpu_frontend.in_frame && "bmf_gpu_sampler_destroy: inside a frame");
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_sampler_destroy(gpu_handle_slot(sampler.id));
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: gpu_d3d11_sampler_destroy(gpu_handle_slot(sampler.id)); break;
 #endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_destroy(GPU_WEBGPU_SAMPLER, gpu_handle_slot(sampler.id));
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_sampler_destroy(gpu_handle_slot(sampler.id)); break;
 #endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_destroy(GPU_WEBGPU_SAMPLER, gpu_handle_slot(sampler.id)); break;
+#endif
+    default: break;
+    }
     bmf_pool_free(&gpu_frontend.sampler_pool, gpu_frontend.sampler_slots, sampler.id);
 }
 
@@ -563,24 +718,36 @@ bmf_gpu_pipeline bmf_gpu_pipeline_create(const bmf_gpu_pipeline_desc* desc) {
     bmf_gpu_pipeline h = { bmf_pool_alloc(&gpu_frontend.pipeline_pool, gpu_frontend.pipeline_slots) };
     if (h.id == 0) bmf_panic("bmf_gpu_pipeline_create: pipeline pool full (BMF_GPU_MAX_PIPELINES)");
     gpu_frontend.pipelines[gpu_handle_slot(h.id)] = *desc;
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_pipeline_create(gpu_handle_slot(h.id), desc);
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: gpu_d3d11_pipeline_create(gpu_handle_slot(h.id), desc); break;
 #endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_pipeline_create(gpu_handle_slot(h.id), desc);
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_pipeline_create(gpu_handle_slot(h.id), desc); break;
 #endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_pipeline_create(gpu_handle_slot(h.id), desc); break;
+#endif
+    default: break;
+    }
     return h;
 }
 
 void bmf_gpu_pipeline_destroy(bmf_gpu_pipeline pipeline) {
     BMF_ASSERT(gpu_frontend.running && gpu_pipeline_live(pipeline) && "bmf_gpu_pipeline_destroy: handle is not a live pipeline");
     BMF_ASSERT(!gpu_frontend.in_frame && "bmf_gpu_pipeline_destroy: inside a frame");
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_pipeline_destroy(gpu_handle_slot(pipeline.id));
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: gpu_d3d11_pipeline_destroy(gpu_handle_slot(pipeline.id)); break;
 #endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_destroy(GPU_WEBGPU_PIPELINE, gpu_handle_slot(pipeline.id));
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_pipeline_destroy(gpu_handle_slot(pipeline.id)); break;
 #endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_destroy(GPU_WEBGPU_PIPELINE, gpu_handle_slot(pipeline.id)); break;
+#endif
+    default: break;
+    }
     bmf_pool_free(&gpu_frontend.pipeline_pool, gpu_frontend.pipeline_slots, pipeline.id);
 }
 
@@ -619,51 +786,84 @@ bmf_gpu_bindset bmf_gpu_bindset_create(const bmf_gpu_bindset_desc* desc) {
         const gpu_texture_info* info = &gpu_frontend.textures[gpu_handle_slot(desc->textures[i].id)];
         BMF_ASSERT((info->usage & BMF_GPU_TEXTURE_SAMPLED) && "bmf_gpu_bindset_create: texture lacks SAMPLED usage");
     }
-#if BMF_OS_WINDOWS
+#if BMF_GPU_HAS_D3D11
     // Only a backend with shader bytecode knows the declared registers (the null backend has none).
     if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11)
         BMF_ASSERT(gpu_d3d11_bindset_fits_shader(desc) &&
                    "bmf_gpu_bindset_create: the shader has no bytecode, or the bind set does not fill exactly the b/t/s slots it declares");
+#endif
+#if BMF_GPU_HAS_VULKAN
+    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_VULKAN)
+        BMF_ASSERT(gpu_vulkan_bindset_fits_shader(desc) &&
+                   "bmf_gpu_bindset_create: the shader has no SPIR-V, or the bind set does not fill exactly the slots its stages read");
 #endif
 #endif
     bmf_gpu_bindset h = { bmf_pool_alloc(&gpu_frontend.bindset_pool, gpu_frontend.bindset_slots) };
     if (h.id == 0) bmf_panic("bmf_gpu_bindset_create: bind set pool full (BMF_GPU_MAX_BINDSETS)");
     gpu_frontend.bindsets[gpu_handle_slot(h.id)] = *desc;
     // backend: WebGPU creates the bind group here (1B-42).
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_bindset_create(gpu_handle_slot(h.id), desc);
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: gpu_d3d11_bindset_create(gpu_handle_slot(h.id), desc); break;
 #endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_bindset_create(gpu_handle_slot(h.id), desc);
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_bindset_create(gpu_handle_slot(h.id), desc); break;
 #endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_bindset_create(gpu_handle_slot(h.id), desc); break;
+#endif
+    default: break;
+    }
     return h;
 }
 
 void bmf_gpu_bindset_destroy(bmf_gpu_bindset bindset) {
     BMF_ASSERT(gpu_frontend.running && gpu_bindset_live(bindset) && "bmf_gpu_bindset_destroy: handle is not a live bind set");
     BMF_ASSERT(!gpu_frontend.in_frame && "bmf_gpu_bindset_destroy: inside a frame");
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_bindset_destroy(gpu_handle_slot(bindset.id));
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: gpu_d3d11_bindset_destroy(gpu_handle_slot(bindset.id)); break;
 #endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_destroy(GPU_WEBGPU_BINDSET, gpu_handle_slot(bindset.id));
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_bindset_destroy(gpu_handle_slot(bindset.id)); break;
 #endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_destroy(GPU_WEBGPU_BINDSET, gpu_handle_slot(bindset.id)); break;
+#endif
+    default: break;
+    }
     bmf_pool_free(&gpu_frontend.bindset_pool, gpu_frontend.bindset_slots, bindset.id);
 }
 
 // ---------------------------------------------------------------- frame and passes
+#if BMF_GPU_HAS_VULKAN
+// The Vulkan backend lost its window surface (task 3-33: Android destroyed the window, or
+// VK_ERROR_SURFACE_LOST_KHR): inside a frame its later passes to the surface are dropped and
+// end_frame presents nothing; outside a frame the next begin_frame says whether the surface is
+// usable. Declared in gpu_vulkan.c.
+static void gpu_frame_surface_lost(void) {
+    if (gpu_frontend.in_frame) gpu_frontend.frame_surface_usable = 0;
+}
+#endif
+
 b32 bmf_gpu_begin_frame(void) {
     BMF_ASSERT(gpu_frontend.running && "bmf_gpu_begin_frame: not running");
     BMF_ASSERT(!gpu_frontend.in_frame && "bmf_gpu_begin_frame: already inside a frame (missing bmf_gpu_end_frame)");
     gpu_frontend.in_frame = 1;
     gpu_frontend.frame_surface_rendered = 0;
     b32 usable = gpu_frontend.surface.id != 0;
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) usable = gpu_d3d11_begin_frame();
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: usable = gpu_d3d11_begin_frame(); break;
 #endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_begin_frame();
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: usable = gpu_vulkan_begin_frame(); break;
 #endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_begin_frame(); break;
+#endif
+    default: break;
+    }
     gpu_frontend.frame_surface_usable = usable;
     gpu_frontend.timing_frame = 0;
     if (gpu_frontend.timing_on) {
@@ -682,8 +882,11 @@ b32 bmf_gpu_begin_frame(void) {
             s->state = GPU_TIMING_RECORDING;
             s->frame = frame;
             s->pass_count = 0;
-#if BMF_OS_WINDOWS
+#if BMF_GPU_HAS_D3D11
             if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_timing_frame_begin(slot);
+#endif
+#if BMF_GPU_HAS_VULKAN
+            if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_VULKAN) gpu_vulkan_timing_frame_begin(slot);
 #endif
         }
     }
@@ -698,19 +901,28 @@ void bmf_gpu_end_frame(void) {
         u64 frame = gpu_frontend.last.frames + 1;
         i32 slot = (i32)(frame % BMF_GPU_TIMING_FRAMES);
         gpu_frontend.timing[slot].state = GPU_TIMING_PENDING;
-#if BMF_OS_WINDOWS
-        if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_timing_frame_end(slot);
+        switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+        case BMF_GPU_BACKEND_D3D11: gpu_d3d11_timing_frame_end(slot); break;
 #endif
-#if BMF_OS_WEB
-        if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_timing_frame_end(slot, gpu_frontend.timing[slot].pass_count);
+#if BMF_GPU_HAS_WEBGPU
+        case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_timing_frame_end(slot, gpu_frontend.timing[slot].pass_count); break;
 #endif
+        default: break;
+        }
     }
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_end_frame(gpu_frontend.frame_surface_rendered);
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: gpu_d3d11_end_frame(gpu_frontend.frame_surface_rendered); break;
 #endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_end_frame(gpu_frontend.frame_surface_rendered);
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_end_frame(gpu_frontend.frame_surface_rendered); break;
 #endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_end_frame(gpu_frontend.frame_surface_rendered); break;
+#endif
+    default: break;
+    }
     gpu_frontend.in_frame = 0;
     gpu_frontend.write_period++;
     gpu_frontend.frame.frames = gpu_frontend.last.frames + 1;
@@ -769,23 +981,42 @@ void bmf_gpu_begin_pass(const bmf_gpu_pass_desc* desc) {
             gpu_frontend.timing_untimed_passes++;
         }
     }
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11)
-        gpu_d3d11_begin_pass(gpu_handle_slot(desc->color.id), desc->depth.id ? gpu_handle_slot(desc->depth.id) : -1, color->width,
-                             color->height, desc);
+    i32 color_slot = gpu_handle_slot(desc->color.id);
+    i32 depth_slot = desc->depth.id ? gpu_handle_slot(desc->depth.id) : -1;
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: gpu_d3d11_begin_pass(color_slot, depth_slot, color->width, color->height, desc); break;
 #endif
-#if BMF_OS_WEB
-    // WebGPU writes the pass's two stamps through its descriptor: query indices 2p, 2p + 1 of the slot's range.
-    i32 query = gpu_frontend.timing_pass >= 0 ? timing_slot * BMF_GPU_TIMING_PASSES * 2 + gpu_frontend.timing_pass * 2 : -1;
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_begin_pass(gpu_handle_slot(desc->color.id), desc->depth.id ? gpu_handle_slot(desc->depth.id) : -1, to_surface, query, desc);
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_begin_pass(color_slot, depth_slot, color->width, color->height, desc); break;
 #endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU: {
+        // WebGPU writes the pass's two stamps through its descriptor: query indices 2p, 2p + 1 of the slot's range.
+        i32 query = gpu_frontend.timing_pass >= 0 ? timing_slot * BMF_GPU_TIMING_PASSES * 2 + gpu_frontend.timing_pass * 2 : -1;
+        gpu_webgpu_begin_pass(color_slot, depth_slot, to_surface, query, desc);
+        break;
+    }
+#endif
+    default: break;
+    }
+    (void)color_slot;
+    (void)depth_slot;
 }
 
 void bmf_gpu_end_pass(void) {
     BMF_ASSERT(gpu_frontend.in_pass && "bmf_gpu_end_pass: not inside a pass");
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU && !gpu_frontend.pass_dropped) gpu_webgpu_end_pass();
+    if (!gpu_frontend.pass_dropped) {
+        switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_VULKAN
+        case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_end_pass(); break;
 #endif
+#if BMF_GPU_HAS_WEBGPU
+        case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_end_pass(); break;
+#endif
+        default: break;   // D3D11 rebinds its targets at the next begin_pass
+        }
+    }
     if (gpu_frontend.timing_pass >= 0) {
         i32 slot = (i32)((gpu_frontend.last.frames + 1) % BMF_GPU_TIMING_FRAMES);
         gpu_timing_slot* s = &gpu_frontend.timing[slot];
@@ -795,7 +1026,6 @@ void bmf_gpu_end_pass(void) {
     }
     gpu_frontend.in_pass = 0;
     gpu_frontend.pass_dropped = 0;
-    // backend: D3D11 does nothing (it rebinds targets at the next begin_pass).
 }
 
 void bmf_gpu_draw(const bmf_gpu_draw_desc* desc) {
@@ -865,27 +1095,37 @@ void bmf_gpu_draw(const bmf_gpu_draw_desc* desc) {
     gpu_frontend.frame.vertices += (i64)desc->vertex_count * desc->instance_count;
     (void)pipeline;
     if (gpu_frontend.pass_dropped) return;
-    // backend: the scissor first, only when it changed (resolved: off = the whole target).
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11 && scissor_changed) gpu_d3d11_scissor(&resolved);
-#endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU && scissor_changed) gpu_webgpu_scissor(&resolved);
-#endif
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) {
+    // backend: the scissor first, only when it changed (resolved: off = the whole target), then the draw.
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: {
+        if (scissor_changed) gpu_d3d11_scissor(&resolved);
         i32 vertex_buffer_slots[BMF_GPU_MAX_VERTEX_BUFFERS] = { -1, -1 };
         for (i32 b = 0; b < pipeline->vertex_buffer_count; b++) vertex_buffer_slots[b] = gpu_handle_slot(desc->vertex_buffers[b].id);
         gpu_d3d11_draw(gpu_handle_slot(desc->pipeline.id), desc->bindset.id ? gpu_handle_slot(desc->bindset.id) : -1, vertex_buffer_slots, desc);
+        break;
     }
 #endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) {
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: {
+        if (scissor_changed) gpu_vulkan_scissor(&resolved);
+        i32 vertex_buffer_slots[BMF_GPU_MAX_VERTEX_BUFFERS] = { -1, -1 };
+        for (i32 b = 0; b < pipeline->vertex_buffer_count; b++) vertex_buffer_slots[b] = gpu_handle_slot(desc->vertex_buffers[b].id);
+        gpu_vulkan_draw(gpu_handle_slot(desc->pipeline.id), desc->bindset.id ? gpu_handle_slot(desc->bindset.id) : -1, vertex_buffer_slots, desc);
+        break;
+    }
+#endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU: {
+        if (scissor_changed) gpu_webgpu_scissor(&resolved);
         i32 vertex_buffer_slots[BMF_GPU_MAX_VERTEX_BUFFERS] = { -1, -1 };
         for (i32 b = 0; b < pipeline->vertex_buffer_count; b++) vertex_buffer_slots[b] = gpu_handle_slot(desc->vertex_buffers[b].id);
         gpu_webgpu_draw(gpu_handle_slot(desc->pipeline.id), desc->bindset.id ? gpu_handle_slot(desc->bindset.id) : -1, vertex_buffer_slots, desc);
+        break;
     }
 #endif
+    default: break;
+    }
 }
 
 // ---------------------------------------------------------------- readback
@@ -895,15 +1135,23 @@ bmf_err bmf_gpu_texture_read_begin(bmf_gpu_texture texture) {
     BMF_ASSERT(!gpu_frontend.read_in_flight && "bmf_gpu_texture_read_begin: a read is already in flight");
     const gpu_texture_info* info = &gpu_frontend.textures[gpu_handle_slot(texture.id)];
     BMF_ASSERT((info->usage & BMF_GPU_TEXTURE_COPY_SRC) && "bmf_gpu_texture_read_begin: texture lacks COPY_SRC usage");
+    BMF_ASSERT((!info->is_surface || gpu_frontend.in_frame) && "bmf_gpu_texture_read_begin: the surface is read inside the frame that rendered it");
     BMF_ASSERT(gpu_format_bytes(info->format) == 4 && info->format != BMF_GPU_FORMAT_DEPTH24_STENCIL8 &&
                "bmf_gpu_texture_read_begin: format must be RGBA8_UNORM, RGBA8_UNORM_SRGB or BGRA8_UNORM");
+    (void)info;   // release linux64 (task 3-21): no backend below reads it until Vulkan
     if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_NULL) return BMF_ERR_UNSUPPORTED;
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_read_begin(gpu_handle_slot(texture.id), info->width, info->height, info->format);
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: gpu_d3d11_read_begin(gpu_handle_slot(texture.id), info->width, info->height, info->format); break;
 #endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU) gpu_webgpu_read_begin(gpu_handle_slot(texture.id), info->width, info->height, info->format);
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_read_begin(gpu_handle_slot(texture.id), info->width, info->height, info->format); break;
 #endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_read_begin(gpu_handle_slot(texture.id), info->width, info->height, info->format); break;
+#endif
+    default: break;
+    }
     gpu_frontend.read_in_flight = 1;
     gpu_frontend.read_texture = texture;
     return BMF_OK;
@@ -916,12 +1164,20 @@ bmf_err bmf_gpu_texture_read_end(u8* out, i64 out_capacity) {
     BMF_ASSERT(out != 0 && out_capacity >= (i64)info->width * info->height * 4 && "bmf_gpu_texture_read_end: out is smaller than width * height * 4");
     (void)info;
     // backend: map; BMF_ERR_PENDING until the data is back (WebGPU); convert to RGBA rows top to bottom.
-#if BMF_OS_WINDOWS
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_D3D11) gpu_d3d11_read_end(out);
+    switch (gpu_frontend.desc.backend) {
+#if BMF_GPU_HAS_D3D11
+    case BMF_GPU_BACKEND_D3D11: gpu_d3d11_read_end(out); break;
 #endif
-#if BMF_OS_WEB
-    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_WEBGPU && gpu_webgpu_read_end(out, out_capacity) == BMF_ERR_PENDING) return BMF_ERR_PENDING;
+#if BMF_GPU_HAS_VULKAN
+    case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_read_end(out); break;
 #endif
+#if BMF_GPU_HAS_WEBGPU
+    case BMF_GPU_BACKEND_WEBGPU:
+        if (gpu_webgpu_read_end(out, out_capacity) == BMF_ERR_PENDING) return BMF_ERR_PENDING;
+        break;
+#endif
+    default: break;
+    }
     gpu_frontend.read_in_flight = 0;
     return BMF_OK;
 }
@@ -949,8 +1205,8 @@ bmf_gpu_timing_info bmf_gpu_timing_get_info(void) {
     }
     info.available = gpu_frontend.timing_on;
     info.reason = gpu_frontend.timing_on ? "" : gpu_frontend.timing_reason;
-    info.adapter = gpu_frontend.timing_adapter;
-    info.software = gpu_frontend.timing_software;
+    info.adapter = gpu_frontend.adapter;
+    info.software = gpu_frontend.software;
     info.frames_timed = gpu_frontend.timing_frames_timed;
     info.dropped = gpu_frontend.timing_dropped;
     info.invalid = gpu_frontend.timing_invalid;

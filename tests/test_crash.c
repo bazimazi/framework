@@ -1,4 +1,6 @@
-// Tests for crash dumps (src/debug/crash.c, src/platform/win32/win32_crash.c; task 1A-35).
+// Tests for crash dumps (src/debug/crash.c, src/platform/win32/win32_crash.c; task 1A-35; on
+// Linux src/platform/linux/linux_crash.c, task 3-22b: the same lines with the signal's name as
+// "code", exit code 128 + the signal).
 // A test game crashes on purpose at a chosen tick (null write, assert, integer division by zero,
 // panic) in a `--game-child crash` process; the crash line must name the tick and the dump files,
 // and `--replay` of the dump must crash again the same way at the same tick.
@@ -9,7 +11,8 @@ typedef struct crash_test_state {
     i32 ticks;
     i32 jumps;          // the crash needs a jump first, so the replay must carry the input
     i32 mode;           // 1 null write, 2 assert, 3 integer division by zero, 4 panic, 5 stack overflow,
-                        // 6 zones closed out of order, 7 a zone left open in tick (set by the test)
+                        // 6 zones closed out of order, 7 a zone left open in tick, 8 a UBSan trap
+                        // (signed overflow; the runner is a debug build) (set by the test)
     i32 crash_tick;     // the tick (count after its increment) that crashes
     i32 zero;           // always 0: the null address and the divisor come from the state
     bmf_rng rng;
@@ -46,6 +49,11 @@ static __attribute__((noinline, no_sanitize("integer-divide-by-zero"))) i32 cras
     return a / b;
 }
 
+// Signed overflow: a UBSan trap (ud1, an illegal instruction) in debug builds.
+static __attribute__((noinline)) i32 crash_test_add(i32 a, i32 b) {
+    return a + b;
+}
+
 // Recursion that never ends in practice (the depth limit only keeps -Winfinite-recursion quiet).
 static __attribute__((noinline)) i32 crash_test_recurse(i32 depth, i32 limit) {
     volatile u8 frame[4096];
@@ -71,6 +79,7 @@ static void crash_test_tick(bmf_ctx* cx, void* state, const bmf_input* in) {
         bmf_zone_end(BMF_ZONE_GAME_FIRST);
     }
     if (s->mode == 7) bmf_zone_begin(BMF_ZONE_GAME_FIRST);   // never closed: the engine's tick zone finds it
+    if (s->mode == 8) s->pos[0].y = (f32)crash_test_add(s->ticks, 0x7FFFFFFF);
 }
 
 static void crash_test_draw(bmf_ctx* cx, const void* state, f32 alpha) {}
@@ -93,6 +102,7 @@ static bmf_game_desc crash_test_game(void) {
 }
 
 // ---------------------------------------------------------------- helpers
+#if BMF_OS_WINDOWS || BMF_OS_LINUX   // the crash tests below; not the Android runner (it chains to debuggerd: other exit codes, and arm64 traps differ)
 // Copies the JSON string value of `"key":"` from the first crash line in `text` into out (JSON
 // escapes undone); 0 when it is not there.
 static b32 crash_test_value(const char* text, const char* key, char* out, i32 capacity) {
@@ -121,11 +131,17 @@ static void crash_test_delete_dump(const char* text) {
     if (crash_test_value(text, "replay", path, (i32)sizeof path)) bmf_platform_file_delete(path);
     if (crash_test_value(text, "state", path, (i32)sizeof path)) bmf_platform_file_delete(path);
 }
+#endif
 
 // One crash kind end to end: crash in a process, check the line and the files, replay the dump
-// in a second process, check that it crashes the same way at the same tick.
-static void crash_test_kind(bmf_test* t, i32 mode, u32 expected_code, const char* expected_reason_detail) {
-#if BMF_OS_WINDOWS
+// in a second process, check that it crashes the same way at the same tick. The exit code and
+// the line's start are the OS's: exception code and "0xc0000005" on Windows, 128 + the signal
+// and "SIGSEGV" on Linux.
+static void crash_test_kind(bmf_test* t, i32 mode, u32 windows_code, const char* windows_line, i32 linux_signal, const char* linux_line) {
+#if BMF_OS_WINDOWS || BMF_OS_LINUX
+    u32 expected_code = BMF_OS_WINDOWS ? windows_code : 128u + (u32)linux_signal;
+    const char* expected_reason_detail = BMF_OS_WINDOWS ? windows_line : linux_line;
+    b32 exception = mode == 1 || mode == 3 || mode == 5 || mode == 8;
     static char out[1 << 16], again[1 << 16];
     char script[256], message[1 << 15];
     i32 length = bmf_fmt_buf(script, (i32)sizeof script, "press jump 2\nstep 20\nset mode %i\nset crash_tick 75\nstep 100\nquit\n", mode);
@@ -139,8 +155,8 @@ static void crash_test_kind(bmf_test* t, i32 mode, u32 expected_code, const char
     bmf_check(t, core_test_contains(out, "\"tick\":74,\"phase\":\"tick\",\"replay\":\""), __FILE__, __LINE__, message);   // during the 75th tick
     bmf_check(t, !core_test_contains(out, "\"tick\":75}") && !core_test_contains(out, "\"event\":\"quit\""), __FILE__, __LINE__, "the run ended at the crash");
     char address[64];
-    bmf_check(t, crash_test_value(out, "address", address, (i32)sizeof address) == (mode == 1 || mode == 3 || mode == 5), __FILE__, __LINE__, "address only for exceptions");
-    if (mode == 1 || mode == 3 || mode == 5) bmf_check_eq_i64(t, bmf_cstr_len(address), 18, __FILE__, __LINE__, address);
+    bmf_check(t, crash_test_value(out, "address", address, (i32)sizeof address) == exception, __FILE__, __LINE__, "address only for exceptions");
+    if (exception) bmf_check_eq_i64(t, bmf_cstr_len(address), 18, __FILE__, __LINE__, address);
 
     // The files: the replay covers ticks 0..75 (with the crashing tick's input), the state is the tick-60 checkpoint.
     char replay_path[BMF_PLATFORM_PATH_MAX], state_path[BMF_PLATFORM_PATH_MAX];
@@ -184,36 +200,50 @@ static void crash_test_kind(bmf_test* t, i32 mode, u32 expected_code, const char
     crash_test_delete_dump(again);
     crash_test_delete_dump(out);
 #else
-    bmf_fmt_buf(t->note, (i32)sizeof t->note, "crash dumps: Windows only so far");
+    (void)mode; (void)windows_code; (void)windows_line; (void)linux_signal; (void)linux_line;
+    bmf_fmt_buf(t->note, (i32)sizeof t->note, "crash dumps: Windows and Linux only so far");
 #endif
 }
 
 // ---------------------------------------------------------------- crash.*
 static void test_crash_null_write(bmf_test* t) {
-    crash_test_kind(t, 1, 0xC0000005u, "{\"event\":\"crash\",\"reason\":\"exception\",\"detail\":\"access_violation writing 0x0000000000000000\",\"file\":\"?\",\"line\":0,\"code\":\"0xc0000005\",\"address\":\"0x");
+    crash_test_kind(t, 1, 0xC0000005u, "{\"event\":\"crash\",\"reason\":\"exception\",\"detail\":\"access_violation writing 0x0000000000000000\",\"file\":\"?\",\"line\":0,\"code\":\"0xc0000005\",\"address\":\"0x",
+                    11 /* SIGSEGV */, "{\"event\":\"crash\",\"reason\":\"exception\",\"detail\":\"access_violation writing 0x0000000000000000\",\"file\":\"?\",\"line\":0,\"code\":\"SIGSEGV\",\"address\":\"0x");
 }
 
 static void test_crash_assert(bmf_test* t) {
-    crash_test_kind(t, 2, 0xC000001Du, "{\"event\":\"crash\",\"reason\":\"assert\",\"detail\":\"s->mode != 2 && \\\"crash test: assert\\\"\",\"file\":\"");
+    const char* line = "{\"event\":\"crash\",\"reason\":\"assert\",\"detail\":\"s->mode != 2 && \\\"crash test: assert\\\"\",\"file\":\"";
+    crash_test_kind(t, 2, 0xC000001Du, line, 4 /* SIGILL */, line);
 }
 
 static void test_crash_divide_by_zero(bmf_test* t) {
-    crash_test_kind(t, 3, 0xC0000094u, "{\"event\":\"crash\",\"reason\":\"exception\",\"detail\":\"int_divide_by_zero\",\"file\":\"?\",\"line\":0,\"code\":\"0xc0000094\",\"address\":\"0x");
+    crash_test_kind(t, 3, 0xC0000094u, "{\"event\":\"crash\",\"reason\":\"exception\",\"detail\":\"int_divide_by_zero\",\"file\":\"?\",\"line\":0,\"code\":\"0xc0000094\",\"address\":\"0x",
+                    8 /* SIGFPE */, "{\"event\":\"crash\",\"reason\":\"exception\",\"detail\":\"int_divide_by_zero\",\"file\":\"?\",\"line\":0,\"code\":\"SIGFPE\",\"address\":\"0x");
 }
 
 static void test_crash_panic(bmf_test* t) {
-    crash_test_kind(t, 4, 0xC000001Du, "{\"event\":\"crash\",\"reason\":\"panic\",\"detail\":\"crash test: panic\",\"file\":\"?\",\"line\":0,\"tick\":74,");
+    const char* line = "{\"event\":\"crash\",\"reason\":\"panic\",\"detail\":\"crash test: panic\",\"file\":\"?\",\"line\":0,\"tick\":74,";
+    crash_test_kind(t, 4, 0xC000001Du, line, 4 /* SIGILL */, line);
 }
 
 static void test_crash_stack_overflow(bmf_test* t) {
-    crash_test_kind(t, 5, 0xC00000FDu, "{\"event\":\"crash\",\"reason\":\"exception\",\"detail\":\"stack_overflow\",\"file\":\"?\",\"line\":0,\"code\":\"0xc00000fd\",\"address\":\"0x");
+    crash_test_kind(t, 5, 0xC00000FDu, "{\"event\":\"crash\",\"reason\":\"exception\",\"detail\":\"stack_overflow\",\"file\":\"?\",\"line\":0,\"code\":\"0xc00000fd\",\"address\":\"0x",
+                    11 /* SIGSEGV */, "{\"event\":\"crash\",\"reason\":\"exception\",\"detail\":\"stack_overflow\",\"file\":\"?\",\"line\":0,\"code\":\"SIGSEGV\",\"address\":\"0x");
 }
 
 // Zone nesting errors stop debug builds (task 1A-36), with both zone names; the dump replays them.
 static void test_crash_zone_order(bmf_test* t) {
-    crash_test_kind(t, 6, 0xC000001Du, "{\"event\":\"crash\",\"reason\":\"assert\",\"detail\":\"bmf_zone_end(game.0): the innermost open zone is game.1 (zones must nest)\",\"file\":\"");
+    const char* line = "{\"event\":\"crash\",\"reason\":\"assert\",\"detail\":\"bmf_zone_end(game.0): the innermost open zone is game.1 (zones must nest)\",\"file\":\"";
+    crash_test_kind(t, 6, 0xC000001Du, line, 4 /* SIGILL */, line);
 }
 
 static void test_crash_zone_left_open(bmf_test* t) {
-    crash_test_kind(t, 7, 0xC000001Du, "{\"event\":\"crash\",\"reason\":\"assert\",\"detail\":\"bmf_zone_end(tick): the innermost open zone is game.0 (zones must nest)\",\"file\":\"");
+    const char* line = "{\"event\":\"crash\",\"reason\":\"assert\",\"detail\":\"bmf_zone_end(tick): the innermost open zone is game.0 (zones must nest)\",\"file\":\"";
+    crash_test_kind(t, 7, 0xC000001Du, line, 4 /* SIGILL */, line);
+}
+
+// A UBSan trap (task 3-22b): the debug build's signed-overflow check is an illegal instruction.
+static void test_crash_ubsan_trap(bmf_test* t) {
+    crash_test_kind(t, 8, 0xC000001Du, "{\"event\":\"crash\",\"reason\":\"exception\",\"detail\":\"illegal_instruction (UBSan trap or __builtin_trap)\",\"file\":\"?\",\"line\":0,\"code\":\"0xc000001d\",\"address\":\"0x",
+                    4 /* SIGILL */, "{\"event\":\"crash\",\"reason\":\"exception\",\"detail\":\"illegal_instruction (UBSan trap or __builtin_trap)\",\"file\":\"?\",\"line\":0,\"code\":\"SIGILL\",\"address\":\"0x");
 }

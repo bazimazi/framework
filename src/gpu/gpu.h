@@ -8,7 +8,10 @@
 // its pipeline, bind set and vertex buffers.
 //
 // Backends: NULL (every platform, D-38: validates and counts every call, renders nothing),
-// D3D11 (Windows, task 1A-14), WEBGPU (web, task 1B-42). All validation lives in the frontend
+// D3D11 (Windows, task 1A-14), WEBGPU (web, task 1B-42), VULKAN (M20: a test backend on Windows in
+// debug and BMF_AGENT builds, A-15; Linux and Android later). The backend is picked at
+// bmf_gpu_init (task 3-10: `--gpu`); each one is compiled only where it exists
+// (BMF_GPU_HAS_*). All validation lives in the frontend
 // (gpu.c) and is identical for every backend, so a bug that only WebGPU would reject is caught on
 // the null backend in a native test. Validation failures are BMF_ASSERTs (programmer errors,
 // debug builds only); their message names the function and the broken rule.
@@ -19,6 +22,19 @@
 #define BMF_GPU_H
 
 #include "../bmf.h"
+
+// Backends compiled into this build (task 3-10). D3D11 on Windows and WebGPU on the web always;
+// Vulkan on Windows only in debug and BMF_AGENT builds (A-15: a test backend; shipping release
+// builds are D3D11 only and never reference vulkan-1.dll), on Linux in every build (task 3-27: the
+// platform's backend, libvulkan.so.1 by dlopen), on Android in every build (task 3-33: the
+// platform's backend, libvulkan.so by dlopen, VK_KHR_android_surface), not in tools (no shaders).
+#define BMF_GPU_HAS_D3D11 BMF_OS_WINDOWS
+#define BMF_GPU_HAS_WEBGPU BMF_OS_WEB
+#if ((BMF_OS_WINDOWS && (BMF_DEBUG || BMF_AGENT)) || BMF_OS_LINUX || BMF_OS_ANDROID) && !defined(BMF_BUILD_TOOL)
+#define BMF_GPU_HAS_VULKAN 1
+#else
+#define BMF_GPU_HAS_VULKAN 0
+#endif
 
 // ---------------------------------------------------------------- handles
 // Generational handles (index:20 | generation:12, base_memory.h). {0} is never valid and means
@@ -59,6 +75,8 @@ typedef enum bmf_gpu_backend {
     BMF_GPU_BACKEND_NULL = 0,    // D-38: accepts and validates every call, renders nothing
     BMF_GPU_BACKEND_D3D11 = 1,   // Windows (task 1A-14)
     BMF_GPU_BACKEND_WEBGPU = 2,  // web (task 1B-42)
+    BMF_GPU_BACKEND_VULKAN = 3,  // M20 (tasks 3-11..3-15); BMF_GPU_HAS_VULKAN says where
+    BMF_GPU_BACKEND_COUNT = 4,
 } bmf_gpu_backend;
 
 typedef enum bmf_gpu_format {
@@ -125,17 +143,39 @@ typedef struct bmf_gpu_desc {
     void* window;              // native window to present to (HWND on Win32); 0 = no surface (headless)
     i32 surface_width;         // pixels; > 0 when window != 0
     i32 surface_height;
-    b32 software;              // D3D11: force the WARP software device (headless goldens, SPEC §9.1)
+    b32 software;              // prefer a software device: D3D11 WARP (headless goldens, SPEC §9.1);
+                               // Vulkan: a CPU device (lavapipe, SwiftShader) when there is one
     b32 vsync;
-    b32 debug_layer;           // backend validation messages (D3D11 debug layer)
+    b32 debug_layer;           // backend validation messages (D3D11 debug layer; Vulkan: the Khronos
+                               // validation layer when installed, A-18)
     b32 timing;                // GPU timestamp queries per pass (task 2-40; see "timing" below)
 } bmf_gpu_desc;
 
 // Starts the GPU layer with one backend. Must not be running already.
-// Returns BMF_OK, or BMF_ERR_UNSUPPORTED when the backend is not available on this platform or
-// device (then nothing is started; the caller may retry with BMF_GPU_BACKEND_NULL).
-// The null backend always starts. Cost: backend device creation (D3D11 WARP: about 5 ms).
+// Returns BMF_OK, or BMF_ERR_UNSUPPORTED when the backend is not compiled into this build or
+// cannot start on this machine (then nothing is started, bmf_gpu_unavailable_reason says why, and
+// the caller may retry with BMF_GPU_BACKEND_NULL). The null backend always starts. Cost: backend
+// device creation (D3D11 WARP: about 5 ms; Vulkan: instance, device and memory blocks).
 bmf_err bmf_gpu_init(const bmf_gpu_desc* desc);
+
+// 0 when `backend` is compiled into this build (BMF_GPU_HAS_*; the null backend always is), else
+// why not (one line of static text). A compiled backend can still fail to start (no device).
+// Running or not. O(1).
+const char* bmf_gpu_backend_missing(bmf_gpu_backend backend);
+
+// The backend's lower-case name as the `--gpu` flag and the start line spell it: "null", "d3d11",
+// "webgpu", "vulkan" ("unknown" outside the enum). Static text. O(1).
+const char* bmf_gpu_backend_name(bmf_gpu_backend backend);
+
+// Why the last bmf_gpu_init returned BMF_ERR_UNSUPPORTED (one line of static text), or "" when it
+// started. Running or not. O(1).
+const char* bmf_gpu_unavailable_reason(void);
+
+// The running device: its adapter's name (UTF-8; "" for the null backend, and on WebGPU unless
+// timing was requested) and whether it is a software rasterizer (WARP, a CPU Vulkan device such as
+// lavapipe or SwiftShader, a WebGPU fallback adapter). O(1).
+const char* bmf_gpu_adapter_name(void);
+b32 bmf_gpu_adapter_software(void);
 
 // Destroys every live resource and stops the GPU layer. Outside a frame. Init may follow again.
 // O(live resources).
@@ -146,16 +186,25 @@ bmf_gpu_backend bmf_gpu_backend_active(void);
 
 // The texture that stands for the window's back buffer: a RENDER_TARGET of format
 // bmf_gpu_surface_format() and the current surface size. {0} when started without a window.
-// It cannot be destroyed, sampled or read. O(1).
+// It cannot be destroyed or sampled; it can be read only where bmf_gpu_surface_readable(). O(1).
 bmf_gpu_texture bmf_gpu_surface(void);
 
+// 1 when the surface has COPY_SRC usage, so bmf_gpu_texture_read_begin(bmf_gpu_surface()) reads
+// what the frame rendered to the window, inside the frame after its passes to the surface and
+// before end_frame presents it (task 3-27: `shot` of a windowed run reads the presented frame).
+// Vulkan with a window (its swapchain images are made with TRANSFER_SRC; on a surface that does
+// not offer that usage, 0); 0 on D3D11, WebGPU, the null backend and headless. O(1).
+b32 bmf_gpu_surface_readable(void);
+
 // The color format that pipelines rendering to the surface must declare. Backend-chosen
-// (BGRA8_UNORM on D3D11 and the null backend; the browser's preferred canvas format on WebGPU).
-// Also valid without a window. O(1).
+// (BGRA8_UNORM on D3D11, Vulkan and the null backend; RGBA8_UNORM on Vulkan where the window
+// surface has no BGRA format, as on Android, task 3-33; the browser's preferred canvas format on
+// WebGPU). Also valid without a window. O(1).
 bmf_gpu_format bmf_gpu_surface_format(void);
 
 // Resizes the surface (after a window resize event), in pixels, both > 0. Needs a surface;
-// outside a frame. O(1) plus the backend's swapchain resize.
+// outside a frame. O(1) plus the backend's swapchain resize. Vulkan's swapchain takes the window's
+// client size: while that differs from the surface size, begin_frame returns 0 (task 3-14).
 void bmf_gpu_surface_resize(i32 width, i32 height);
 
 // ---------------------------------------------------------------- resources
@@ -271,9 +320,12 @@ bmf_gpu_bindset bmf_gpu_bindset_create(const bmf_gpu_bindset_desc* desc);
 void bmf_gpu_bindset_destroy(bmf_gpu_bindset bindset);
 
 // ---------------------------------------------------------------- frame
-// Starts a frame (D3D11: waits on the swapchain's frame-latency object). Not inside a frame.
+// Starts a frame (D3D11: waits on the swapchain's frame-latency object; Vulkan: on the fence of
+// the frame before the previous one, so one frame is in flight while the CPU records, then acquires
+// a swapchain image). Not inside a frame.
 // Returns 1 when the surface will be presented at end_frame, 0 when it cannot be this frame
-// (window minimized or zero-sized): passes to the surface are then validated and dropped.
+// (window minimized or zero-sized; Vulkan also: the swapchain out of date, or the window's size not
+// yet the surface's): passes to the surface are then validated and dropped.
 b32 bmf_gpu_begin_frame(void);
 
 // Submits the frame's work and presents the surface if a pass rendered to it. Inside a frame,
@@ -331,7 +383,7 @@ bmf_err bmf_gpu_texture_read_begin(bmf_gpu_texture texture);
 // Finishes the read in flight: writes width * height * 4 bytes, RGBA, rows top to bottom, to
 // `out` (`out_capacity` must be large enough). Returns BMF_OK (the read is over), or
 // BMF_ERR_PENDING when the data is not back yet (WebGPU maps asynchronously: call again after
-// the next end_frame). D3D11 returns BMF_OK at once (stalls until the GPU is done).
+// the next end_frame). D3D11 and Vulkan return BMF_OK at once (they stall until the GPU is done).
 bmf_err bmf_gpu_texture_read_end(u8* out, i64 out_capacity);
 
 // ---------------------------------------------------------------- stats
@@ -357,7 +409,8 @@ bmf_gpu_stats bmf_gpu_get_stats(void);
 // ---------------------------------------------------------------- timing (task 2-40)
 // GPU time per render pass, measured with timestamp queries: D3D11 timestamp queries inside a
 // TIMESTAMP_DISJOINT query per frame; WebGPU `timestamp-query` (the pass descriptor's
-// timestampWrites), when the adapter has the feature. On with bmf_gpu_desc.timing (the engine sets
+// timestampWrites), when the adapter has the feature; Vulkan timestamp queries when the queue has
+// timestampValidBits (task 3-15). On with bmf_gpu_desc.timing (the engine sets
 // it in debug and BMF_AGENT builds: the `profile` command reports it); the null backend has none.
 //
 // A "pass" is one bmf_gpu_begin_pass .. bmf_gpu_end_pass, named by its label. The first

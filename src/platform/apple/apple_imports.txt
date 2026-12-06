@@ -1,0 +1,32 @@
+# src/platform/apple/apple_imports.txt: the only system symbols the macOS and iOS runtimes may
+# import (D-03 as amended by A-16: libSystem's system-call wrappers only; A-17: link stubs from our
+# own lists, no Apple SDK). build.c turns it into one .tbd text stub (TAPI v4) per library and
+# platform (out/gen/apple/<macos|ios>/stubs/<last path part>.tbd) and ld64.lld links against those,
+# so a call to anything else fails the link naming the symbol; the host check apple_build checks
+# every binary's imports against this list again (apple_macho_problems).
+# Line: <install name> <macos | ios | macos,ios> [<symbol>[@x86_64 | @arm64] ...]
+# Symbols are Mach-O names as llvm-nm prints them (C names with a leading underscore; dyld's
+# dyld_stub_binder has none). @arch: that architecture only. A library may continue on more lines
+# (same install name and platforms). Libraries are linked in the order of their first line
+# (LC_LOAD_DYLIB order: libSystem first). A framework without symbols is still linked, so its
+# Objective-C classes exist at run time (objc_getClass, apple_objc.h).
+#
+# libSystem (task 3-40): exit, stdio, memory, time, the main-thread test, errno; dyld_stub_binder
+# is what ld64.lld's lazy binding stubs call (every macOS 11 / iOS 14 executable imports it).
+/usr/lib/libSystem.B.dylib macos,ios __exit _write _read _mmap _munmap _mprotect ___error _mach_absolute_time _mach_timebase_info _mach_wait_until _gettimeofday _pthread_main_np dyld_stub_binder
+# libobjc (task 3-41: apple_objc.h).
+/usr/lib/libobjc.A.dylib macos,ios
+# Frameworks: macOS keeps them under Versions/<letter>, iOS flat.
+/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation macos
+/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit macos
+/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore macos
+/System/Library/Frameworks/Metal.framework/Versions/A/Metal macos
+/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox macos
+/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio macos
+/System/Library/Frameworks/GameController.framework/Versions/A/GameController macos
+/System/Library/Frameworks/Foundation.framework/Foundation ios
+/System/Library/Frameworks/UIKit.framework/UIKit ios
+/System/Library/Frameworks/QuartzCore.framework/QuartzCore ios
+/System/Library/Frameworks/Metal.framework/Metal ios
+/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox ios
+/System/Library/Frameworks/GameController.framework/GameController ios
