@@ -14,7 +14,12 @@
 //   press ACTION [TICKS]          holds a BUTTON action for TICKS ticks (default 1) from the next tick
 //   axis ACTION X Y [TICKS]       sets an AXIS2 action to (X, Y) for TICKS ticks (default 1)
 //   pointer I X Y down|up|move [world|screen]   injects pointer slot I (0..3) at once; default world
-//   key NAME down|up              a raw key event (bmf_key_name spelling), through the bindings
+//   key NAME down|up              a raw key event (bmf_key_name spelling, any case), through the bindings
+//   wheel DX DY                   mouse wheel notches (+y away from the user), as the platform's event
+//   motion DX DY                  relative mouse motion in counts (task B-21a): the next tick's bmf_mouse_delta
+//   focus on|off                  the window gains / loses the keyboard focus: {"ok":1,"focused":B}
+//   capture [on|off]              the platform takes / ends the mouse capture; then the state:
+//                                 {"ok":1,"focused":B,"captured":B,"requested":B,"motion":[DX,DY]}
 //   get PATH                      {"ok":1,"path":PATH,"value":V}
 //   set PATH VALUE...             writes one element: {"ok":1,"path":PATH,"value":V} (the new value)
 //   expect PATH VALUE             fails unless `get PATH` prints exactly VALUE (its tokens joined by

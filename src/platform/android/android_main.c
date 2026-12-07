@@ -692,6 +692,17 @@ b32 bmf_platform_gamepad_get(i32 index, bmf_gamepad* out) {
 // bmf.h (tasks 1B-44, 1B-51; on Android 3-32b): fullscreen is immersive mode, vibration the
 // system Vibrator (android.permission.VIBRATE is in every manifest), both through JNI on the UI
 // thread. Presentation only (nothing recorded). The adb shell runner has neither: no-ops.
+// Mouse capture (task B-21a): phones and tablets have no cursor to capture. A request is refused
+// at once (MOUSE_RELEASED), and there is no relative mouse motion (touch and gamepads only).
+void bmf_platform_mouse_capture(b32 capture) {
+    if (!capture) return;
+    bmf_event event;
+    bmf_memset(&event, 0, sizeof event);
+    event.type = BMF_EVENT_MOUSE_RELEASED;
+    platform_event_push(&event);
+}
+void bmf_platform_mouse_show_cursor(b32 show) { (void)show; }
+
 void bmf_request_fullscreen(void) { bmf_platform_window_set_fullscreen(1); }
 void bmf_vibrate(i32 ms) {
     BMF_ASSERT(ms >= 1 && ms <= 1000 && "bmf_vibrate: 1..1000 ms");

@@ -63,6 +63,9 @@
 #endif
 
 #include "platform/platform_common.c"
+#if BMF_OS_LINUX || BMF_OS_ANDROID || BMF_OS_MACOS || BMF_OS_IOS || defined(BMF_BUILD_TESTS)
+#include "platform/control_socket.c"   // `--control socket`'s shared rules (tasks 3-35, 3-45a); every test runner tests them
+#endif
 #if BMF_OS_WINDOWS
 #include "platform/win32/win32_api.h"
 #include "platform/win32/win32_core.c"
@@ -105,15 +108,36 @@
 #include "platform/android/android_audio.c"   // AAudio (task 3-34); its rules run against a fake stream in every test runner
 #endif
 // macOS and iOS (task 3-40): the platform skeleton, completed by 3-42 (macOS) and 3-45 (iOS).
+#if BMF_OS_MACOS || BMF_OS_IOS || defined(BMF_BUILD_TESTS)
+#include "platform/apple/apple_objc.h"   // the Objective-C bridge (task 3-41): its tables are tested in every runner
+#include "platform/apple/macos_input.c"   // pure: AppKit and GameController values to bmf events (task 3-42; every test runner tests it)
+#endif
+#if BMF_OS_IOS || defined(BMF_BUILD_TESTS)
+#include "platform/apple/ios_input.c"     // pure: UIKit's lifecycle and touches to bmf events (task 3-45; every test runner tests it)
+#endif
 #if BMF_OS_MACOS || BMF_OS_IOS
 #include "platform/apple/apple_core.c"
+#include "platform/apple/apple_control.c"   // `--control socket` on a loopback TCP port (task 3-45a)
+#include "platform/apple/apple_gamepad.c"   // GameController pads, macOS and iOS (tasks 3-42, 3-45a)
+#endif
+#if BMF_OS_MACOS
+#include "platform/apple/macos_window.c"   // AppKit window, events, gamepads (task 3-42)
+#endif
+#if BMF_OS_MACOS || BMF_OS_IOS || defined(BMF_BUILD_TESTS)
+#include "platform/apple/apple_audio.c"   // CoreAudio (task 3-44); its rules run against a fake AudioUnit in every test runner
+#endif
+#if BMF_OS_IOS
+#include "platform/apple/ios_main.c"   // UIKit: the entry, the window, touches, the lifecycle (task 3-45)
 #endif
 
 #if BMF_OS_WINDOWS
 #include "gpu/d3d11/gpu_d3d11.c"
 #endif
-#if BMF_OS_MACOS || BMF_OS_IOS
-#include "out/gen/shaders_ids.h"   // the shader ids only: Apple has the null GPU until Metal (3-43; build.c)
+#if BMF_GPU_HAS_METAL || defined(BMF_BUILD_TESTS)
+#include "gpu/metal/gpu_metal_options.h"   // the MTLCompileOptions table (task 3-43): tested in every runner
+#endif
+#if BMF_GPU_HAS_METAL
+#include "gpu/metal/gpu_metal.c"   // macOS and iOS (task 3-43; gpu.h)
 #endif
 #if BMF_GPU_HAS_VULKAN
 #include "gpu/vulkan/gpu_vulkan.c"   // win64 debug and BMF_AGENT builds (A-15), every Linux build (3-27; gpu.h)
@@ -129,6 +153,7 @@
 #include "draw2d/font_msdf.c"
 
 #include "input/input.c"
+#include "ui/ui.c"   // the UI helpers (task B-21b): pure, no engine state; LTO drops them from games that do not call them
 
 #include "job/job.c"
 
@@ -191,12 +216,14 @@
 #endif
 #endif
 // macOS and iOS (task 3-40): LC_MAIN enters at bmf_apple_main (apple_core.c); every configuration
-// links the game statically (build.c).
+// links the game statically (build.c). iOS's bmf_apple_entry is ios_main.c's (UIApplicationMain, 3-45).
 #if defined(BMF_BUILD_RUNTIME_EXE) && (BMF_OS_MACOS || BMF_OS_IOS)
 #if defined(BMF_GAME_LINK_DLL)
 #error "bmf.c: Apple runtimes link the game statically (build.c does this)"
 #endif
+#if BMF_OS_MACOS
 #include "platform/apple/apple_main.c"
+#endif
 #endif
 
 #if defined(BMF_BUILD_GAME_DLL) && BMF_OS_WINDOWS

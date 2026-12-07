@@ -176,7 +176,9 @@ static bmf_protocol_error protocol_find_action(bmf_str name, bmf_action_type typ
         bmf_fmt_buf(detail, detail_capacity, "no action '%S'", name);
         return BMF_PROTOCOL_UNKNOWN_ACTION;
     }
-    if (bmf_input_action_type(action) != type) {
+    bmf_action_type actual = bmf_input_action_type(action);
+    if (actual == BMF_ACTION_AXIS2_SQUARE) actual = BMF_ACTION_AXIS2;   // `axis` drives both kinds (task B-08)
+    if (actual != type) {
         bmf_fmt_buf(detail, detail_capacity, "'%S' is not %s action", name, type == BMF_ACTION_BUTTON ? "a button" : "an axis2");
         return BMF_PROTOCOL_UNKNOWN_ACTION;
     }
@@ -246,6 +248,7 @@ static bmf_protocol_error protocol_cmd_pointer(const bmf_str* args, i32 count, b
     if (bmf_str_eq_cstr(args[3], "down")) change = BMF_INPUT_POINTER_DOWN;
     else if (bmf_str_eq_cstr(args[3], "up")) change = BMF_INPUT_POINTER_UP;
     else if (bmf_str_eq_cstr(args[3], "move")) change = BMF_INPUT_POINTER_MOVE;
+    else if (bmf_str_eq_cstr(args[3], "leave")) change = BMF_INPUT_POINTER_LEAVE;   // the mouse left the view (task B-07)
     else return BMF_PROTOCOL_BAD_ARGS;
     b32 world = 1;
     i32 device = 0;   // 0 an injected contact (touch-like), 1 the mouse with its left button, 2 with its right
@@ -258,6 +261,10 @@ static bmf_protocol_error protocol_cmd_pointer(const bmf_str* args, i32 count, b
         else return BMF_PROTOCOL_BAD_ARGS;
     }
     if (device == 0) {
+        if (change == BMF_INPUT_POINTER_LEAVE) {
+            bmf_fmt_buf(detail, detail_capacity, "only the mouse leaves: pointer 0 X Y leave mouse");
+            return BMF_PROTOCOL_BAD_ARGS;
+        }
         bmf_input_inject_pointer(slot, change, bmf_v2_make(x, y), world);
         return BMF_PROTOCOL_OK;
     }
@@ -283,10 +290,64 @@ static bmf_protocol_error protocol_cmd_wheel(const bmf_str* args, i32 count, bmf
     return BMF_PROTOCOL_OK;
 }
 
+// `motion DX DY` (task B-21a): relative mouse motion in counts, as the platform reports it (one
+// MOUSE_DELTA event): the next tick's bmf_mouse_delta, while focused.
+static bmf_protocol_error protocol_cmd_motion(const bmf_str* args, i32 count, bmf_json_writer* w, char* detail, i32 detail_capacity) {
+    f32 dx, dy;
+    if (!protocol_parse_finite(args[0], &dx) || !protocol_parse_finite(args[1], &dy)) return BMF_PROTOCOL_BAD_ARGS;
+    bmf_event event;
+    bmf_memset(&event, 0, sizeof event);
+    event.type = BMF_EVENT_MOUSE_DELTA;
+    event.delta.x = dx;
+    event.delta.y = dy;
+    bmf_input_event(&event);
+    return BMF_PROTOCOL_OK;
+}
+
+// `focus on|off` (task B-21a): the window gains or loses the keyboard focus, as the platform's
+// FOCUS_GAINED / FOCUS_LOST (the platform's releases of held keys before a loss are not sent:
+// release them with `key NAME up` first where it matters).
+static bmf_protocol_error protocol_cmd_focus(const bmf_str* args, i32 count, bmf_json_writer* w, char* detail, i32 detail_capacity) {
+    bmf_event event;
+    bmf_memset(&event, 0, sizeof event);
+    if (bmf_str_eq_cstr(args[0], "on")) event.type = BMF_EVENT_FOCUS_GAINED;
+    else if (bmf_str_eq_cstr(args[0], "off")) event.type = BMF_EVENT_FOCUS_LOST;
+    else return BMF_PROTOCOL_BAD_ARGS;
+    bmf_input_event(&event);
+    bmf_json_key(w, "focused"); bmf_json_i64(w, (bmf_input_aux_flags() & BMF_INPUT_AUX_UNFOCUSED) ? 0 : 1);
+    return BMF_PROTOCOL_OK;
+}
+
+// `capture [on|off]` (task B-21a): with on/off, the platform's answer to a capture request
+// (MOUSE_CAPTURED: it holds the mouse now, taken only while focused; MOUSE_RELEASED: it ended,
+// as Escape in a browser, which drops the game's request); without, the state as the next tick
+// will see it, the game's standing request and the motion waiting for the next tick (counts).
+static bmf_protocol_error protocol_cmd_capture(const bmf_str* args, i32 count, bmf_json_writer* w, char* detail, i32 detail_capacity) {
+    if (count == 1) {
+        bmf_event event;
+        bmf_memset(&event, 0, sizeof event);
+        if (bmf_str_eq_cstr(args[0], "on")) event.type = BMF_EVENT_MOUSE_CAPTURED;
+        else if (bmf_str_eq_cstr(args[0], "off")) event.type = BMF_EVENT_MOUSE_RELEASED;
+        else return BMF_PROTOCOL_BAD_ARGS;
+        bmf_input_event(&event);
+    }
+    u8 flags = bmf_input_aux_flags();
+    bmf_json_key(w, "focused"); bmf_json_i64(w, (flags & BMF_INPUT_AUX_UNFOCUSED) ? 0 : 1);
+    bmf_json_key(w, "captured"); bmf_json_i64(w, (flags & BMF_INPUT_AUX_CAPTURED) ? 1 : 0);
+    bmf_json_key(w, "requested"); bmf_json_i64(w, bmf_input_capture_requested());
+    bmf_v2 motion = bmf_input_pending_motion();
+    bmf_json_key(w, "motion");
+    bmf_json_array_begin(w);
+    bmf_json_f32(w, motion.x);
+    bmf_json_f32(w, motion.y);
+    bmf_json_array_end(w);
+    return BMF_PROTOCOL_OK;
+}
+
 static bmf_protocol_error protocol_cmd_key(const bmf_str* args, i32 count, bmf_json_writer* w, char* detail, i32 detail_capacity) {
     bmf_key key = bmf_key_from_name(args[0]);
     if (key == BMF_KEY_NONE) {
-        bmf_fmt_buf(detail, detail_capacity, "no key '%S' (names like a, 1, space, left_shift, f12)", args[0]);
+        bmf_fmt_buf(detail, detail_capacity, "no key '%S' (names like a, 1, space, left_shift, f12, in any case)", args[0]);
         return BMF_PROTOCOL_BAD_ARGS;
     }
     bmf_event event;
@@ -731,10 +792,12 @@ static bmf_protocol_error protocol_audio_preset(bmf_str name, bmf_json_writer* w
     bmf_json_key(w, "wave"); bmf_json_string(w, (u32)d.wave < BMF_SFX_WAVE_COUNT ? waves[d.wave] : "?");
     const char* names[] = { "gain", "attack", "decay", "sustain_level", "sustain", "release", "frequency", "slide", "delta_slide", "jump",
                             "jump_time", "vibrato_depth", "vibrato_rate", "duty", "duty_sweep", "lowpass", "lowpass_sweep",
-                            "lowpass_resonance", "highpass", "highpass_sweep", "repeat" };
+                            "lowpass_resonance", "highpass", "highpass_sweep", "repeat", "attack_curve", "decay_curve", "release_curve",
+                            "bandpass", "bandpass_sweep", "bandpass_q" };
     const f32 values[] = { d.gain, d.attack, d.decay, d.sustain_level, d.sustain, d.release, d.frequency, d.slide, d.delta_slide, d.jump,
                            d.jump_time, d.vibrato_depth, d.vibrato_rate, d.duty, d.duty_sweep, d.lowpass, d.lowpass_sweep,
-                           d.lowpass_resonance, d.highpass, d.highpass_sweep, d.repeat };
+                           d.lowpass_resonance, d.highpass, d.highpass_sweep, d.repeat, d.attack_curve, d.decay_curve, d.release_curve,
+                           d.bandpass, d.bandpass_sweep, d.bandpass_q };
     for (i32 i = 0; i < (i32)(sizeof values / sizeof values[0]); i++) { bmf_json_key(w, names[i]); bmf_json_f32(w, values[i]); }
     bmf_json_key(w, "seed"); bmf_json_u64(w, d.seed);
     return BMF_PROTOCOL_OK;
@@ -746,7 +809,7 @@ static bmf_protocol_error protocol_cmd_audio(const bmf_str* args, i32 count, bmf
         if (count != 3 || !bmf_str_eq_cstr(args[0], "export")) return BMF_PROTOCOL_BAD_ARGS;
         return protocol_audio_export(args, w, detail, detail_capacity);
     }
-    static const char* const modes[] = { "closed", "null", "low_latency", "shared", "web", "pipewire", "alsa", "aaudio" };
+    static const char* const modes[] = { "closed", "null", "low_latency", "shared", "web", "pipewire", "alsa", "aaudio", "coreaudio" };
     bmf_audio_stats a = bmf_platform_audio_stats();
     // The mixer's counters belong to the open stream (reset when one opens): none while closed.
     static const bmf_mixer_stats closed_mixer;
@@ -911,9 +974,12 @@ static const protocol_command PROTOCOL_COMMANDS[] = {
     { "pause",   0, 0, protocol_cmd_pause,   "pause", 0 },
     { "press",   1, 2, protocol_cmd_press,   "press ACTION [TICKS >= 1]", 0 },
     { "axis",    3, 4, protocol_cmd_axis,    "axis ACTION X Y [TICKS >= 1]", 0 },
-    { "pointer", 4, 6, protocol_cmd_pointer, "pointer I(0..3) X Y down|up|move [world|screen] [touch|mouse|mouse_right]", 0 },
+    { "pointer", 4, 6, protocol_cmd_pointer, "pointer I(0..3) X Y down|up|move|leave [world|screen] [touch|mouse|mouse_right]", 0 },
     { "key",     2, 2, protocol_cmd_key,     "key NAME down|up", 0 },
     { "wheel",   2, 2, protocol_cmd_wheel,   "wheel DX DY (notches, +y up)", 0 },
+    { "motion",  2, 2, protocol_cmd_motion,  "motion DX DY (relative mouse motion in counts, +y down: the next tick's bmf_mouse_delta)", 0 },
+    { "focus",   1, 1, protocol_cmd_focus,   "focus on|off (the window gains or loses the keyboard focus)", 0 },
+    { "capture", 0, 1, protocol_cmd_capture, "capture [on|off] (the platform takes or ends the mouse capture; alone: the state)", 0 },
     { "get",     1, 1, protocol_cmd_get,     "get PATH", 0 },
     { "set",     2, 5, protocol_cmd_set,     "set PATH VALUE...", 0 },
     { "expect",  2, BMF_PROTOCOL_MAX_TOKENS - 1, protocol_cmd_expect, "expect PATH VALUE (VALUE as get prints it)", 0 },
@@ -992,7 +1058,7 @@ void bmf_protocol_execute(bmf_str line) {
             if (d >= 0 && d < best_distance) { best = PROTOCOL_COMMANDS[c].name; best_distance = d; }
         }
         if (best) bmf_fmt_buf(detail, (i32)sizeof detail, "no command '%S'; did you mean '%s'?", tokens[0], best);
-        else bmf_fmt_buf(detail, (i32)sizeof detail, "no command '%S' (help, hello, step, run, pause, press, axis, pointer, key, wheel, get, set, expect, dump, watch, unwatch, hash, snap, restart, shot, audio, record, replay, profile, mem, log, phys, reload, quit)", tokens[0]);
+        else bmf_fmt_buf(detail, (i32)sizeof detail, "no command '%S' (help, hello, step, run, pause, press, axis, pointer, key, wheel, motion, focus, capture, get, set, expect, dump, watch, unwatch, hash, snap, restart, shot, audio, record, replay, profile, mem, log, phys, reload, quit)", tokens[0]);
         protocol_write_error(BMF_PROTOCOL_UNKNOWN_COMMAND, detail);
         return;
     }
@@ -1176,6 +1242,14 @@ void bmf_protocol_poll(b32 wait) {
         i32 written = bmf_atomic_load_i32(&protocol_queue.written);
         if (written == read) {
             if (!wait || BMF_OS_WEB) return;   // the web cannot block: the page feeds between frames
+#if BMF_OS_IOS
+            // iOS (task 3-45a, `--headless --control socket`): the engine runs on the main thread,
+            // which must keep pumping UIKit's run loop (a blocked one freezes the app and misses the
+            // lifecycle): wait for a request in 1 ms steps for at most 16 ms, then let the frame pump.
+            for (i32 step = 0; step < 16 && bmf_atomic_load_i32(&protocol_queue.written) == written; step++) bmf_platform_sleep_ns(1000000);
+            if (bmf_atomic_load_i32(&protocol_queue.written) == written) return;
+            continue;
+#endif
             bmf_platform_futex_wait(&protocol_queue.written, written);
             continue;
         }

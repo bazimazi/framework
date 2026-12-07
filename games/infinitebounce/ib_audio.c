@@ -5,26 +5,27 @@
 // ramps, saw sweeps, band-passed noise, a compressor. Here every sound is a bmf_sfx_desc baked
 // once in init (ib_audio_bind) and played from tick with bmf_sfx_play_ex (presentation only: plays
 // are never read back). Mapping, by numbers:
-// - tone(freq, dur, wave, gain): that wave at freq, attack 3 ms, then a two-segment linear decay
-//   (to 12% at 35% of dur, to 0 at dur) for the exponential ramp to 0.0001; `gain` goes to the
-//   play's volume.
-// - sweep(from, to, dur): a saw sliding log2(to / from) / dur octaves per second, the same decay.
-// - noiseHit(dur, gain, f): the noise wave clocked at 4 f, low-passed at 1.6 f and high-passed at
-//   0.6 f (resonance 0.5) for the band-pass at f.
+// - tone(freq, dur, wave, gain): that wave at freq, attack 3 ms, then the exponential ramp to
+//   0.0001 as an exponential release (release_curve 10 halvings: from a gain near 0.1 to 0.0001,
+//   task B-05); `gain` goes to the play's volume.
+// - sweep(from, to, dur): a saw sliding log2(to / from) / dur octaves per second, the same ramp.
+// - noiseHit(dur, gain, f): white noise (the noise wave at 20 kHz) through a band-pass at f, Q 1
+//   (WebAudio's default; bmf_sfx_desc.bandpass, task B-05).
 // Pitched voices (pads, bass, arp, perfect-landing notes, chord) are one baked note each, at the
 // middle of the MIDI range the biomes use (IB_VOICE_BASE_NOTE; every range spans at most 45
 // semitones, so pitch = 2^((note - base) / 12) stays within 0.26..3.8), played by resampling. As a
 // resampled note is also shorter or longer by the pitch, notes far from the base last
 // dur / pitch instead of dur. The bounce thump (150 + min(280, speed * 0.18) Hz) is one sine at
 // 254 Hz played at f / 254.
-// Notes are named by note ids (IB_NOTE_FIRST + voice * 128 + midi): the delayed-note queue keeps
-// them and they resolve to (voice sound, pitch) when played.
+// Notes are named by note ids (IB_NOTE_FIRST + voice * 128 + midi), resolved to (voice sound,
+// pitch) when played.
 // Mix: volume = gain * 0.9 (master) * IB_AUDIO_LEVEL; the music's tones play on the music bus,
 // everything else (as in the original, also the music's noise kick and hat) on the sfx bus. Bus
 // volumes come from the settings (ib_audio_buses: sfx, and 0.05 + 0.22 * music as audio.ts). A
 // sfx setting of 0 also skips the sounds (audio.ts returns early); the compressor is left out.
 // Notes that the original starts a few ms later (chord arpeggio, pickup's second note, the
-// perfect landing's octave) wait in a small queue of ticks in the state.
+// perfect landing's octave) are played with bmf_sfx_play_delayed (task B-05: exact to the audio
+// frame; before it, a queue of ticks in the state).
 // Music (audio.ts update/schedule): 96 BPM eighths from cx->tick: step k starts on the tick
 // ceil(75 k / 2) (37.5 ticks per eighth, no drift, no state), root and scale by biome, layers by
 // intensity = min(1, flow / 90 * 0.65 + speed * 0.45) (0.2 with reduced motion), as Game.ts feeds
@@ -73,7 +74,7 @@ static i32 ib_perfect_note(i32 biome, i32 chain) {
     return IB_BIOME_ROOT[biome] + 24 + scale[step % 5] + 12 * (step / 5);
 }
 
-// tone(): attack 3 ms, then the exponential ramp as two linear segments.
+// tone(): attack 3 ms, then the exponential ramp (an exponential release over the rest).
 static bmf_sfx_desc ib_tone_desc(bmf_sfx_wave wave, f32 freq, f32 dur) {
     bmf_sfx_desc d;
     __builtin_memset(&d, 0, sizeof d);
@@ -81,19 +82,17 @@ static bmf_sfx_desc ib_tone_desc(bmf_sfx_wave wave, f32 freq, f32 dur) {
     d.gain = 0.9f;
     d.frequency = bmf_clampf(freq, 20.0f, 20000.0f);
     d.attack = 0.003f;
-    d.decay = dur * 0.35f;
-    d.sustain_level = 0.12f;
-    d.sustain = 0.0f;
-    d.release = bmf_fmaxf(0.01f, dur * 0.65f - 0.003f);
+    d.sustain_level = 1.0f;
+    d.release = bmf_fmaxf(0.01f, dur - 0.003f);
+    d.release_curve = 10.0f;   // log2(0.1 / 0.0001): the ramp from a gain near 0.1 to 0.0001
     return d;
 }
 
+// noiseHit(): white noise through WebAudio's band-pass (Q 1) at `band` Hz.
 static bmf_sfx_desc ib_noise_desc(f32 band, f32 dur) {
-    bmf_sfx_desc d = ib_tone_desc(BMF_SFX_WAVE_NOISE, bmf_fminf(20000.0f, band * 4.0f), dur);
+    bmf_sfx_desc d = ib_tone_desc(BMF_SFX_WAVE_NOISE, 20000.0f, dur);
     d.gain = 1.0f;
-    d.lowpass = bmf_fminf(20000.0f, band * 1.6f);
-    d.lowpass_resonance = 0.5f;
-    d.highpass = band * 0.6f;
+    d.bandpass = bmf_fminf(20000.0f, band);
     d.seed = 0x1b0u;
     return d;
 }
@@ -144,51 +143,38 @@ static void ib_audio_buses(const ib_settings* s) {
     }
 }
 
-// The audio part of the state: delayed notes and counters (presentation, never read by the
-// simulation).
-enum { IB_AUDIO_PENDING = 16 };
+// The audio part of the state: counters (presentation, never read by the simulation).
 typedef struct ib_audio {
-    i32 pending_count;
-    i32 pending_ticks[IB_AUDIO_PENDING];   // ticks left until the play
-    u32 pending_sound[IB_AUDIO_PENDING];   // a sound id, or a note id (IB_NOTE_FIRST..)
-    f32 pending_volume[IB_AUDIO_PENDING];
-    i32 plays;                             // bmf_sfx_play_ex calls since init
+    i32 plays;                             // plays requested since init (bmf_sfx_play_ex, _delayed)
     i32 counts[IB_AUDIO_KINDS];            // requests per kind
     i32 music_step;                        // the last eighth played
     f32 intensity;
 } ib_audio;
 
-static void ib_play_raw(bmf_ctx* cx, ib_audio* a, u32 sound, f32 volume, f32 pitch, bmf_sfx_bus bus) {
-    bmf_sfx_play_ex(cx, sound, ib_clamp(volume * 0.9f * IB_AUDIO_LEVEL, 0.0f, 1.0f), 0.0f, pitch, bus);
+// Plays `sound` after `delay` seconds (0 = now; bmf_sfx_play_delayed, task B-05).
+static void ib_play_raw(bmf_ctx* cx, ib_audio* a, u32 sound, f32 volume, f32 pitch, bmf_sfx_bus bus, f32 delay) {
+    bmf_sfx_play_delayed(cx, sound, ib_clamp(volume * 0.9f * IB_AUDIO_LEVEL, 0.0f, 1.0f), 0.0f, pitch, bus, delay);
     a->plays++;
 }
 
-// Plays a sound id, or a note id as its voice at the note's pitch.
-static void ib_play_id(bmf_ctx* cx, ib_audio* a, u32 id, f32 volume, bmf_sfx_bus bus) {
+// Plays a sound id, or a note id as its voice at the note's pitch, after `delay` seconds.
+static void ib_play_id(bmf_ctx* cx, ib_audio* a, u32 id, f32 volume, bmf_sfx_bus bus, f32 delay) {
     if (id >= IB_NOTE_FIRST && id < IB_NOTE_END) {
         i32 voice = (i32)(id - IB_NOTE_FIRST) / 128, midi = (i32)(id - IB_NOTE_FIRST) % 128;
-        ib_play_raw(cx, a, (u32)(IB_SOUND_VOICE + voice), volume, bmf_exp2f((f32)(midi - IB_VOICE_BASE_NOTE[voice]) / 12.0f), bus);
+        ib_play_raw(cx, a, (u32)(IB_SOUND_VOICE + voice), volume, bmf_exp2f((f32)(midi - IB_VOICE_BASE_NOTE[voice]) / 12.0f), bus, delay);
     } else {
-        ib_play_raw(cx, a, id, volume, 1.0f, bus);
+        ib_play_raw(cx, a, id, volume, 1.0f, bus, delay);
     }
 }
 
 static void ib_play(bmf_ctx* cx, ib_audio* a, i32 kind, u32 id, f32 volume, bmf_sfx_bus bus) {
-    ib_play_id(cx, a, id, volume, bus);
+    ib_play_id(cx, a, id, volume, bus, 0.0f);
     a->counts[kind]++;
 }
 
-// Plays a sfx-bus sound or note after `delay` seconds (rounded to ticks); a full queue plays it now.
+// Plays a sfx-bus sound or note `delay` seconds later (the original's few-ms offsets).
 static void ib_play_later(bmf_ctx* cx, ib_audio* a, i32 kind, u32 id, f32 volume, f32 delay) {
-    i32 ticks = bmf_f32_to_i32(bmf_floorf(delay * (f32)cx->tick_rate + 0.5f));
-    if (ticks <= 0 || a->pending_count >= IB_AUDIO_PENDING) {
-        ib_play(cx, a, kind, id, volume, BMF_SFX_BUS_SFX);
-        return;
-    }
-    i32 k = a->pending_count++;
-    a->pending_ticks[k] = ticks;
-    a->pending_sound[k] = id;
-    a->pending_volume[k] = volume;
+    ib_play_id(cx, a, id, volume, BMF_SFX_BUS_SFX, delay);
     a->counts[kind]++;
 }
 
@@ -196,7 +182,7 @@ static void ib_play_later(bmf_ctx* cx, ib_audio* a, i32 kind, u32 id, f32 volume
 static void ib_sound_bounce(bmf_ctx* cx, ib_audio* a, const ib_settings* st, f32 speed, b32 perfect, f32 chain, i32 biome) {
     if (st->sfx <= 0.0f) return;
     f32 f = 150.0f + bmf_fminf(280.0f, speed * 0.18f);
-    ib_play_raw(cx, a, IB_SOUND_BOUNCE, perfect ? 0.14f : 0.09f, f / IB_BOUNCE_BASE_HZ, BMF_SFX_BUS_SFX);
+    ib_play_raw(cx, a, IB_SOUND_BOUNCE, perfect ? 0.14f : 0.09f, f / IB_BOUNCE_BASE_HZ, BMF_SFX_BUS_SFX, 0.0f);
     a->counts[IB_AUDIO_BOUNCE]++;
     ib_play(cx, a, IB_AUDIO_BOUNCE, IB_SOUND_THUD, 0.04f, BMF_SFX_BUS_SFX);
     if (perfect) {
@@ -239,23 +225,10 @@ static void ib_sound_wall(bmf_ctx* cx, ib_audio* a, const ib_settings* st, b32 s
     ib_play(cx, a, IB_AUDIO_WALL, IB_SOUND_WALL_NOISE, 0.05f, BMF_SFX_BUS_SFX);
 }
 
-// Once per tick: the bus volumes, the delayed notes and the music's eighth on the beat grid
-// (audio.ts schedule).
+// Once per tick: the bus volumes and the music's eighth on the beat grid (audio.ts schedule).
 static void ib_audio_tick(bmf_ctx* cx, ib_audio* a, const ib_settings* st, i32 biome, f32 intensity) {
     ib_audio_buses(st);
     a->intensity = intensity;
-    i32 kept = 0;
-    for (i32 k = 0; k < a->pending_count; k++) {
-        if (--a->pending_ticks[k] <= 0) {
-            ib_play_id(cx, a, a->pending_sound[k], a->pending_volume[k], BMF_SFX_BUS_SFX);
-            continue;
-        }
-        a->pending_ticks[kept] = a->pending_ticks[k];
-        a->pending_sound[kept] = a->pending_sound[k];
-        a->pending_volume[kept] = a->pending_volume[k];
-        kept++;
-    }
-    a->pending_count = kept;
 
     // An eighth is 60 / 96 / 2 s = tick_rate * 5 / 16 ticks (37.5 at 120 Hz): eighth k starts on the
     // first tick t with 16 t >= 5 k tick_rate.

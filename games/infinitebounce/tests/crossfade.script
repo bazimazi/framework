@@ -1,0 +1,17 @@
+# The biome crossfade (task B-01): the shown biome's background is painted into a render target
+# and drawn over the previous one as one picture, 0.8 s into the original's 1.6 s fade (render/
+# draw.ts: an offscreen canvas). The autopilot runs the opening; then the live chunks and the run
+# take the caverns look (`set chunk_biome[i]`, `biome`) and the shot lands mid-fade.
+seed 1
+size 480x270
+press dash 1
+step 1
+set autopilot 1
+step 240
+set chunk_biome[0] 4
+set chunk_biome[1] 4
+set chunk_biome[2] 4
+set biome 4
+step 96
+golden crossfade
+expect alive true

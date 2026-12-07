@@ -24,7 +24,9 @@
 //             server connection prints {"event":"error","error":"display_lost",...} and exits 1.
 //
 // The cursor is Xlib's "left_ptr" font cursor; libX11 itself loads libXcursor for the themed
-// one when it is installed, so the runtime does not load it.
+// one when it is installed, so the runtime does not load it. A hidden cursor (task B-21a) is a
+// 1x1 pixmap cursor with an empty mask. The mouse capture is XGrabPointer on the window, confined
+// to it, with the hidden cursor; XI2 raw motion goes on (MOUSE_DELTA), and focus loss ungrabs.
 
 // ---------------------------------------------------------------- Xlib declarations
 typedef struct x11_display x11_display;   // Display (opaque)
@@ -65,6 +67,19 @@ typedef struct x11_motion_event {         // XMotionEvent
     char is_hint;
     i32 same_screen;
 } x11_motion_event;
+
+typedef struct x11_crossing_event {       // XCrossingEvent (EnterNotify, LeaveNotify)
+    i32 type;
+    u64 serial;
+    i32 send_event;
+    x11_display* display;
+    x11_xid window, root, subwindow;
+    x11_xid time;
+    i32 x, y, x_root, y_root;
+    i32 mode, detail;
+    i32 same_screen, focus;
+    u32 state;
+} x11_crossing_event;
 
 typedef struct x11_focus_event {          // XFocusChangeEvent
     i32 type;
@@ -122,6 +137,7 @@ typedef union x11_event {                 // XEvent
     x11_key_event key;
     x11_key_event button;
     x11_motion_event motion;
+    x11_crossing_event crossing;
     x11_focus_event focus;
     x11_configure_event configure;
     x11_client_message_event client;
@@ -139,6 +155,12 @@ typedef struct x11_error_event {          // XErrorEvent
 } x11_error_event;
 
 typedef struct x11_class_hint { char* res_name; char* res_class; } x11_class_hint;   // XClassHint
+typedef struct x11_color {                // XColor
+    u64 pixel;
+    u16 red, green, blue;
+    i8 flags, pad;
+} x11_color;
+BMF_STATIC_ASSERT(sizeof(x11_color) == 16, "XColor is 16 bytes on x86_64");
 
 // XInput2 (XI2.h, XInput2.h)
 typedef struct x11_xi_event_mask { i32 deviceid; i32 mask_len; u8* mask; } x11_xi_event_mask;   // XIEventMask
@@ -186,6 +208,7 @@ typedef struct x11_xi_device_info {       // XIDeviceInfo
 BMF_STATIC_ASSERT(sizeof(x11_event) == 192, "XEvent is 24 longs");
 BMF_STATIC_ASSERT(sizeof(x11_key_event) == 96 && __builtin_offsetof(x11_key_event, keycode) == 84 && __builtin_offsetof(x11_key_event, state) == 80, "XKeyEvent");
 BMF_STATIC_ASSERT(sizeof(x11_motion_event) == 96 && __builtin_offsetof(x11_motion_event, x) == 64, "XMotionEvent");
+BMF_STATIC_ASSERT(sizeof(x11_crossing_event) == 104 && __builtin_offsetof(x11_crossing_event, x) == 64 && __builtin_offsetof(x11_crossing_event, mode) == 80, "XCrossingEvent");
 BMF_STATIC_ASSERT(sizeof(x11_focus_event) == 48 && __builtin_offsetof(x11_focus_event, detail) == 44, "XFocusChangeEvent");
 BMF_STATIC_ASSERT(sizeof(x11_configure_event) == 88 && __builtin_offsetof(x11_configure_event, width) == 56 && __builtin_offsetof(x11_configure_event, above) == 72, "XConfigureEvent");
 BMF_STATIC_ASSERT(sizeof(x11_client_message_event) == 96 && __builtin_offsetof(x11_client_message_event, data_l) == 56, "XClientMessageEvent");
@@ -201,14 +224,15 @@ BMF_STATIC_ASSERT(sizeof(x11_xi_device_info) == 40 && __builtin_offsetof(x11_xi_
 enum {
     // event types (X.h)
     X11_KEY_PRESS = 2, X11_KEY_RELEASE = 3, X11_BUTTON_PRESS = 4, X11_BUTTON_RELEASE = 5, X11_MOTION_NOTIFY = 6,
+    X11_ENTER_NOTIFY = 7, X11_LEAVE_NOTIFY = 8,
     X11_FOCUS_IN = 9, X11_FOCUS_OUT = 10, X11_UNMAP_NOTIFY = 18, X11_MAP_NOTIFY = 19, X11_CONFIGURE_NOTIFY = 22,
     X11_CLIENT_MESSAGE = 33, X11_MAPPING_NOTIFY = 34, X11_GENERIC_EVENT = 35,
     // event masks
     X11_KEY_PRESS_MASK = 1 << 0, X11_KEY_RELEASE_MASK = 1 << 1, X11_BUTTON_PRESS_MASK = 1 << 2,
-    X11_BUTTON_RELEASE_MASK = 1 << 3, X11_POINTER_MOTION_MASK = 1 << 6, X11_STRUCTURE_NOTIFY_MASK = 1 << 17,
+    X11_BUTTON_RELEASE_MASK = 1 << 3, X11_ENTER_WINDOW_MASK = 1 << 4, X11_LEAVE_WINDOW_MASK = 1 << 5, X11_POINTER_MOTION_MASK = 1 << 6, X11_STRUCTURE_NOTIFY_MASK = 1 << 17,
     X11_SUBSTRUCTURE_NOTIFY_MASK = 1 << 19, X11_SUBSTRUCTURE_REDIRECT_MASK = 1 << 20, X11_FOCUS_CHANGE_MASK = 1 << 21,
     // focus modes and details
-    X11_NOTIFY_GRAB = 1, X11_NOTIFY_UNGRAB = 2,
+    X11_NOTIFY_NORMAL = 0, X11_NOTIFY_GRAB = 1, X11_NOTIFY_UNGRAB = 2,
     X11_NOTIFY_INFERIOR = 2, X11_NOTIFY_POINTER = 5, X11_NOTIFY_POINTER_ROOT = 6, X11_NOTIFY_DETAIL_NONE = 7,
     // MappingNotify requests
     X11_MAPPING_MODIFIER = 0, X11_MAPPING_KEYBOARD = 1,
@@ -216,6 +240,7 @@ enum {
     X11_XA_ATOM = 4, X11_PROP_MODE_REPLACE = 0,
     X11_QUEUED_AFTER_READING = 1,
     X11_CURSOR_LEFT_PTR = 68,             // cursorfont.h XC_left_ptr
+    X11_GRAB_MODE_ASYNC = 1, X11_GRAB_SUCCESS = 0,
     // input methods
     X11_XIM_PREEDIT_NOTHING = 0x0008, X11_XIM_STATUS_NOTHING = 0x0400,
     X11_LOOKUP_CHARS = 2, X11_LOOKUP_BOTH = 4,
@@ -275,6 +300,11 @@ static struct {
         x11_xid (*XCreateFontCursor)(x11_display* display, u32 shape);
         i32 (*XDefineCursor)(x11_display* display, x11_xid window, x11_xid cursor);
         i32 (*XFreeCursor)(x11_display* display, x11_xid cursor);
+        x11_xid (*XCreateBitmapFromData)(x11_display* display, x11_xid drawable, const char* data, u32 width, u32 height);
+        x11_xid (*XCreatePixmapCursor)(x11_display* display, x11_xid source, x11_xid mask, x11_color* foreground, x11_color* background, u32 x, u32 y);
+        i32 (*XFreePixmap)(x11_display* display, x11_xid pixmap);
+        i32 (*XGrabPointer)(x11_display* display, x11_xid window, i32 owner_events, u32 event_mask, i32 pointer_mode, i32 keyboard_mode, x11_xid confine_to, x11_xid cursor, x11_xid time);
+        i32 (*XUngrabPointer)(x11_display* display, x11_xid time);
         x11_xim (*XOpenIM)(x11_display* display, void* database, char* res_name, char* res_class);
         i32 (*XCloseIM)(x11_xim im);
         x11_xic (*XCreateIC)(x11_xim im, ...);
@@ -297,6 +327,7 @@ static struct {
     x11_display* display;
     i32 screen;
     x11_xid root, window, cursor;
+    x11_xid hidden_cursor;          // an empty 1x1 cursor (task B-21a), 0 when it could not be made
     x11_xid atoms[X11_ATOM_COUNT];
     x11_xim im;
     x11_xic ic;
@@ -336,6 +367,9 @@ static b32 linux_x11_load(void) {
         { (void**)&linux_x11.api.XRefreshKeyboardMapping, "XRefreshKeyboardMapping" },
         { (void**)&linux_x11.api.XCreateFontCursor, "XCreateFontCursor" }, { (void**)&linux_x11.api.XDefineCursor, "XDefineCursor" },
         { (void**)&linux_x11.api.XFreeCursor, "XFreeCursor" }, { (void**)&linux_x11.api.XOpenIM, "XOpenIM" },
+        { (void**)&linux_x11.api.XCreateBitmapFromData, "XCreateBitmapFromData" },
+        { (void**)&linux_x11.api.XCreatePixmapCursor, "XCreatePixmapCursor" }, { (void**)&linux_x11.api.XFreePixmap, "XFreePixmap" },
+        { (void**)&linux_x11.api.XGrabPointer, "XGrabPointer" }, { (void**)&linux_x11.api.XUngrabPointer, "XUngrabPointer" },
         { (void**)&linux_x11.api.XCloseIM, "XCloseIM" }, { (void**)&linux_x11.api.XCreateIC, "XCreateIC" },
         { (void**)&linux_x11.api.XGetICValues, "XGetICValues" }, { (void**)&linux_x11.api.XDestroyIC, "XDestroyIC" },
         { (void**)&linux_x11.api.XSetICFocus, "XSetICFocus" }, { (void**)&linux_x11.api.XUnsetICFocus, "XUnsetICFocus" },
@@ -511,6 +545,13 @@ static void linux_x11_event(x11_event* event) {
     case X11_MOTION_NOTIFY:
         linux_input_mouse_move((f32)event->motion.x, (f32)event->motion.y);
         break;
+    case X11_ENTER_NOTIFY: case X11_LEAVE_NOTIFY:
+        // The mouse over the window or not (task B-07). Grab crossings (a button held, the window
+        // menu) are not the pointer moving in or out.
+        if (event->crossing.mode != X11_NOTIFY_NORMAL || event->crossing.detail == X11_NOTIFY_INFERIOR) break;
+        if (event->type == X11_ENTER_NOTIFY) linux_input_mouse_move((f32)event->crossing.x, (f32)event->crossing.y);
+        else linux_push_simple(BMF_EVENT_MOUSE_LEAVE);
+        break;
     case X11_FOCUS_IN: case X11_FOCUS_OUT: {
         // Grab and ungrab notifications (window moves, the window menu) and focus changes inside
         // or below the window are not focus changes of the window.
@@ -571,6 +612,39 @@ static void linux_x11_poll(void) {
     }
 }
 
+// ---------------------------------------------------------------- mouse capture and cursor (task B-21a)
+// The window's cursor: hidden during a capture and after bmf_platform_mouse_show_cursor(0).
+static void linux_x11_show_cursor(void) {
+    if (!linux_x11.window) return;
+    x11_xid cursor = linux_window.captured || linux_window.cursor_hidden ? linux_x11.hidden_cursor : linux_x11.cursor;
+    if (cursor) linux_x11.api.XDefineCursor(linux_x11.display, linux_x11.window, cursor);
+    linux_x11.api.XFlush(linux_x11.display);
+}
+
+// capture = 1 (focused, not captured: linux_window.c checks): grab the pointer, confined to the
+// window, with the hidden cursor; pushes MOUSE_CAPTURED, or MOUSE_RELEASED when X refuses
+// (AlreadyGrabbed by another client, GrabNotViewable while unmapped, ...). capture = 0: ungrab,
+// the cursor back; no event (the caller sends it when it is one).
+static void linux_x11_capture(b32 capture) {
+    x11_display* display = linux_x11.display;
+    if (!capture) {
+        linux_x11.api.XUngrabPointer(display, 0);
+        linux_window.captured = 0;
+        linux_x11_show_cursor();
+        return;
+    }
+    u32 mask = X11_BUTTON_PRESS_MASK | X11_BUTTON_RELEASE_MASK | X11_POINTER_MOTION_MASK;
+    i32 result = linux_x11.api.XGrabPointer(display, linux_x11.window, 1, mask, X11_GRAB_MODE_ASYNC, X11_GRAB_MODE_ASYNC,
+                                            linux_x11.window, linux_x11.hidden_cursor, 0);
+    if (result != X11_GRAB_SUCCESS) {
+        linux_push_simple(BMF_EVENT_MOUSE_RELEASED);
+        return;
+    }
+    linux_window.captured = 1;
+    linux_x11_show_cursor();
+    linux_push_simple(BMF_EVENT_MOUSE_CAPTURED);
+}
+
 // ---------------------------------------------------------------- window
 static void linux_x11_set_fullscreen(b32 fullscreen) {
     x11_display* display = linux_x11.display;
@@ -598,9 +672,10 @@ static void linux_x11_close(void) {
     if (linux_x11.im) linux_x11.api.XCloseIM(linux_x11.im);
     if (linux_x11.window) linux_x11.api.XDestroyWindow(linux_x11.display, linux_x11.window);
     if (linux_x11.cursor) linux_x11.api.XFreeCursor(linux_x11.display, linux_x11.cursor);
-    linux_x11.api.XCloseDisplay(linux_x11.display);
+    if (linux_x11.hidden_cursor) linux_x11.api.XFreeCursor(linux_x11.display, linux_x11.hidden_cursor);
+    linux_x11.api.XCloseDisplay(linux_x11.display);   // also ends a grab
     linux_x11.display = 0;
-    linux_x11.window = linux_x11.cursor = 0;
+    linux_x11.window = linux_x11.cursor = linux_x11.hidden_cursor = 0;
     linux_x11.im = 0;
     linux_x11.ic = 0;
     linux_x11.mapped = 0;
@@ -652,6 +727,15 @@ static b32 linux_x11_open(const bmf_window_desc* desc) {
     linux_x11.api.XSetWMProtocols(display, window, protocols, 2);
     linux_x11.cursor = linux_x11.api.XCreateFontCursor(display, X11_CURSOR_LEFT_PTR);
     if (linux_x11.cursor) linux_x11.api.XDefineCursor(display, window, linux_x11.cursor);
+    // The hidden cursor: a 1x1 bitmap whose mask is empty (task B-21a).
+    static const char empty[1] = { 0 };
+    x11_xid blank = linux_x11.api.XCreateBitmapFromData(display, window, empty, 1, 1);
+    if (blank) {
+        x11_color black;
+        bmf_memset(&black, 0, sizeof black);
+        linux_x11.hidden_cursor = linux_x11.api.XCreatePixmapCursor(display, blank, blank, &black, &black, 0, 0);
+        linux_x11.api.XFreePixmap(display, blank);
+    }
 
     i32 supported = 0;
     linux_x11.detectable_repeat = linux_x11.api.XkbSetDetectableAutoRepeat(display, 1, &supported) && supported;
@@ -665,7 +749,7 @@ static b32 linux_x11_open(const bmf_window_desc* desc) {
         if (linux_x11.ic) linux_x11.api.XGetICValues(linux_x11.ic, "filterEvents", &im_events, (void*)0);
     }
     i64 mask = X11_KEY_PRESS_MASK | X11_KEY_RELEASE_MASK | X11_BUTTON_PRESS_MASK | X11_BUTTON_RELEASE_MASK |
-               X11_POINTER_MOTION_MASK | X11_STRUCTURE_NOTIFY_MASK | X11_FOCUS_CHANGE_MASK;
+               X11_POINTER_MOTION_MASK | X11_ENTER_WINDOW_MASK | X11_LEAVE_WINDOW_MASK | X11_STRUCTURE_NOTIFY_MASK | X11_FOCUS_CHANGE_MASK;
     linux_x11.api.XSelectInput(display, window, mask | im_events);
 
     // XInput2: raw motion on the root window (master devices), touch on ours (2.2).

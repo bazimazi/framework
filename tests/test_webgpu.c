@@ -10,7 +10,7 @@ enum {
 };
 static const f64 WEBGPU_TEST_PARITY_MAX_FRACTION = 0.005;
 
-static const char* const webgpu_test_scenes[] = { "hello", "physics_falling", "physics_stack", "physics_joints", "sprites10k", "clip", "text" };
+static const char* const webgpu_test_scenes[] = { "hello", "physics_falling", "physics_stack", "physics_joints", "sprites10k", "clip", "text", "infinitebounce", "target" };
 
 // Reads out/test/webgpu/<name>.<kind>.png into `out` (RGBA). Returns 0 when it is missing or not ours.
 static b32 webgpu_test_load(const char* name, const char* kind, bmf_arena* arena, u8* out, i64 capacity, i32* width, i32* height) {

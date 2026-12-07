@@ -15,6 +15,7 @@
 #include "test_platform_window.c"
 #include "test_platform_audio.c"
 #include "test_android.c"
+#include "test_apple.c"   // the Objective-C bridge's tables (task 3-41), the CoreAudio rules (3-44): pure, every runner
 #include "test_gpu.c"
 #if BMF_OS_WINDOWS
 #include "test_gpu_d3d11.c"   // D3D11: Windows only
@@ -25,6 +26,7 @@
 #include "test_draw2d.c"
 #include "test_draw2d_text.c"
 #include "test_input.c"
+#include "test_ui.c"
 #include "test_core.c"
 #include "test_reflect.c"
 #include "test_protocol.c"
@@ -73,7 +75,9 @@ static const bmf_test_entry TESTS[] = {
     { "base.builtins.memset",          test_builtins_memset,               0 },
     { "base.builtins.memmove_overlap", test_builtins_memmove_overlap,      0 },
     { "base.builtins.memcmp",          test_builtins_memcmp,               0 },
+#if !(BMF_OS_MACOS || BMF_OS_IOS)   // Apple refuses the frame at compile time instead (task 3-42)
     { "base.builtins.stack_probe",     test_builtins_stack_probe,          0 },
+#endif
     { "base.builtins.float_use",       test_builtins_float_use,            0 },
     { "base.builtins.assert_crashes",  test_builtins_assert_crashes,       1 },
     { "base.builtins.panic_crashes",   test_builtins_panic_crashes,        1 },
@@ -131,6 +135,7 @@ static const bmf_test_entry TESTS[] = {
     { "base.string.utf8",                     test_string_utf8,                       0 },
     { "base.string.utf16",                    test_string_utf16,                      0 },
     { "base.string.fmt_specifiers",           test_string_fmt_specifiers,             0 },
+    { "base.string.fmt_hex_float",            test_string_fmt_hex_float,              0 },
     { "base.string.fmt_fixed",                test_string_fmt_fixed,                  0 },
     { "base.string.f32_known",                test_string_f32_known,                  0 },
     { "base.string.f32_roundtrip_10m",        test_string_f32_roundtrip,              0 },
@@ -148,8 +153,13 @@ static const bmf_test_entry TESTS[] = {
     { "platform.file_watch",                  test_platform_file_watch,               0 },
     { "platform.threads_atomic_counter",      test_platform_threads_atomic_counter,   0 },
     { "platform.semaphore",                   test_platform_semaphore,                0 },
+#if BMF_OS_MACOS || BMF_OS_IOS   // task 3-42: run on a Mac
+    { "platform.apple_stack_guards",          test_platform_apple_stack_guards,       0 },
+    { "platform.apple_futex_fallback",        test_platform_apple_futex_fallback,     0 },
+#endif
     { "platform.thread_fpu_state",            test_platform_thread_fpu_state,         0 },
     { "platform.fpu_save_restore",            test_platform_fpu_save_restore,         0 },
+    { "platform.control_socket_rules",        test_platform_control_socket_rules,     0 },
     { "platform.time_and_sleep",              test_platform_time_and_sleep,           0 },
     { "platform.stdio_line_buffering",        test_platform_stdio_line_buffering,     0 },
     { "platform.library_load",                test_platform_library_load,             0 },
@@ -183,8 +193,24 @@ static const bmf_test_entry TESTS[] = {
     { "platform.android_audio_reopen",        test_android_audio_reopen,              0 },
     { "platform.android_audio_callback_cost", test_android_audio_callback_cost,       0 },
     { "platform.android_args",                test_android_args,                      0 },
+    { "apple.objc_shapes",                    test_apple_objc_shapes,                 0 },
+    { "apple.objc_encodings",                 test_apple_objc_encodings,              0 },
+    { "apple.macos_keys",                     test_apple_macos_keys,                  0 },
+    { "apple.macos_input",                    test_apple_macos_input,                 0 },
+    { "apple.audio_callback",                 test_apple_audio_callback,              0 },
+    { "apple.audio_rules",                    test_apple_audio_rules,                 0 },
+    { "apple.audio_reopen",                   test_apple_audio_reopen,                0 },
+    { "apple.audio_ios",                      test_apple_audio_ios,                   0 },
+    { "apple.audio_callback_cost",            test_apple_audio_callback_cost,         0 },
+    { "apple.ios_lifecycle",                  test_apple_ios_lifecycle,               0 },
+    { "apple.ios_touches",                    test_apple_ios_touches,                 0 },
+    { "apple.ios_rules",                      test_apple_ios_rules,                   0 },
+    { "apple.ios_keys",                       test_apple_ios_keys,                    0 },
+    { "apple.ios_bridge",                     test_apple_ios_bridge,                  0 },
 #if BMF_OS_WINDOWS
     { "platform.window_messages",             test_platform_window_messages,          0 },
+    { "platform.window_capture",              test_platform_window_capture,           0 },
+    { "core.mouse_capture",                   test_core_mouse_capture,                0 },
     { "platform.audio.convert",               test_platform_audio_convert,            0 },
     { "platform.audio.underrun_rule",         test_platform_audio_underrun_rule,      0 },
 #endif
@@ -209,6 +235,10 @@ static const bmf_test_entry TESTS[] = {
     { "gpu.validation_static_uniform_write",  test_gpu_validation_static_uniform_write, 1 },
     { "gpu.validation_scissor_outside",       test_gpu_validation_scissor_outside,    1 },
     { "gpu.timing_ring",                      test_gpu_timing_ring,                   0 },
+    { "gpu.metal_compile_options",            test_gpu_metal_compile_options,         0 },
+#if BMF_GPU_HAS_METAL   // task 3-43: a Mac
+    { "gpu.metal_clear_readback",             test_gpu_metal_clear_readback,          0 },
+#endif
 
 #if BMF_OS_WINDOWS
     { "gpu.d3d11_headless",                   test_gpu_d3d11_headless,                0 },
@@ -266,6 +296,7 @@ static const bmf_test_entry TESTS[] = {
 #if BMF_OS_WINDOWS
     { "draw2d.d3d11_pixels",                  test_draw2d_d3d11_pixels,               0 },
     { "draw2d.d3d11_sdf_sheet",               test_draw2d_d3d11_sdf_sheet,            0 },
+    { "draw2d.d3d11_curves",                  test_draw2d_d3d11_curves,               0 },
 #endif
     { "draw2d.camera_math",                   test_draw2d_camera_math,                0 },
     { "draw2d.camera_submit",                 test_draw2d_camera_submit,              0 },
@@ -277,6 +308,13 @@ static const bmf_test_entry TESTS[] = {
     { "draw2d.clip_null",                     test_draw2d_clip_null,                  0 },
 #if BMF_OS_WINDOWS
     { "draw2d.d3d11_clip",                    test_draw2d_d3d11_clip,                 0 },
+#endif
+    { "draw2d.target_null",                   test_draw2d_target_null,                0 },
+    { "draw2d.target_unset_sprite",           test_draw2d_target_unset_sprite,        1 },
+    { "draw2d.target_overlap",                test_draw2d_target_overlap,             1 },
+    { "draw2d.target_late",                   test_draw2d_target_late,                1 },
+#if BMF_OS_WINDOWS
+    { "draw2d.d3d11_target",                  test_draw2d_d3d11_target,               0 },
 #endif
     { "draw2d.bench_sprites_10k",             test_draw2d_bench_sprites_10k,          0 },
     { "draw2d.text_glyph_data",               test_draw2d_text_glyph_data,            0 },
@@ -292,13 +330,29 @@ static const bmf_test_entry TESTS[] = {
     { "input.edges_frames",                   test_input_edges_frames,                0 },
     { "input.short_presses",                  test_input_short_presses,               0 },
     { "input.axis_normalization",             test_input_axis_normalization,          0 },
+    { "input.axis_square",                    test_input_axis_square,                 0 },
     { "input.bindings",                       test_input_bindings,                    0 },
     { "input.pointers",                       test_input_pointers,                    0 },
+    { "input.pointer_flags",                  test_input_pointer_flags,               0 },
     { "input.touch_controls",                 test_input_touch_controls,              0 },
     { "input.view_size",                      test_input_view_size,                   0 },
     { "input.touch_ownership",                test_input_touch_ownership,             0 },
     { "input.injection",                      test_input_injection,                   0 },
     { "input.text",                           test_input_text,                        0 },
+    { "input.aux",                            test_input_aux,                         0 },
+    { "input.pressed_binding",                test_input_pressed_binding,             0 },
+    { "input.binding_names",                  test_input_binding_names,               0 },
+    { "ui.canvas",                             test_ui_canvas,                          0 },
+    { "ui.layout",                             test_ui_layout,                          0 },
+    { "ui.fix_focus",                          test_ui_fix_focus,                       0 },
+    { "ui.overlay_focus",                      test_ui_overlay_focus,                   0 },
+    { "ui.navigate",                           test_ui_navigate,                        0 },
+    { "ui.nav_repeat",                         test_ui_nav_repeat,                      0 },
+    { "ui.pointer",                            test_ui_pointer,                         0 },
+    { "ui.scroll",                             test_ui_scroll,                          0 },
+    { "ui.values",                             test_ui_values,                          0 },
+    { "ui.present",                            test_ui_present,                         0 },
+    { "ui.text_fit",                           test_ui_text_fit,                        0 },
 
     { "core.check_game",                      test_core_check_game,                   0 },
     { "core.parse_args",                      test_core_parse_args,                   0 },
@@ -308,6 +362,7 @@ static const bmf_test_entry TESTS[] = {
     { "core.sfx_to_mixer",                    test_core_sfx_to_mixer,                 0 },
     { "core.sfx_bind",                        test_core_sfx_bind,                     0 },
     { "core.sfx_play_ex",                     test_core_sfx_play_ex,                  0 },
+    { "core.sfx_play_delayed",                test_core_sfx_play_delayed,             0 },
     { "core.sfx_bind_asset_id",               test_core_sfx_bind_asset_id,            1 },
     { "core.save",                            test_core_save,                         0 },
     { "core.swap",                            test_core_swap,                         0 },
@@ -403,6 +458,7 @@ static const bmf_test_entry TESTS[] = {
     { "draw2d.bench_text_font",               test_draw2d_bench_text_font,            0 },
     { "asset.texgen_noise",                   test_texgen_noise,                      0 },
     { "asset.texgen_shapes",                  test_texgen_shapes,                     0 },
+    { "asset.texgen_gradient_stops",          test_texgen_gradient_stops,             0 },
     { "asset.texgen_clip_falloff",            test_texgen_clip_falloff,               0 },
     { "asset.texgen_atlas",                   test_texgen_atlas,                      0 },
 #if BMF_OS_WINDOWS
@@ -432,6 +488,7 @@ static const bmf_test_entry TESTS[] = {
     { "replay.expect",                        test_replay_expect,                     0 },
     { "replay.errors",                        test_replay_errors,                     0 },
     { "replay.restart",                       test_replay_restart,                    0 },
+    { "replay.aux",                           test_replay_aux,                        0 },
 
     { "crash.null_write",                     test_crash_null_write,                  0 },
     { "crash.assert",                         test_crash_assert,                      0 },
@@ -526,6 +583,7 @@ static const bmf_test_entry TESTS[] = {
     { "audio.mixer.stealing",                 test_mixer_stealing,                    0 },
     { "audio.mixer.command_ring",             test_mixer_command_ring,                0 },
     { "audio.mixer.soft_clip",                test_mixer_soft_clip,                   0 },
+    { "audio.mixer.delay",                    test_mixer_delay,                       0 },
     { "audio.mixer.cost",                     test_mixer_cost,                        0 },
     { "audio.mixer.adpcm",                    test_mixer_adpcm,                       0 },
     { "audio.mixer.music_cost",               test_mixer_music_cost,                  0 },
@@ -538,4 +596,6 @@ static const bmf_test_entry TESTS[] = {
     { "audio.synth.envelope",                 test_synth_envelope,                    0 },
     { "audio.synth.pitch",                    test_synth_pitch,                       0 },
     { "audio.synth.filters",                  test_synth_filters,                     0 },
+    { "audio.synth.curves",                   test_synth_curves,                      0 },
+    { "audio.synth.bandpass",                 test_synth_bandpass,                    0 },
 };

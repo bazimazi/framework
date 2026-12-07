@@ -16,26 +16,55 @@ typedef struct draw2d_transform {
     f32 rotation;         // the camera's rotation: stored instance rotation = rotation - submitted angle
 } draw2d_transform;
 
+// A render target (bmf_draw_target, task B-01). The texture is kept across frames while its
+// pixel size stays; everything else is per frame.
+typedef struct draw2d_target {
+    bmf_gpu_texture texture;            // RGBA8_UNORM, SAMPLED | RENDER_TARGET, or {0} before the first use
+    i32 width, height;                  // the texture's pixels
+    b32 set;                            // set this frame
+    i32 first_layer, last_layer;        // the layers routed to it this frame
+    bmf_v2 size;                        // logical pixels, as given (bmf_sprite_size)
+    bmf_v4 clear;                       // premultiplied clear value of its pass
+    bmf_draw2d_view view;               // { width, height, the frame's DPI scale }: its layers' view
+} draw2d_target;
+
 typedef struct draw2d_state {
     b32 running;
     i32 max_instances;
     bmf_gpu_buffer instance_ring;       // dynamic VERTEX, max_instances * 48 bytes
-    bmf_gpu_buffer uniforms;            // dynamic UNIFORM, one 256-byte block per flush of a frame
+    bmf_gpu_buffer uniforms;            // dynamic UNIFORM, BMF_DRAW2D_UNIFORM_BLOCKS blocks of 256 bytes:
+                                        // render target t at block t, flush f at BMF_DRAW_MAX_TARGETS + f
+                                        // (targets draw first: the frame's writes go to increasing offsets)
     bmf_gpu_texture white;              // 1x1 opaque white: the texture of every shape
     bmf_gpu_sampler sampler;            // linear, clamp
     bmf_gpu_pipeline pipelines[2][BMF_GPU_FORMAT_COUNT];   // by bmf_draw_blend and color format; made on first use
     u32 blend;                          // bmf_draw_set_blend: the pipeline field of new keys; 0 at begin_frame
     bmf_v4 clear_color;                 // bmf_draw_set_clear_color: the frame pass's clear value; default at begin_frame
 
-    // Bind sets by texture slot and flush index (uniform block offset), made on first use.
+    // Bind sets by texture slot and uniform block, made on first use.
     // bindset_texture_ids[slot] is the texture handle they were made for; when another handle
     // takes the slot they are retired and destroyed at the next begin_frame (not allowed inside
     // a GPU frame).
-    bmf_gpu_bindset bindsets[BMF_GPU_MAX_TEXTURES][BMF_DRAW2D_MAX_FLUSHES_PER_FRAME];
+    bmf_gpu_bindset bindsets[BMF_GPU_MAX_TEXTURES][BMF_DRAW2D_UNIFORM_BLOCKS];
     u32 bindset_texture_ids[BMF_GPU_MAX_TEXTURES];
     bmf_gpu_bindset retired[BMF_GPU_MAX_BINDSETS];
     i32 retired_count;
     u32 texture_ids[BMF_GPU_MAX_TEXTURES];   // the handle submitted for each slot this frame
+
+    // Render targets (task B-01). layer_target[layer] = 0 for the view, t + 1 for target t (this
+    // frame). A target texture replaced by one of another size waits in retired_textures for the
+    // next begin_frame (textures are destroyed outside GPU frames).
+    draw2d_target targets[BMF_DRAW_MAX_TARGETS];
+    i32 targets_set;                    // targets set this frame
+    b32 targets_flushed;                // bmf_draw2d_flush_targets ran this frame
+    u8 layer_target[BMF_DRAW2D_MAX_LAYERS];
+    bmf_gpu_texture retired_textures[BMF_DRAW_MAX_TARGETS];
+    i32 retired_texture_count;
+    // The frame's instances sorted and uploaded by flush_targets, for the flush that follows:
+    // draw2d.keys is sorted, the temporaries stay on the frame arena above prepared_mark.
+    b32 prepared;
+    i32 prepared_ring_offset;           // bytes
+    i64 prepared_mark;
 
     // Cameras (reset every begin_frame).
     bmf_draw2d_view view;
@@ -101,7 +130,7 @@ void bmf_draw2d_init(const bmf_draw2d_desc* desc) {
 
     bmf_gpu_buffer_desc ring_desc = { BMF_GPU_BUFFER_VERTEX, draw2d.max_instances * (i32)sizeof(bmf_draw_instance), 1, 0, "draw2d instances" };
     draw2d.instance_ring = bmf_gpu_buffer_create(&ring_desc);
-    bmf_gpu_buffer_desc uniform_desc = { BMF_GPU_BUFFER_UNIFORM, BMF_DRAW2D_MAX_FLUSHES_PER_FRAME * BMF_GPU_UNIFORM_OFFSET_ALIGNMENT, 1, 0,
+    bmf_gpu_buffer_desc uniform_desc = { BMF_GPU_BUFFER_UNIFORM, BMF_DRAW2D_UNIFORM_BLOCKS * BMF_GPU_UNIFORM_OFFSET_ALIGNMENT, 1, 0,
                                          "draw2d uniforms" };
     draw2d.uniforms = bmf_gpu_buffer_create(&uniform_desc);
     static const u8 white_pixel[4] = { 255, 255, 255, 255 };
@@ -111,17 +140,22 @@ void bmf_draw2d_init(const bmf_draw2d_desc* desc) {
     draw2d.sampler = bmf_gpu_sampler_create(&sampler_desc);
 }
 
+// Bind sets first: a retired texture's bind sets are among them.
 static void draw2d_destroy_retired(void) {
     for (i32 i = 0; i < draw2d.retired_count; i++) bmf_gpu_bindset_destroy(draw2d.retired[i]);
     draw2d.retired_count = 0;
+    for (i32 i = 0; i < draw2d.retired_texture_count; i++) bmf_gpu_texture_destroy(draw2d.retired_textures[i]);
+    draw2d.retired_texture_count = 0;
 }
 
 void bmf_draw2d_shutdown(void) {
     BMF_ASSERT(draw2d.running && "bmf_draw2d_shutdown: not running");
     draw2d_destroy_retired();
     for (i32 slot = 0; slot < BMF_GPU_MAX_TEXTURES; slot++)
-        for (i32 f = 0; f < BMF_DRAW2D_MAX_FLUSHES_PER_FRAME; f++)
-            if (draw2d.bindsets[slot][f].id) bmf_gpu_bindset_destroy(draw2d.bindsets[slot][f]);
+        for (i32 b = 0; b < BMF_DRAW2D_UNIFORM_BLOCKS; b++)
+            if (draw2d.bindsets[slot][b].id) bmf_gpu_bindset_destroy(draw2d.bindsets[slot][b]);
+    for (i32 t = 0; t < BMF_DRAW_MAX_TARGETS; t++)
+        if (draw2d.targets[t].texture.id) bmf_gpu_texture_destroy(draw2d.targets[t].texture);
     for (i32 blend = 0; blend < 2; blend++)
         for (i32 format = 0; format < BMF_GPU_FORMAT_COUNT; format++)
             if (draw2d.pipelines[blend][format].id) bmf_gpu_pipeline_destroy(draw2d.pipelines[blend][format]);
@@ -176,10 +210,17 @@ bmf_v2 bmf_camera_screen_to_world(const bmf_camera* camera, bmf_v2 view_size, bm
     return bmf_m3x2_apply_point(bmf_m3x2_inverse(draw2d_camera_to_logical(camera, view_size)), screen);
 }
 
-// The camera's transform to target pixels for the frame's view (logical times dpi_scale).
-static draw2d_transform draw2d_camera_transform(const bmf_camera* camera) {
-    f32 dpi = draw2d.view.dpi_scale;
-    bmf_v2 view_size = bmf_v2_make((f32)draw2d.view.width / dpi, (f32)draw2d.view.height / dpi);
+// The view a layer's submits are placed for: its render target's this frame (task B-01), else
+// the frame's view.
+static inline const bmf_draw2d_view* draw2d_layer_view(i32 layer) {
+    u32 target = draw2d.layer_target[layer];
+    return target ? &draw2d.targets[target - 1].view : &draw2d.view;
+}
+
+// The camera's transform to target pixels for `view` (logical times dpi_scale).
+static draw2d_transform draw2d_camera_transform(const bmf_camera* camera, const bmf_draw2d_view* view) {
+    f32 dpi = view->dpi_scale;
+    bmf_v2 view_size = bmf_v2_make((f32)view->width / dpi, (f32)view->height / dpi);
     bmf_m3x2 logical = draw2d_camera_to_logical(camera, view_size);
     draw2d_transform t;
     t.to_pixels.x_axis = bmf_v2_scale(logical.x_axis, dpi);
@@ -196,7 +237,7 @@ void bmf_draw_camera_push(i32 layer, const bmf_camera* camera) {
     BMF_ASSERT(draw2d.camera_depths[layer] < BMF_DRAW_CAMERA_STACK_DEPTH && "bmf_draw_camera_push: stack full (BMF_DRAW_CAMERA_STACK_DEPTH)");
     BMF_ASSERT((camera->space == BMF_CAMERA_WORLD || camera->space == BMF_CAMERA_SCREEN) && "bmf_draw_camera_push: unknown camera space");
     draw2d.camera_stacks[layer][draw2d.camera_depths[layer]++] = *camera;
-    draw2d.layer_transforms[layer] = draw2d_camera_transform(camera);
+    draw2d.layer_transforms[layer] = draw2d_camera_transform(camera, draw2d_layer_view(layer));
 }
 
 bmf_camera bmf_draw2d_layer_camera(i32 layer) {
@@ -210,7 +251,14 @@ void bmf_draw_camera_pop(i32 layer) {
     BMF_ASSERT(layer >= 0 && layer < BMF_DRAW2D_MAX_LAYERS && "bmf_draw_camera_pop: layer must be 0..255");
     BMF_ASSERT(draw2d.camera_depths[layer] > 0 && "bmf_draw_camera_pop: the layer's camera stack is empty");
     i32 depth = --draw2d.camera_depths[layer];
-    draw2d.layer_transforms[layer] = depth > 0 ? draw2d_camera_transform(&draw2d.camera_stacks[layer][depth - 1]) : draw2d.default_transform;
+    if (depth > 0) {
+        draw2d.layer_transforms[layer] = draw2d_camera_transform(&draw2d.camera_stacks[layer][depth - 1], draw2d_layer_view(layer));
+    } else if (draw2d.layer_target[layer]) {
+        bmf_camera world = bmf_camera_world_default();
+        draw2d.layer_transforms[layer] = draw2d_camera_transform(&world, draw2d_layer_view(layer));
+    } else {
+        draw2d.layer_transforms[layer] = draw2d.default_transform;
+    }
 }
 
 // ---------------------------------------------------------------- frame
@@ -222,12 +270,17 @@ void bmf_draw2d_begin_frame(bmf_arena* frame, bmf_draw2d_view view) {
     draw2d.blend = BMF_DRAW_BLEND_NORMAL;
     draw2d.clear_color = (bmf_v4){ 0.06f, 0.07f, 0.09f, 1.0f };   // the engine's background (0x0F1217)
     bmf_camera world = bmf_camera_world_default();
-    draw2d.default_transform = draw2d_camera_transform(&world);
+    draw2d.default_transform = draw2d_camera_transform(&world, &draw2d.view);
     for (i32 layer = 0; layer < BMF_DRAW2D_MAX_LAYERS; layer++) {
         draw2d.layer_transforms[layer] = draw2d.default_transform;
         draw2d.camera_depths[layer] = 0;
         draw2d.layer_clip[layer] = 0;
+        draw2d.layer_target[layer] = 0;
     }
+    for (i32 t = 0; t < BMF_DRAW_MAX_TARGETS; t++) draw2d.targets[t].set = 0;
+    draw2d.targets_set = 0;
+    draw2d.targets_flushed = 0;
+    draw2d.prepared = 0;
     draw2d.clip_count = 1;
     draw2d.frame = frame;
     draw2d.instances = (bmf_draw_instance*)bmf_arena_push_aligned(frame, (i64)draw2d.max_instances * (i64)sizeof(bmf_draw_instance), 64);
@@ -273,29 +326,34 @@ static bmf_gpu_pipeline draw2d_pipeline(u32 blend, bmf_gpu_format color_format) 
     return draw2d.pipelines[blend][color_format];
 }
 
-// The bind set for a texture slot (with the handle submitted this frame) and flush index:
-// b0 = the flush's uniform block, t0 = the texture, s0 = the sampler.
-static bmf_gpu_bindset draw2d_bindset(i32 slot, i32 flush) {
+// Retires every bind set of a texture slot (destroyed at the next begin_frame).
+static void draw2d_retire_bindsets(i32 slot) {
+    for (i32 b = 0; b < BMF_DRAW2D_UNIFORM_BLOCKS; b++) {
+        if (!draw2d.bindsets[slot][b].id) continue;
+        if (draw2d.retired_count == BMF_GPU_MAX_BINDSETS) bmf_panic("bmf_draw2d_flush: too many retired bind sets");
+        draw2d.retired[draw2d.retired_count++] = draw2d.bindsets[slot][b];
+        draw2d.bindsets[slot][b].id = 0;
+    }
+}
+
+// The bind set for a texture slot (with the handle submitted this frame) and uniform block:
+// b0 = the block (a flush's or a render target's), t0 = the texture, s0 = the sampler.
+static bmf_gpu_bindset draw2d_bindset(i32 slot, i32 block) {
     u32 texture_id = draw2d.texture_ids[slot];
     if (draw2d.bindset_texture_ids[slot] != texture_id) {
-        for (i32 f = 0; f < BMF_DRAW2D_MAX_FLUSHES_PER_FRAME; f++) {
-            if (!draw2d.bindsets[slot][f].id) continue;
-            if (draw2d.retired_count == BMF_GPU_MAX_BINDSETS) bmf_panic("bmf_draw2d_flush: too many retired bind sets");
-            draw2d.retired[draw2d.retired_count++] = draw2d.bindsets[slot][f];
-            draw2d.bindsets[slot][f].id = 0;
-        }
+        draw2d_retire_bindsets(slot);
         draw2d.bindset_texture_ids[slot] = texture_id;
     }
-    if (draw2d.bindsets[slot][flush].id) return draw2d.bindsets[slot][flush];
+    if (draw2d.bindsets[slot][block].id) return draw2d.bindsets[slot][block];
     bmf_gpu_bindset_desc desc;
     bmf_memset(&desc, 0, sizeof desc);
     desc.shader = BMF_SHADER_DRAW2D;
-    desc.uniforms[0] = (bmf_gpu_uniform_binding){ draw2d.uniforms, flush * BMF_GPU_UNIFORM_OFFSET_ALIGNMENT, 16 };
+    desc.uniforms[0] = (bmf_gpu_uniform_binding){ draw2d.uniforms, block * BMF_GPU_UNIFORM_OFFSET_ALIGNMENT, 16 };
     desc.textures[0].id = texture_id;
     desc.samplers[0] = draw2d.sampler;
     desc.label = "draw2d";
-    draw2d.bindsets[slot][flush] = bmf_gpu_bindset_create(&desc);
-    return draw2d.bindsets[slot][flush];
+    draw2d.bindsets[slot][block] = bmf_gpu_bindset_create(&desc);
+    return draw2d.bindsets[slot][block];
 }
 
 // The flush's gather, the baseline path: sorted[i] = instances[order[i]] for i < n.
@@ -328,25 +386,19 @@ BMF_TARGET_AVX2 static void draw2d_gather_avx2(bmf_draw_instance* sorted, const 
 }
 #endif
 
-void bmf_draw2d_flush(i32 target_width, i32 target_height, bmf_gpu_format color_format) {
-    BMF_ASSERT(draw2d.frame && "bmf_draw2d_flush: outside a frame (call bmf_draw2d_begin_frame first)");
-    BMF_ASSERT(target_width > 0 && target_height > 0 && "bmf_draw2d_flush: target size must be > 0");
-    BMF_ASSERT(color_format > BMF_GPU_FORMAT_NONE && color_format < BMF_GPU_FORMAT_DEPTH24_STENCIL8 &&
-               "bmf_draw2d_flush: color_format must be a color format");
-    i32 n = draw2d.count;
-    draw2d.stats.instances = 0;
-    draw2d.stats.batches = 0;
-    if (n == 0) return;
-    BMF_ASSERT(draw2d.flush_count < BMF_DRAW2D_MAX_FLUSHES_PER_FRAME && "bmf_draw2d_flush: more than BMF_DRAW2D_MAX_FLUSHES_PER_FRAME flushes in a frame");
-    i32 flush = draw2d.flush_count++;
+// Uniform block `block`: target size and its reciprocal (pixels to clip space in the vertex shader).
+static void draw2d_write_block(i32 block, i32 target_width, i32 target_height) {
+    f32 values[4] = { (f32)target_width, (f32)target_height, 1.0f / (f32)target_width, 1.0f / (f32)target_height };
+    bmf_gpu_buffer_write(draw2d.uniforms, block * BMF_GPU_UNIFORM_OFFSET_ALIGNMENT, values, (i32)sizeof values);
+}
 
-    // Uniform block: target size and its reciprocal (pixels to clip space in the vertex shader).
-    f32 block[4] = { (f32)target_width, (f32)target_height, 1.0f / (f32)target_width, 1.0f / (f32)target_height };
-    bmf_gpu_buffer_write(draw2d.uniforms, flush * BMF_GPU_UNIFORM_OFFSET_ALIGNMENT, block, (i32)sizeof block);
-
-    // Sort (stable: equal keys keep submission order), then gather into one contiguous upload.
+// Sorts the n instances submitted since the last flush (stable: equal keys keep submission
+// order; draw2d.keys ends sorted), gathers them into one contiguous array and writes it to the
+// ring after the frame's earlier flushes. Returns the ring offset in bytes. The temporaries stay
+// on the frame arena above *mark until the caller pops them.
+static i32 draw2d_prepare(i32 n, i64* mark) {
     bmf_arena* frame = draw2d.frame;
-    i64 mark = bmf_arena_mark(frame);
+    *mark = bmf_arena_mark(frame);
     u64* keys = draw2d.keys;
     u64* keys_tmp = (u64*)bmf_arena_push_aligned(frame, (i64)n * 8, 64);
     u32* order = (u32*)bmf_arena_push_aligned(frame, (i64)n * 4, 64);
@@ -369,20 +421,24 @@ void bmf_draw2d_flush(i32 target_width, i32 target_height, bmf_gpu_format color_
     i32 ring_offset = draw2d.flushed * (i32)sizeof(bmf_draw_instance);
     bmf_gpu_buffer_write(draw2d.instance_ring, ring_offset, sorted, n * (i32)sizeof(bmf_draw_instance));
     bmf_zone_end(BMF_ZONE_DRAW2D_UPLOAD);
+    return ring_offset;
+}
 
-    // One draw per run of equal pipeline, clip and texture (key bits 32..55); a layer change
-    // alone does not split a run. The run's scissor is its clip's rectangle intersected with the
-    // target (clip 0: off); a run whose clip is empty there is not drawn.
+// Draws the sorted instances begin..end-1 (indices into the upload at ring_offset) into the
+// current pass with uniform block `block`: one draw per run of equal pipeline, clip and texture
+// (key bits 32..55); a layer change alone does not split a run. The run's scissor is its clip's
+// rectangle intersected with the target (clip 0: off); a run whose clip is empty there is not drawn.
+static void draw2d_draw_runs(i32 begin, i32 end, i32 ring_offset, i32 block, i32 target_width, i32 target_height, bmf_gpu_format color_format) {
+    const u64* keys = draw2d.keys;
     bmf_gpu_draw_desc draw;
     bmf_memset(&draw, 0, sizeof draw);
     draw.vertex_buffers[0] = draw2d.instance_ring;
     draw.vertex_buffer_offsets[0] = ring_offset;
     draw.vertex_count = 4;
-    bmf_zone_begin(BMF_ZONE_DRAW2D_BATCH);
-    i32 start = 0;
-    for (i32 i = 1; i <= n; i++) {
+    i32 start = begin;
+    for (i32 i = begin + 1; i <= end; i++) {
         u32 group = (u32)(keys[start] >> BMF_DRAW_KEY_TEXTURE_SHIFT) & 0xFFFFFFu;   // pipeline(4) | clip(8) | texture(12)
-        if (i < n && ((u32)(keys[i] >> BMF_DRAW_KEY_TEXTURE_SHIFT) & 0xFFFFFFu) == group) continue;
+        if (i < end && ((u32)(keys[i] >> BMF_DRAW_KEY_TEXTURE_SHIFT) & 0xFFFFFFu) == group) continue;
         u32 clip_index = (group >> 12) & 0xFFu;
         bmf_gpu_scissor scissor = { 0, 0, 0, 0 };   // off
         b32 visible = 1;
@@ -395,7 +451,7 @@ void bmf_draw2d_flush(i32 target_width, i32 target_height, bmf_gpu_format color_
         }
         if (visible) {
             draw.pipeline = draw2d_pipeline(group >> 20, color_format);
-            draw.bindset = draw2d_bindset((i32)(group & 0xFFFu), flush);
+            draw.bindset = draw2d_bindset((i32)(group & 0xFFFu), block);
             draw.first_instance = start;
             draw.instance_count = i - start;
             draw.scissor = scissor;
@@ -404,12 +460,125 @@ void bmf_draw2d_flush(i32 target_width, i32 target_height, bmf_gpu_format color_
         }
         start = i;
     }
+}
+
+// The first index i in sorted keys[0..n) with keys[i] >= value (n when none).
+static i32 draw2d_lower_bound(const u64* keys, i32 n, u64 value) {
+    i32 low = 0, high = n;
+    while (low < high) {
+        i32 middle = low + (high - low) / 2;
+        if (keys[middle] < value) low = middle + 1;
+        else high = middle;
+    }
+    return low;
+}
+
+// The sorted index range [*begin, *end) of render target t's layers.
+static void draw2d_target_range(i32 t, i32 n, i32* begin, i32* end) {
+    const draw2d_target* target = &draw2d.targets[t];
+    *begin = draw2d_lower_bound(draw2d.keys, n, (u64)(u32)target->first_layer << BMF_DRAW_KEY_LAYER_SHIFT);
+    *end = target->last_layer == BMF_DRAW2D_MAX_LAYERS - 1 ? n : draw2d_lower_bound(draw2d.keys, n, (u64)(u32)(target->last_layer + 1) << BMF_DRAW_KEY_LAYER_SHIFT);
+}
+
+void bmf_draw2d_flush(i32 target_width, i32 target_height, bmf_gpu_format color_format) {
+    BMF_ASSERT(draw2d.frame && "bmf_draw2d_flush: outside a frame (call bmf_draw2d_begin_frame first)");
+    BMF_ASSERT(target_width > 0 && target_height > 0 && "bmf_draw2d_flush: target size must be > 0");
+    BMF_ASSERT(color_format > BMF_GPU_FORMAT_NONE && color_format < BMF_GPU_FORMAT_DEPTH24_STENCIL8 &&
+               "bmf_draw2d_flush: color_format must be a color format");
+    BMF_ASSERT((!draw2d.targets_set || draw2d.targets_flushed) && "bmf_draw2d_flush: the frame set render targets: call bmf_draw2d_flush_targets first (outside a pass)");
+    i32 n = draw2d.count;
+    b32 prepared = draw2d.prepared;
+    if (!prepared) {   // after flush_targets the stats hold its passes' draws already
+        draw2d.stats.instances = 0;
+        draw2d.stats.batches = 0;
+    }
+    if (n == 0) {
+        if (prepared) bmf_arena_pop_to(draw2d.frame, draw2d.prepared_mark);
+        draw2d.prepared = 0;
+        return;
+    }
+    BMF_ASSERT(draw2d.flush_count < BMF_DRAW2D_MAX_FLUSHES_PER_FRAME && "bmf_draw2d_flush: more than BMF_DRAW2D_MAX_FLUSHES_PER_FRAME flushes in a frame");
+    i32 block = BMF_DRAW_MAX_TARGETS + draw2d.flush_count++;
+    draw2d_write_block(block, target_width, target_height);
+
+    i64 mark;
+    i32 ring_offset;
+    if (prepared) {
+        mark = draw2d.prepared_mark;
+        ring_offset = draw2d.prepared_ring_offset;
+        draw2d.prepared = 0;
+    } else {
+        ring_offset = draw2d_prepare(n, &mark);
+    }
+
+    bmf_zone_begin(BMF_ZONE_DRAW2D_BATCH);
+    if (!prepared || !draw2d.targets_set) {
+        draw2d_draw_runs(0, n, ring_offset, block, target_width, target_height, color_format);
+    } else {
+        // The view's layers: the sorted ranges around the targets' (render targets, task B-01).
+        i32 begins[BMF_DRAW_MAX_TARGETS], ends[BMF_DRAW_MAX_TARGETS];
+        i32 ranges = 0;
+        for (i32 t = 0; t < BMF_DRAW_MAX_TARGETS; t++) {
+            if (!draw2d.targets[t].set) continue;
+            i32 begin, end;
+            draw2d_target_range(t, n, &begin, &end);
+            i32 at = ranges++;
+            while (at > 0 && begins[at - 1] > begin) {   // by position (ranges never overlap)
+                begins[at] = begins[at - 1];
+                ends[at] = ends[at - 1];
+                at--;
+            }
+            begins[at] = begin;
+            ends[at] = end;
+        }
+        i32 cursor = 0;
+        for (i32 r = 0; r < ranges; r++) {
+            draw2d_draw_runs(cursor, begins[r], ring_offset, block, target_width, target_height, color_format);
+            cursor = ends[r];
+        }
+        draw2d_draw_runs(cursor, n, ring_offset, block, target_width, target_height, color_format);
+    }
     bmf_zone_end(BMF_ZONE_DRAW2D_BATCH);
-    bmf_arena_pop_to(frame, mark);
+    bmf_arena_pop_to(draw2d.frame, mark);
 
     draw2d.stats.instances = n;
     draw2d.flushed += n;
     draw2d.count = 0;
+}
+
+void bmf_draw2d_flush_targets(void) {
+    if (!draw2d.targets_set) return;
+    BMF_ASSERT(draw2d.frame && !draw2d.targets_flushed && draw2d.flush_count == 0 &&
+               "bmf_draw2d_flush_targets: once per frame, before the frame's first flush");
+    i32 n = draw2d.count;
+    draw2d.stats.instances = 0;
+    draw2d.stats.batches = 0;
+    if (n > 0) {
+        draw2d.prepared_ring_offset = draw2d_prepare(n, &draw2d.prepared_mark);
+    } else {
+        draw2d.prepared_mark = bmf_arena_mark(draw2d.frame);
+        draw2d.prepared_ring_offset = draw2d.flushed * (i32)sizeof(bmf_draw_instance);
+    }
+    draw2d.prepared = 1;
+    draw2d.targets_flushed = 1;
+    bmf_zone_begin(BMF_ZONE_DRAW2D_BATCH);
+    for (i32 t = 0; t < BMF_DRAW_MAX_TARGETS; t++) {   // id order: their uniform blocks t increase
+        draw2d_target* target = &draw2d.targets[t];
+        if (!target->set) continue;
+        draw2d_write_block(t, target->width, target->height);
+        bmf_gpu_pass_desc pass;
+        bmf_memset(&pass, 0, sizeof pass);
+        pass.color = target->texture;
+        pass.color_load = BMF_GPU_LOAD_CLEAR;
+        pass.clear_color = target->clear;
+        pass.label = "draw2d.target";
+        bmf_gpu_begin_pass(&pass);
+        i32 begin, end;
+        draw2d_target_range(t, n, &begin, &end);
+        draw2d_draw_runs(begin, end, draw2d.prepared_ring_offset, t, target->width, target->height, BMF_GPU_FORMAT_RGBA8_UNORM);
+        bmf_gpu_end_pass();
+    }
+    bmf_zone_end(BMF_ZONE_DRAW2D_BATCH);
 }
 
 // ---------------------------------------------------------------- submit
@@ -507,6 +676,52 @@ void bmf_draw_line(i32 layer, bmf_v2 a, bmf_v2 b, f32 thickness, bmf_color color
     d->stroke_softness = 0;
 }
 
+// Ellipses (task B-04): RECT's placement (center, full size, rotation) with the ELLIPSE kind;
+// stroke 0 = filled.
+static void draw2d_ellipse(i32 layer, bmf_v2 center, bmf_v2 radii, f32 rotation, f32 stroke, bmf_color color) {
+    if (!(radii.x > 0.0f && radii.y > 0.0f)) return;
+    bmf_draw_instance* d = draw2d_push(layer, draw2d.white.id);
+    if (!d) return;
+    const draw2d_transform* t = &draw2d.layer_transforms[layer];
+    d->position = bmf_m3x2_apply_point(t->to_pixels, center);
+    d->size = bmf_v2_scale(radii, 2.0f * t->scale);
+    d->rotation = t->rotation - rotation;
+    d->color = color;
+    d->extra = (bmf_v4){ 0.0f, 0.0f, 0.0f, 0.0f };
+    d->kind_corner = BMF_DRAW_KIND_ELLIPSE;
+    d->stroke_softness = bmf_draw_f16(stroke * t->scale);
+}
+
+void bmf_draw_ellipse(i32 layer, bmf_v2 center, bmf_v2 radii, f32 rotation, bmf_color color) {
+    draw2d_ellipse(layer, center, radii, rotation, 0.0f, color);
+}
+
+void bmf_draw_ellipse_ring(i32 layer, bmf_v2 center, bmf_v2 radii, f32 rotation, f32 thickness, bmf_color color) {
+    draw2d_ellipse(layer, center, radii, rotation, thickness, color);
+}
+
+// An arc (task B-04) is symmetric about its local +y axis: the instance rotation turns local +y
+// onto the middle angle (pixel-space angle of a camera-space angle a: camera rotation - a; local
+// +y is that angle + pi/2), and extra carries the sweep's half angle as sin and cos.
+void bmf_draw_arc(i32 layer, bmf_v2 center, f32 radius, f32 start, f32 end, f32 thickness, bmf_color color) {
+    if (!(radius > 0.0f && thickness > 0.0f)) return;
+    bmf_draw_instance* d = draw2d_push(layer, draw2d.white.id);
+    if (!d) return;
+    const draw2d_transform* t = &draw2d.layer_transforms[layer];
+    f32 half_sweep = bmf_fminf(bmf_fabsf(end - start) * 0.5f, BMF_PI);
+    f32 sin_half, cos_half;
+    bmf_sincosf(half_sweep, &sin_half, &cos_half);
+    f32 pixel_radius = radius * t->scale, half_width = thickness * 0.5f * t->scale;
+    f32 extent = 2.0f * (pixel_radius + half_width);
+    d->position = bmf_m3x2_apply_point(t->to_pixels, center);
+    d->size = (bmf_v2){ extent, extent };
+    d->rotation = t->rotation - (start + end) * 0.5f - BMF_HALF_PI;
+    d->color = color;
+    d->extra = (bmf_v4){ pixel_radius, half_width, sin_half, cos_half };
+    d->kind_corner = BMF_DRAW_KIND_ARC;
+    d->stroke_softness = 0;
+}
+
 void bmf_draw_triangle(i32 layer, bmf_v2 a, bmf_v2 b, bmf_v2 c, bmf_color color) {
     bmf_draw_instance* d = draw2d_push(layer, draw2d.white.id);
     if (!d) return;
@@ -590,7 +805,8 @@ void bmf_draw_set_clip(i32 layer, bmf_rect rect) {
         max_x = bmf_fmaxf(max_x, corners[i].x);
         max_y = bmf_fmaxf(max_y, corners[i].y);
     }
-    f32 view_width = (f32)draw2d.view.width, view_height = (f32)draw2d.view.height;
+    const bmf_draw2d_view* view = draw2d_layer_view(layer);   // a render target's layers: its size (task B-01)
+    f32 view_width = (f32)view->width, view_height = (f32)view->height;
     i32 x0 = bmf_f32_to_i32(bmf_fminf(bmf_fmaxf(bmf_floorf(min_x), 0.0f), view_width));
     i32 y0 = bmf_f32_to_i32(bmf_fminf(bmf_fmaxf(bmf_floorf(min_y), 0.0f), view_height));
     i32 x1 = bmf_f32_to_i32(bmf_fminf(bmf_fmaxf(bmf_ceilf(max_x), 0.0f), view_width));
@@ -616,4 +832,85 @@ void bmf_draw_clear_clip(i32 layer) {
     BMF_ASSERT(draw2d.frame && "bmf_draw_clear_clip: outside a frame (bmf_draw2d_begin_frame)");
     BMF_ASSERT(layer >= 0 && layer < BMF_DRAW2D_MAX_LAYERS && "bmf_draw_clear_clip: layer must be 0..255");
     draw2d.layer_clip[layer] = 0;
+}
+
+// ---------------------------------------------------------------- render targets (bmf.h, task B-01)
+void bmf_draw_target(u32 target, i32 first_layer, i32 last_layer, bmf_v2 size, bmf_color clear) {
+    BMF_ASSERT(draw2d.frame && "bmf_draw_target: outside a frame (from draw)");
+    BMF_ASSERT(target >= (u32)BMF_DRAW_TARGET_ID_BASE && target < (u32)BMF_DRAW_TARGET_ID_BASE + BMF_DRAW_MAX_TARGETS &&
+               "bmf_draw_target: target must be BMF_DRAW_TARGET_ID_BASE + 0..BMF_DRAW_MAX_TARGETS-1");
+    BMF_ASSERT(first_layer >= 0 && first_layer <= last_layer && last_layer < BMF_DRAW2D_MAX_LAYERS &&
+               "bmf_draw_target: layers must be 0..255 with first_layer <= last_layer");
+    BMF_ASSERT(!draw2d.targets_flushed && draw2d.flush_count == 0 && "bmf_draw_target: after the frame's flush (from draw only)");
+    BMF_ASSERT(size.x > 0.0f && size.y > 0.0f && "bmf_draw_target: size must be > 0");
+    i32 index = (i32)(target - (u32)BMF_DRAW_TARGET_ID_BASE);
+    if (index < 0 || index >= BMF_DRAW_MAX_TARGETS || first_layer < 0 || last_layer >= BMF_DRAW2D_MAX_LAYERS || first_layer > last_layer) return;
+    draw2d_target* t = &draw2d.targets[index];
+    BMF_ASSERT(!t->set && "bmf_draw_target: the target was set already this frame");
+    f32 dpi = draw2d.view.dpi_scale;
+    f32 pixel_width = bmf_floorf(size.x * dpi + 0.5f), pixel_height = bmf_floorf(size.y * dpi + 0.5f);
+    BMF_ASSERT(pixel_width <= (f32)BMF_DRAW_TARGET_MAX_SIZE && pixel_height <= (f32)BMF_DRAW_TARGET_MAX_SIZE &&
+               "bmf_draw_target: size x the DPI scale is more than BMF_DRAW_TARGET_MAX_SIZE pixels");
+    i32 width = bmf_f32_to_i32(bmf_fminf(bmf_fmaxf(pixel_width, 1.0f), (f32)BMF_DRAW_TARGET_MAX_SIZE));
+    i32 height = bmf_f32_to_i32(bmf_fminf(bmf_fmaxf(pixel_height, 1.0f), (f32)BMF_DRAW_TARGET_MAX_SIZE));
+    for (i32 layer = first_layer; layer <= last_layer; layer++) {
+        BMF_ASSERT(draw2d.layer_target[layer] == 0 && "bmf_draw_target: a layer is in another target's range this frame");
+        BMF_ASSERT(draw2d.camera_depths[layer] == 0 && draw2d.layer_clip[layer] == 0 &&
+                   "bmf_draw_target: call it before pushing a camera or setting a clip on its layers");
+    }
+#if BMF_DEBUG
+    i32 drawn = 0;   // shapes already on its layers were placed for the view
+    for (i32 i = 0; i < draw2d.count; i++) {
+        i32 layer = (i32)(draw2d.keys[i] >> BMF_DRAW_KEY_LAYER_SHIFT);
+        if (layer >= first_layer && layer <= last_layer) drawn++;
+    }
+    BMF_ASSERT(drawn == 0 && "bmf_draw_target: its layers already have shapes this frame (call it before drawing on them)");
+#endif
+    if (t->texture.id && (t->width != width || t->height != height)) {
+        // Another size: a new texture; the old one (and its bind sets) goes at the next begin_frame.
+        draw2d_retire_bindsets((i32)(t->texture.id >> BMF_HANDLE_GENERATION_BITS));
+        draw2d.bindset_texture_ids[t->texture.id >> BMF_HANDLE_GENERATION_BITS] = 0;
+        draw2d.retired_textures[draw2d.retired_texture_count++] = t->texture;
+        t->texture.id = 0;
+    }
+    if (!t->texture.id) {
+        bmf_gpu_texture_desc desc = { BMF_GPU_FORMAT_RGBA8_UNORM, BMF_GPU_TEXTURE_SAMPLED | BMF_GPU_TEXTURE_RENDER_TARGET, width, height, 0, "draw2d target" };
+        t->texture = bmf_gpu_texture_create(&desc);
+        t->width = width;
+        t->height = height;
+    }
+    t->set = 1;
+    t->first_layer = first_layer;
+    t->last_layer = last_layer;
+    t->size = size;
+    f32 a = (f32)(clear & 0xFFu) * (1.0f / 255.0f);   // premultiplied, as bmf_draw_set_clear_color
+    t->clear = (bmf_v4){ (f32)(clear >> 24) * (1.0f / 255.0f) * a, (f32)((clear >> 16) & 0xFFu) * (1.0f / 255.0f) * a,
+                         (f32)((clear >> 8) & 0xFFu) * (1.0f / 255.0f) * a, a };
+    t->view = (bmf_draw2d_view){ width, height, dpi };
+    bmf_camera world = bmf_camera_world_default();
+    draw2d_transform transform = draw2d_camera_transform(&world, &t->view);
+    for (i32 layer = first_layer; layer <= last_layer; layer++) {
+        draw2d.layer_target[layer] = (u8)(index + 1);
+        draw2d.layer_transforms[layer] = transform;
+    }
+    draw2d.targets_set++;
+}
+
+void bmf_draw2d_target_sprite(i32 layer, u32 target, bmf_v2 center, bmf_v2 size, f32 rotation, bmf_color tint) {
+    BMF_ASSERT(target >= (u32)BMF_DRAW_TARGET_ID_BASE && target < (u32)BMF_DRAW_TARGET_ID_BASE + BMF_DRAW_MAX_TARGETS &&
+               "bmf_draw_sprite: not a render target id");
+    BMF_ASSERT(layer >= 0 && layer < BMF_DRAW2D_MAX_LAYERS && "bmf_draw_*: layer must be 0..255");
+    i32 index = (i32)(target - (u32)BMF_DRAW_TARGET_ID_BASE);
+    if (index < 0 || index >= BMF_DRAW_MAX_TARGETS || layer < 0 || layer >= BMF_DRAW2D_MAX_LAYERS) return;
+    const draw2d_target* t = &draw2d.targets[index];
+    BMF_ASSERT(t->set && "bmf_draw_sprite: the render target was not set this frame (bmf_draw_target)");
+    BMF_ASSERT(draw2d.layer_target[layer] == 0 && "bmf_draw_sprite: a render target's layers cannot draw a target");
+    if (!t->set || draw2d.layer_target[layer]) return;   // release: nothing
+    bmf_draw_texture(layer, t->texture, bmf_rect_make(0.0f, 0.0f, 1.0f, 1.0f), center, size, rotation, tint);
+}
+
+bmf_v2 bmf_draw2d_target_size(u32 target) {
+    i32 index = (i32)(target - (u32)BMF_DRAW_TARGET_ID_BASE);
+    if (target < (u32)BMF_DRAW_TARGET_ID_BASE || index >= BMF_DRAW_MAX_TARGETS || !draw2d.targets[index].set) return bmf_v2_make(0.0f, 0.0f);
+    return draw2d.targets[index].size;
 }

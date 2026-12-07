@@ -34,6 +34,7 @@ u32 bmf_mixer_play(bmf_mixer* m, const bmf_mixer_play_desc* desc) {
     BMF_ASSERT(desc->pan >= -1.0f && desc->pan <= 1.0f && "bmf_mixer_play: pan must be -1..1");
     BMF_ASSERT(desc->pitch >= 1.0f / 16.0f && desc->pitch <= 16.0f && "bmf_mixer_play: pitch must be 1/16..16");
     BMF_ASSERT((desc->bus == BMF_MIXER_BUS_MUSIC || desc->bus == BMF_MIXER_BUS_SFX) && "bmf_mixer_play: bus must be MUSIC or SFX");
+    BMF_ASSERT(desc->delay_frames >= 0 && desc->delay_frames <= BMF_MIXER_MAX_DELAY_FRAMES && "bmf_mixer_play: delay_frames must be 0..BMF_MIXER_MAX_DELAY_FRAMES");
     (void)s;   // only the asserts read it (release builds compile them out)
     u32 handle = m->next_handle + 1u;
     if (handle == 0) handle = 1;   // after 2^32 - 1 plays
@@ -95,6 +96,7 @@ static void mixer_voice_retarget(bmf_mixer_voice* v) {
 }
 
 static void mixer_voice_begin_stop(bmf_mixer_voice* v) {
+    if (v->delay_frames > 0) { v->handle = 0; return; }   // never started (task B-05): nothing to fade
     v->stopping = 1;
     mixer_voice_retarget(v);
 }
@@ -174,6 +176,7 @@ static void mixer_apply_play(bmf_mixer* m, const bmf_mixer_command* command) {
     slot->loop = desc->loop;
     slot->gain = desc->gain;
     slot->pan = desc->pan;
+    slot->delay_frames = desc->delay_frames;   // task B-05: silent until then, the fade-in starts after it
     mixer_voice_retarget(slot);   // fades in from 0
 }
 
@@ -347,8 +350,14 @@ void bmf_mixer_render(bmf_mixer* m, f32* out, i32 frame_count) {
             bmf_mixer_voice* v = &m->voices[i];
             if (v->handle == 0) continue;
             f32* bus = v->bus == BMF_MIXER_BUS_MUSIC ? music : sfx;
-            if (v->adpcm) mixer_voice_mix_adpcm(m, v, bus, frames);
-            else mixer_voice_mix(v, bus, frames);
+            i32 skip = 0;
+            if (v->delay_frames > 0) {   // a delayed play (task B-05): silent until its frame
+                if (v->delay_frames >= frames) { v->delay_frames -= frames; continue; }
+                skip = v->delay_frames;
+                v->delay_frames = 0;
+            }
+            if (v->adpcm) mixer_voice_mix_adpcm(m, v, bus + 2 * skip, frames - skip);
+            else mixer_voice_mix(v, bus + 2 * skip, frames - skip);
         }
         bmf_mixer_ramp* master_gain = &m->bus_gain[BMF_MIXER_BUS_MASTER];
         bmf_mixer_ramp* music_gain = &m->bus_gain[BMF_MIXER_BUS_MUSIC];

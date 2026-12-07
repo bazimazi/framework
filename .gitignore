@@ -2,3 +2,5 @@ out/
 spikes/*/out/
 build.exe
 keys/
+build.d
+build.exe.*

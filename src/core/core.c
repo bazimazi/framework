@@ -12,6 +12,7 @@ typedef struct core_sfx_event {
     f32 pan;
     f32 pitch;
     bmf_mixer_bus bus;
+    i32 delay_frames;   // bmf_sfx_play_delayed (task B-05), 0 otherwise
 } core_sfx_event;
 
 static f32 core_bus_volume[2] = { 1.0f, 1.0f };   // bmf_sfx_set_bus_volume, by bmf_sfx_bus
@@ -55,6 +56,12 @@ static struct {
     // Generated textures (bmf_tex_gen_*, task 1B-61): a batch around each init, its pages here.
     bmf_arena texgen_arena;
     b32 texgen_batch;            // an ended batch exists (released before the next init)
+    // The input of the tick running (or that ran last) and its second record (task B-21a): the
+    // bmf_mouse_* / bmf_input_focused / _pressed_binding calls read the aux of this `in`.
+    bmf_input tick_input;
+    bmf_input_aux tick_aux;
+    b32 platform_capture;        // the window was asked to capture the mouse (bmf_platform_mouse_capture(1))
+    b32 cursor_hidden;           // bmf_mouse_show_cursor(0)
 } core;
 
 static bmf_mixer core_mixer;   // 80 KB, its own 64-byte separated counters; audio thread renders it
@@ -166,8 +173,8 @@ typedef struct core_flag {
 
 static const core_flag CORE_FLAGS[] = {
     { "--headless", "", "no window: offscreen target (D3D11 WARP), ticks as fast as possible" },
-    { "--control", "[socket]", "control protocol on stdin/stdout, starts paused (one request per line; `help` lists the commands); with socket: on the abstract Unix socket @bmf.<game> (Linux, Android; build android-control)" },
-    { "--gpu", "NAME", "GPU backend: d3d11, vulkan (Linux, Android; win64 debug and --agent builds), webgpu or null (default: the platform's)" },
+    { "--control", "[socket]", "control protocol on stdin/stdout, starts paused (one request per line; `help` lists the commands); with socket: on the abstract Unix socket @bmf.<game> (Linux, Android; build android-control) or the loopback TCP port 47000..47999 of bmf.<game> (macOS, iOS; test --ios-bridge)" },
+    { "--gpu", "NAME", "GPU backend: d3d11, vulkan (Linux, Android; win64 debug and --agent builds), metal (macOS, iOS), webgpu or null (default: the platform's)" },
     { "--window", "NAME", "Linux window system: x11, wayland or auto (default: Wayland when WAYLAND_DISPLAY is set, else X11)" },
     { "--no-gpu", "", "null GPU backend (D-38, = --gpu null): simulation only, the fastest tests" },
     { "--hardware-gpu", "", "with --headless: the hardware GPU instead of WARP (WARP when there is none; goldens are WARP images)" },
@@ -278,12 +285,12 @@ bmf_err bmf_core_parse_args(i32 count, const char* const* values, bmf_core_optio
             }
             out->jobs = jobs;
         } else if (bmf_cstr_eq(flag, "--gpu")) {
-            static const char* const names[5] = { 0, "null", "d3d11", "vulkan", "webgpu" };   // by bmf_core_gpu
+            static const char* const names[6] = { 0, "null", "d3d11", "vulkan", "webgpu", "metal" };   // by bmf_core_gpu
             out->gpu = BMF_CORE_GPU_DEFAULT;
-            for (i32 g = 1; g < 5; g++)
+            for (i32 g = 1; g < 6; g++)
                 if (bmf_cstr_eq(value, names[g])) out->gpu = (bmf_core_gpu)g;
             if (out->gpu == BMF_CORE_GPU_DEFAULT) {
-                bmf_fmt_buf(error, error_capacity, "--gpu \"%s\": expected d3d11, vulkan, webgpu or null", value);
+                bmf_fmt_buf(error, error_capacity, "--gpu \"%s\": expected d3d11, vulkan, metal, webgpu or null", value);
                 return BMF_ERR_INVALID;
             }
         } else if (bmf_cstr_eq(flag, "--window")) {
@@ -387,6 +394,7 @@ static void core_deliver_events(void) {
         play.pan = e->pan;
         play.pitch = e->pitch;
         play.bus = e->bus;
+        play.delay_frames = e->delay_frames;
         bmf_mixer_play(&core_mixer, &play);   // a full ring is counted by the mixer (commands_dropped)
     }
     core.stats.sfx_played += core.sfx_count;
@@ -603,14 +611,19 @@ bmf_core_stats bmf_core_get_stats(void) { return core.stats; }
 // ---------------------------------------------------------------- ticking
 static void core_tick_once(void) {
     BMF_ASSERT(bmf_fpu_check() && "core: the FPU control state changed (D-37 rule 10)");
-    bmf_input in;
+    bmf_input* in = &core.tick_input;
+    bmf_input_aux* aux = &core.tick_aux;
 #if BMF_PROTOCOL_ENABLED
-    if (!bmf_replay_next_input(&in)) bmf_input_sample_tick(&in);   // a playing replay supplies the input
+    if (!bmf_replay_next_input(in, aux)) {   // a playing replay supplies both records
+        bmf_input_sample_tick(in);
+        bmf_input_sample_aux(aux);
+    }
     bmf_zone_begin(BMF_ZONE_DEBUG_HOOKS);
-    bmf_replay_record_input(&in);
+    bmf_replay_record_input(in, aux);
     bmf_zone_end(BMF_ZONE_DEBUG_HOOKS);
 #else
-    bmf_input_sample_tick(&in);
+    bmf_input_sample_tick(in);
+    bmf_input_sample_aux(aux);
 #endif
     core.ctx.tick = core.tick;
     core.phase = CORE_PHASE_TICK;
@@ -619,7 +632,7 @@ static void core_tick_once(void) {
     if (core.game.present_size) bmf_platform_protect(core.present, core.present_reserved, 0);   // a read in tick crashes
 #endif
     bmf_zone_begin(BMF_ZONE_TICK);
-    core.game.tick(&core.ctx, core.state, &in);
+    core.game.tick(&core.ctx, core.state, in);
     bmf_zone_end(BMF_ZONE_TICK);   // also catches a zone the game left open (nesting error)
 #if BMF_DEBUG && !BMF_OS_WEB
     if (core.game.present_size) bmf_platform_protect(core.present, core.present_reserved, 1);
@@ -628,7 +641,7 @@ static void core_tick_once(void) {
         // The presentation step sees the new state and the same input (task 2-01).
         core.phase = CORE_PHASE_PRESENT;
         core.ctx.present = core.present;
-        core.game.present(&core.ctx, core.state, core.present, &in);
+        core.game.present(&core.ctx, core.state, core.present, in);
         core.ctx.present = 0;
     }
     core.phase = CORE_PHASE_NONE;
@@ -675,6 +688,48 @@ f32 bmf_core_alpha(void) {
     return alpha < 1.0f ? alpha : 0.99999994f;   // f32 rounding of 0.999999999 gives 1.0
 }
 
+// ---------------------------------------------------------------- mouse capture, focus, rebinding (task B-21a)
+// The second record of `in`: only the bmf_input the engine gave tick and present has one.
+static const bmf_input_aux* core_aux_of(const bmf_input* in) {
+    BMF_ASSERT(in == &core.tick_input && "bmf_mouse_delta/_captured, bmf_input_focused/_pressed_binding: pass the `in` that tick or present got (a copy has no second record)");
+    (void)in;
+    return &core.tick_aux;
+}
+
+bmf_v2 bmf_mouse_delta(const bmf_input* in) {
+    const bmf_input_aux* aux = core_aux_of(in);
+    // i32 to f32, then a power-of-two division: exact below 2^24 / 256 counts, the same bits everywhere.
+    return bmf_v2_make((f32)aux->mouse_dx / (f32)BMF_INPUT_MOTION_SCALE, (f32)aux->mouse_dy / (f32)BMF_INPUT_MOTION_SCALE);
+}
+b32 bmf_mouse_captured(const bmf_input* in) { return (core_aux_of(in)->flags & BMF_INPUT_AUX_CAPTURED) != 0; }
+b32 bmf_input_focused(const bmf_input* in) { return (core_aux_of(in)->flags & BMF_INPUT_AUX_UNFOCUSED) == 0; }
+u16 bmf_input_pressed_binding(const bmf_input* in) { return core_aux_of(in)->pressed_binding; }
+
+void bmf_mouse_capture(b32 capture) {
+    capture = capture != 0;
+#if BMF_PROTOCOL_ENABLED
+    if (bmf_replay_playing()) return;   // the recording carries the platform's answers
+#endif
+    if (!bmf_input_capture_request(capture)) return;   // no change, or unfocused
+    if (core.window_open) {
+        core.platform_capture = capture;
+        bmf_platform_mouse_capture(capture);
+        return;
+    }
+    // No window (--headless, tests): the request is answered at once, as a platform would.
+    bmf_event event;
+    bmf_memset(&event, 0, sizeof event);
+    event.type = capture ? BMF_EVENT_MOUSE_CAPTURED : BMF_EVENT_MOUSE_RELEASED;
+    bmf_input_event(&event);
+}
+
+void bmf_mouse_show_cursor(b32 show) {
+    b32 hidden = show == 0;
+    if (hidden == core.cursor_hidden) return;
+    core.cursor_hidden = hidden;
+    if (core.window_open) bmf_platform_mouse_show_cursor(!hidden);
+}
+
 void bmf_sfx_play(bmf_ctx* cx, u32 sound, f32 volume, f32 pan) {
     BMF_ASSERT(cx == &core.ctx && "bmf_sfx_play: cx is not the engine's context");
     BMF_ASSERT((core.phase == CORE_PHASE_TICK || core.phase == CORE_PHASE_INIT) && "bmf_sfx_play: only in init and tick");
@@ -691,6 +746,7 @@ void bmf_sfx_play(bmf_ctx* cx, u32 sound, f32 volume, f32 pan) {
     e->pan = pan;
     e->pitch = 1.0f;
     e->bus = BMF_MIXER_BUS_SFX;
+    e->delay_frames = 0;
 }
 
 void bmf_sfx_play_ex(bmf_ctx* cx, u32 sound, f32 volume, f32 pan, f32 pitch, bmf_sfx_bus bus) {
@@ -701,6 +757,16 @@ void bmf_sfx_play_ex(bmf_ctx* cx, u32 sound, f32 volume, f32 pan, f32 pitch, bmf
     if (core.sfx_count == before) return;   // dropped (the per-tick limit)
     core.sfx[before].pitch = pitch;
     core.sfx[before].bus = bus == BMF_SFX_BUS_MUSIC ? BMF_MIXER_BUS_MUSIC : BMF_MIXER_BUS_SFX;
+}
+
+// Task B-05: the delay in whole output frames (round(delay x 48000)), carried to the mixer play.
+void bmf_sfx_play_delayed(bmf_ctx* cx, u32 sound, f32 volume, f32 pan, f32 pitch, bmf_sfx_bus bus, f32 delay) {
+    BMF_ASSERT(delay >= 0.0f && delay <= 2.0f && "bmf_sfx_play_delayed: delay must be 0..2 s");
+    i32 before = core.sfx_count;
+    bmf_sfx_play_ex(cx, sound, volume, pan, pitch, bus);
+    if (core.sfx_count == before) return;   // dropped (the per-tick limit)
+    f32 frames = bmf_floorf(bmf_clampf(delay, 0.0f, 2.0f) * (f32)BMF_MIXER_SAMPLE_RATE + 0.5f);
+    core.sfx[before].delay_frames = bmf_f32_to_i32(frames);
 }
 
 void bmf_sfx_set_bus_volume(bmf_sfx_bus bus, f32 volume) {
@@ -911,7 +977,14 @@ void bmf_core_print_error(const char* code, const char* detail) {
 // Linux (task 3-22b) never unloads a library (docs/decisions.md 2026-12-05) and dlopen of a path
 // that is loaded already returns that library, so every load there uses a new name: game_<n>.so
 // with n counting the loads; the previous copy's file is deleted after a swap (its mapping stays).
-// Windows alternates game_0.dll and game_1.dll and unloads the old one.
+// Windows alternates game_0.dll and game_1.dll and unloads the old one. When a copy's name cannot
+// be written (task 3-91: a debug game.exe of the same folder still has it loaded, or an on-access
+// scanner holds the file it just saw loaded past the platform's 63 ms rename retry; 3-90 lost two
+// golden shots to "cannot write game_0.dll" with no game.exe left), the load takes the next free
+// name of that copy instead: game_2.dll, game_4.dll, ... for copy 0 and game_3.dll, game_5.dll,
+// ... for copy 1 (CORE_DLL_SPARE_NAMES each), so a fallback never touches the loaded copy. Every
+// load tries the first name again first; spare files are left in the folder (they are copies).
+enum { CORE_DLL_SPARE_NAMES = 8 };
 #if BMF_OS_LINUX
 static const char CORE_DLL_SOURCE[] = "game.so";
 #else
@@ -943,10 +1016,24 @@ static const bmf_game_desc* core_dll_load(i32 index, bmf_library* out_library, u
         bmf_fmt_buf(error, error_capacity, "cannot read %s (%s)", core_dll.source_path, err == BMF_ERR_NOT_FOUND ? "not found" : "locked or unreadable");
         return 0;
     }
+#if !BMF_OS_LINUX
+    bmf_fmt_buf(core_dll.copy_paths[index], (i32)sizeof core_dll.copy_paths[index], "%sgame_%i.dll", core_dll.dir, index);
+#endif
     err = bmf_platform_file_write_atomic(core_dll.copy_paths[index], map.data, map.size);
+#if !BMF_OS_LINUX
+    for (i32 spare = 1; err != BMF_OK && spare <= CORE_DLL_SPARE_NAMES; spare++) {   // the next free name of this copy
+        bmf_fmt_buf(core_dll.copy_paths[index], (i32)sizeof core_dll.copy_paths[index], "%sgame_%i.dll", core_dll.dir, index + 2 * spare);
+        err = bmf_platform_file_write_atomic(core_dll.copy_paths[index], map.data, map.size);
+    }
+#endif
     bmf_platform_file_unmap(&map);
     if (err != BMF_OK) {
-        bmf_fmt_buf(error, error_capacity, "cannot write %s (another game.exe running?)", core_dll.copy_paths[index]);
+#if BMF_OS_LINUX
+        bmf_fmt_buf(error, error_capacity, "cannot write %s (folder not writable?)", core_dll.copy_paths[index]);
+#else
+        bmf_fmt_buf(error, error_capacity, "cannot write %sgame_%i.dll nor its %i spare names up to game_%i.dll (other debug game.exe runs of this folder, or files held open by a scanner?)",
+                    core_dll.dir, index, CORE_DLL_SPARE_NAMES, index + 2 * CORE_DLL_SPARE_NAMES);
+#endif
         return 0;
     }
     bmf_library library = bmf_platform_library_load(core_dll.copy_paths[index]);
@@ -1062,9 +1149,10 @@ static bmf_gpu_backend core_gpu_backend(bmf_core_gpu gpu) {
     case BMF_CORE_GPU_D3D11: return BMF_GPU_BACKEND_D3D11;
     case BMF_CORE_GPU_VULKAN: return BMF_GPU_BACKEND_VULKAN;
     case BMF_CORE_GPU_WEBGPU: return BMF_GPU_BACKEND_WEBGPU;
+    case BMF_CORE_GPU_METAL: return BMF_GPU_BACKEND_METAL;
     case BMF_CORE_GPU_DEFAULT: break;
     }
-    return BMF_OS_WEB ? BMF_GPU_BACKEND_WEBGPU : BMF_OS_WINDOWS ? BMF_GPU_BACKEND_D3D11 : BMF_OS_LINUX || BMF_OS_ANDROID ? BMF_GPU_BACKEND_VULKAN : BMF_GPU_BACKEND_NULL;   // Android: task 3-33
+    return BMF_OS_WEB ? BMF_GPU_BACKEND_WEBGPU : BMF_OS_WINDOWS ? BMF_GPU_BACKEND_D3D11 : BMF_OS_LINUX || BMF_OS_ANDROID ? BMF_GPU_BACKEND_VULKAN : BMF_OS_MACOS || BMF_OS_IOS ? BMF_GPU_BACKEND_METAL : BMF_GPU_BACKEND_NULL;   // Android: task 3-33; Apple: 3-43
 }
 
 bmf_err bmf_core_display_open(char* error, i32 error_capacity) {
@@ -1082,6 +1170,7 @@ bmf_err bmf_core_display_open(char* error, i32 error_capacity) {
         }
         core.window_open = 1;
         size = bmf_platform_window_size();
+        if (core.cursor_hidden) bmf_platform_mouse_show_cursor(0);   // asked for before the window existed
     }
     bmf_gpu_desc gpu;
     bmf_memset(&gpu, 0, sizeof gpu);
@@ -1141,6 +1230,7 @@ void bmf_core_display_close(void) {
     if (core.window_open) bmf_platform_window_close();
     core.window_open = 0;
     core.display_open = 0;
+    core.platform_capture = 0;   // the window took its capture with it
 }
 
 // Platform events of this frame: window state for the engine, everything for input.
@@ -1156,6 +1246,12 @@ static void core_pump_events(void) {
         default: break;
         }
         bmf_input_event(&event);
+    }
+    // A capture the input dropped (focus lost, the platform's or the protocol's release) is let
+    // go at the platform too, so a later request reaches it again (task B-21a).
+    if (core.platform_capture && !bmf_input_capture_requested()) {
+        core.platform_capture = 0;
+        if (core.window_open) bmf_platform_mouse_capture(0);
     }
     if (core.window_open) {
         bmf_gamepad pads[BMF_GAMEPAD_MAX];
@@ -1173,8 +1269,9 @@ static void core_frame_finish(i64 frame_start) {
     pass.color_load = BMF_GPU_LOAD_CLEAR;
     pass.clear_color = bmf_draw2d_clear_color();   // the game's bmf_draw_set_clear_color, else the default
     pass.label = "core.frame";
-    bmf_gpu_begin_pass(&pass);
     bmf_zone_begin(BMF_ZONE_DRAW2D_FLUSH);
+    bmf_draw2d_flush_targets();   // the game's render targets, each in a pass before the frame's (task B-01)
+    bmf_gpu_begin_pass(&pass);
     bmf_draw2d_flush(core.view.width, core.view.height, bmf_gpu_surface_format());
     bmf_zone_end(BMF_ZONE_DRAW2D_FLUSH);
     bmf_gpu_end_pass();
@@ -1319,6 +1416,7 @@ bmf_err bmf_core_capture_begin(i32 width, i32 height) {
     pass.color_load = BMF_GPU_LOAD_CLEAR;
     pass.clear_color = bmf_draw2d_clear_color();   // the game's bmf_draw_set_clear_color, else the default
     pass.label = "core.capture";
+    bmf_draw2d_flush_targets();   // render targets first (task B-01)
     bmf_gpu_begin_pass(&pass);
     bmf_draw2d_flush(width, height, bmf_gpu_surface_format());
     bmf_gpu_end_pass();
@@ -1453,7 +1551,11 @@ i32 bmf_core_run_begin(const bmf_game_desc* game, const bmf_core_options* option
     apk_pak = bmf_android_pak();
 #endif
     char pak_path[BMF_PLATFORM_PATH_MAX];
+#if BMF_OS_MACOS || BMF_OS_IOS
+    i32 exe_dir_length = bmf_apple_resource_dir(pak_path, (i32)sizeof pak_path - 16);   // a macOS bundle's Contents/Resources (task 3-42)
+#else
     i32 exe_dir_length = apk_pak.data ? 0 : bmf_platform_exe_dir(pak_path, (i32)sizeof pak_path - 16);
+#endif
     bmf_file_info pak_info;
     if (exe_dir_length > 0) bmf_memcpy(pak_path + exe_dir_length, "game.pak", 9);
     b32 pak_failed = 0;

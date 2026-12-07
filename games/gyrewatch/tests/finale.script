@@ -1,0 +1,70 @@
+# gyrewatch: the last wave and a win. Wave 1 is let through into the workshop; then (recorded state
+# writes) the run jumps to wave 7 with 400 scrap. Keyboard installs: Patch Hull twice, Pulse Ring,
+# Capacitor twice, Shock Pulse, Dead-Man Pulse; a mouse click on Start asks (scrap left), Yes. Wave 8:
+# the Maw comes first (the queue is then cut to it alone, its hp set to 1); it orbits in, spawning
+# motes; the pulse kills it when it is near; the remaining motes breach; the watch holds: results.
+seed 6
+size 640x360
+step 10
+press confirm 1
+step 1500
+expect screen 1
+expect focus_arg 10
+set run.wave 7
+set run.scrap 400
+press confirm 1
+step 2
+press confirm 1
+step 2
+expect run.hull 10
+press down 1
+step 2
+press confirm 1
+step 2
+press down 1
+step 2
+press confirm 1
+step 2
+press confirm 1
+step 2
+press down 1
+step 2
+press confirm 1
+step 2
+press down 1
+step 2
+press confirm 1
+step 2
+expect run.levels [0,0,0,0,0,0,0,0,0,0,2,1,2,1,1,0,0,0]
+expect run.scrap 274
+pointer 0 495 334 move screen mouse
+step 2
+pointer 0 495 334 down screen mouse
+step 1
+pointer 0 495 334 up screen mouse
+step 2
+expect overlay 2
+press left 1
+step 2
+press confirm 1
+step 2
+expect run.wave 8
+step 150
+expect run.enemy_kind[0] 4
+set run.spawn_count 1
+set run.enemy_hp[0] 1
+step 550
+golden maw
+step 400
+press pulse 1
+step 2
+expect run.pulses 1
+expect run.enemy_count 0
+step 300
+expect screen 5
+expect run.result 1
+expect profile.wins 1
+expect profile.best_wave 8
+step 30
+golden won
+step 10

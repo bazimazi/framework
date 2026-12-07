@@ -2,12 +2,14 @@
 // libxkbcommon are loaded with dlopen at the first window open and never unloaded (D-03 as amended
 // by A-16). No wayland-scanner output and no protocol headers (R1): the interface tables below are
 // written by hand from the protocol specifications (wayland.xml 1.22, xdg-shell v6,
-// xdg-decoration-unstable-v1), every request is sent through wl_proxy_marshal_array_flags with an
-// argument array, and every event arrives in a listener table of ours.
+// xdg-decoration-unstable-v1, relative-pointer-unstable-v1, pointer-constraints-unstable-v1), every
+// request is sent through wl_proxy_marshal_array_flags with an argument array, and every event
+// arrives in a listener table of ours.
 //
 //   globals   wl_compositor (v6 at most: preferred_buffer_scale), wl_shm, wl_seat (v5: pointer
 //             frames and discrete axis steps), wl_output (v4), xdg_wm_base (v6),
-//             zxdg_decoration_manager_v1 when offered (server-side decorations; else none).
+//             zxdg_decoration_manager_v1 when offered (server-side decorations; else none),
+//             zwp_relative_pointer_manager_v1 and zwp_pointer_constraints_v1 when offered (task B-21a).
 //   surface   wl_surface + xdg_surface + xdg_toplevel. Until a GPU presents into it (the Vulkan
 //             swapchain, task 3-27: bmf_linux_window_gpu_presents) it shows a black wl_shm buffer of its size (a memfd the kernel
 //             zero-fills: never written or mapped by us), so the compositor maps it; a hidden
@@ -21,6 +23,13 @@
 //             the compositor sends them, else the axis value / 10; surface coordinates times the
 //             buffer scale (client pixels, as win32).
 //   touch     down/motion/up by id in slots 0..9; cancel ends every contact.
+//   mouse capture (task B-21a)  relative motion from zwp_relative_pointer_v1 (the unaccelerated
+//             values) summed into MOUSE_DELTA while focused, as X11's raw motion; the capture is a
+//             one-shot zwp_locked_pointer_v1 on the surface (MOUSE_CAPTURED at `locked`,
+//             MOUSE_RELEASED at `unlocked`: the compositor ended it); a compositor without the
+//             protocols refuses every capture. The cursor: a built-in arrow on a wl_shm surface,
+//             set at every pointer enter, or none (wl_pointer.set_cursor with no surface) while
+//             captured or hidden.
 //   scale     the compositor's preferred buffer scale (wl_surface v6), else the largest scale of
 //             the outputs the surface is on, else the largest output's: the buffer scale and
 //             bmf_window_size.dpi_scale.
@@ -79,6 +88,12 @@ enum {
     XDG_TOPLEVEL_UNSET_MAXIMIZED = 10, XDG_TOPLEVEL_SET_FULLSCREEN = 11, XDG_TOPLEVEL_UNSET_FULLSCREEN = 12,
     ZXDG_DECORATION_MANAGER_V1_DESTROY = 0, ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION = 1,
     ZXDG_TOPLEVEL_DECORATION_V1_DESTROY = 0, ZXDG_TOPLEVEL_DECORATION_V1_SET_MODE = 1,
+    WL_POINTER_SET_CURSOR = 0,
+    ZWP_RELATIVE_POINTER_MANAGER_V1_DESTROY = 0, ZWP_RELATIVE_POINTER_MANAGER_V1_GET_RELATIVE_POINTER = 1,
+    ZWP_RELATIVE_POINTER_V1_DESTROY = 0,
+    ZWP_POINTER_CONSTRAINTS_V1_DESTROY = 0, ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER = 1,
+    ZWP_LOCKED_POINTER_V1_DESTROY = 0,
+    WAYLAND_POINTER_CONSTRAINT_LIFETIME_ONESHOT = 1,
 };
 
 // ---------------------------------------------------------------- interface tables
@@ -89,7 +104,8 @@ enum {
 // and `platform.wayland_xml` (against the protocol XML files when installed, O-7).
 static const wayland_interface WL_REGISTRY, WL_CALLBACK, WL_COMPOSITOR, WL_REGION, WL_SURFACE, WL_SHM, WL_SHM_POOL, WL_BUFFER,
     WL_SEAT, WL_POINTER, WL_KEYBOARD, WL_TOUCH, WL_OUTPUT, XDG_WM_BASE, XDG_POSITIONER, XDG_SURFACE, XDG_TOPLEVEL, XDG_POPUP,
-    ZXDG_DECORATION_MANAGER_V1, ZXDG_TOPLEVEL_DECORATION_V1;
+    ZXDG_DECORATION_MANAGER_V1, ZXDG_TOPLEVEL_DECORATION_V1, ZWP_RELATIVE_POINTER_MANAGER_V1, ZWP_RELATIVE_POINTER_V1,
+    ZWP_POINTER_CONSTRAINTS_V1, ZWP_LOCKED_POINTER_V1, ZWP_CONFINED_POINTER_V1;
 static const wayland_interface* const WAYLAND_NO_TYPES[8] = { 0 };
 
 static const wayland_message WL_REGISTRY_REQUESTS[] = { { "bind", "usun", WAYLAND_NO_TYPES } };
@@ -284,11 +300,47 @@ static const wayland_message ZXDG_TOPLEVEL_DECORATION_V1_REQUESTS[] = {
 static const wayland_message ZXDG_TOPLEVEL_DECORATION_V1_EVENTS[] = { { "configure", "u", WAYLAND_NO_TYPES } };
 static const wayland_interface ZXDG_TOPLEVEL_DECORATION_V1 = { "zxdg_toplevel_decoration_v1", 1, 3, ZXDG_TOPLEVEL_DECORATION_V1_REQUESTS, 1, ZXDG_TOPLEVEL_DECORATION_V1_EVENTS };
 
+// relative-pointer-unstable-v1 (task B-21a).
+static const wayland_message ZWP_RELATIVE_POINTER_MANAGER_V1_REQUESTS[] = {
+    { "destroy", "", WAYLAND_NO_TYPES },
+    { "get_relative_pointer", "no", (const wayland_interface* const[]){ &ZWP_RELATIVE_POINTER_V1, &WL_POINTER } },
+};
+static const wayland_interface ZWP_RELATIVE_POINTER_MANAGER_V1 = { "zwp_relative_pointer_manager_v1", 1, 2, ZWP_RELATIVE_POINTER_MANAGER_V1_REQUESTS, 0, 0 };
+
+static const wayland_message ZWP_RELATIVE_POINTER_V1_REQUESTS[] = { { "destroy", "", WAYLAND_NO_TYPES } };
+static const wayland_message ZWP_RELATIVE_POINTER_V1_EVENTS[] = { { "relative_motion", "uuffff", WAYLAND_NO_TYPES } };
+static const wayland_interface ZWP_RELATIVE_POINTER_V1 = { "zwp_relative_pointer_v1", 1, 1, ZWP_RELATIVE_POINTER_V1_REQUESTS, 1, ZWP_RELATIVE_POINTER_V1_EVENTS };
+
+// pointer-constraints-unstable-v1 (task B-21a): only the lock is used; the confined pointer's
+// table exists because confine_pointer creates one.
+static const wayland_message ZWP_POINTER_CONSTRAINTS_V1_REQUESTS[] = {
+    { "destroy", "", WAYLAND_NO_TYPES },
+    { "lock_pointer", "noo?ou", (const wayland_interface* const[]){ &ZWP_LOCKED_POINTER_V1, &WL_SURFACE, &WL_POINTER, &WL_REGION, 0 } },
+    { "confine_pointer", "noo?ou", (const wayland_interface* const[]){ &ZWP_CONFINED_POINTER_V1, &WL_SURFACE, &WL_POINTER, &WL_REGION, 0 } },
+};
+static const wayland_interface ZWP_POINTER_CONSTRAINTS_V1 = { "zwp_pointer_constraints_v1", 1, 3, ZWP_POINTER_CONSTRAINTS_V1_REQUESTS, 0, 0 };
+
+static const wayland_message ZWP_LOCKED_POINTER_V1_REQUESTS[] = {
+    { "destroy", "", WAYLAND_NO_TYPES },
+    { "set_cursor_position_hint", "ff", WAYLAND_NO_TYPES },
+    { "set_region", "?o", (const wayland_interface* const[]){ &WL_REGION } },
+};
+static const wayland_message ZWP_LOCKED_POINTER_V1_EVENTS[] = { { "locked", "", WAYLAND_NO_TYPES }, { "unlocked", "", WAYLAND_NO_TYPES } };
+static const wayland_interface ZWP_LOCKED_POINTER_V1 = { "zwp_locked_pointer_v1", 1, 3, ZWP_LOCKED_POINTER_V1_REQUESTS, 2, ZWP_LOCKED_POINTER_V1_EVENTS };
+
+static const wayland_message ZWP_CONFINED_POINTER_V1_REQUESTS[] = {
+    { "destroy", "", WAYLAND_NO_TYPES },
+    { "set_region", "?o", (const wayland_interface* const[]){ &WL_REGION } },
+};
+static const wayland_message ZWP_CONFINED_POINTER_V1_EVENTS[] = { { "confined", "", WAYLAND_NO_TYPES }, { "unconfined", "", WAYLAND_NO_TYPES } };
+static const wayland_interface ZWP_CONFINED_POINTER_V1 = { "zwp_confined_pointer_v1", 1, 2, ZWP_CONFINED_POINTER_V1_REQUESTS, 2, ZWP_CONFINED_POINTER_V1_EVENTS };
+
 // Every table, for the host check and the self-consistency test.
 static const wayland_interface* const WAYLAND_INTERFACES[] = {
     &WL_REGISTRY, &WL_CALLBACK, &WL_COMPOSITOR, &WL_REGION, &WL_SURFACE, &WL_SHM, &WL_SHM_POOL, &WL_BUFFER, &WL_SEAT, &WL_POINTER,
     &WL_KEYBOARD, &WL_TOUCH, &WL_OUTPUT, &XDG_WM_BASE, &XDG_POSITIONER, &XDG_SURFACE, &XDG_TOPLEVEL, &XDG_POPUP,
-    &ZXDG_DECORATION_MANAGER_V1, &ZXDG_TOPLEVEL_DECORATION_V1,
+    &ZXDG_DECORATION_MANAGER_V1, &ZXDG_TOPLEVEL_DECORATION_V1, &ZWP_RELATIVE_POINTER_MANAGER_V1, &ZWP_RELATIVE_POINTER_V1,
+    &ZWP_POINTER_CONSTRAINTS_V1, &ZWP_LOCKED_POINTER_V1, &ZWP_CONFINED_POINTER_V1,
 };
 
 // ---------------------------------------------------------------- libxkbcommon ABI
@@ -339,8 +391,14 @@ static struct {
 static struct {
     wayland_display* display;
     wayland_proxy *registry, *compositor, *shm, *seat, *wm_base, *decoration_manager;
+    wayland_proxy *relative_manager, *constraints;   // task B-21a, 0 when the compositor has none
     wayland_proxy *surface, *xdg_surface, *toplevel, *decoration;
     wayland_proxy *pointer, *keyboard, *touch;
+    wayland_proxy *relative_pointer;     // zwp_relative_pointer_v1 of `pointer` (task B-21a)
+    wayland_proxy *locked_pointer;       // the capture's lock, from the request until it ends
+    wayland_proxy *cursor_surface, *cursor_buffer;   // the arrow (made at the first pointer enter)
+    u32 pointer_serial;                  // the last wl_pointer.enter's serial (set_cursor needs it)
+    b32 pointer_inside;
     wayland_proxy *buffer;               // the black placeholder buffer, 0 when none is attached
     i32 buffer_width, buffer_height;
     i32 placeholder_attaches;            // black buffers attached (tests: none while a GPU presents, task 3-27)
@@ -673,13 +731,147 @@ static const wayland_listener_fn WAYLAND_XDG_SURFACE_LISTENER[1] = { (wayland_li
 static void wayland_decoration_configure(void* data, wayland_proxy* decoration, u32 mode) { (void)data; (void)decoration; (void)mode; }
 static const wayland_listener_fn WAYLAND_DECORATION_LISTENER[1] = { (wayland_listener_fn)wayland_decoration_configure };
 
+// ---------------------------------------------------------------- cursor and capture (task B-21a)
+// The arrow: rows of 'X' (black), '.' (white) and ' ' (transparent), the hot spot at (0, 0).
+static const char* const WAYLAND_ARROW[] = {
+    "X           ", "XX          ", "X.X         ", "X..X        ", "X...X       ", "X....X      ", "X.....X     ",
+    "X......X    ", "X.......X   ", "X........X  ", "X.........X ", "X......XXXXX", "X...X..X    ", "X..XX..X    ",
+    "X.X  X..X   ", "XX   X..X   ", "X     X..X  ", "      X..X  ", "       XX   ",
+};
+enum { WAYLAND_ARROW_WIDTH = 12, WAYLAND_ARROW_HEIGHT = (i32)(sizeof WAYLAND_ARROW / sizeof WAYLAND_ARROW[0]) };
+
+// Makes the arrow's surface and ARGB8888 buffer once (a memfd we write through a shared mapping).
+static void linux_wayland_make_arrow(void) {
+    if (linux_wayland.cursor_surface || !linux_wayland.compositor || !linux_wayland.shm) return;
+    i32 size = WAYLAND_ARROW_WIDTH * WAYLAND_ARROW_HEIGHT * 4;
+    i64 fd = linux_syscall2(LINUX_SYS_memfd_create, (i64)"bmf-cursor", LINUX_MFD_CLOEXEC);
+    if (fd < 0) return;
+    if (linux_syscall2(LINUX_SYS_ftruncate, fd, size) < 0) { linux_syscall1(LINUX_SYS_close, fd); return; }
+    i64 map = linux_syscall6(LINUX_SYS_mmap, 0, size, LINUX_PROT_READ | LINUX_PROT_WRITE, LINUX_MAP_SHARED, fd, 0);
+    if (map < 0 && map > -4096) { linux_syscall1(LINUX_SYS_close, fd); return; }
+    u32* pixels = (u32*)map;
+    for (i32 y = 0; y < WAYLAND_ARROW_HEIGHT; y++)
+        for (i32 x = 0; x < WAYLAND_ARROW_WIDTH; x++) {
+            char c = WAYLAND_ARROW[y][x];
+            pixels[y * WAYLAND_ARROW_WIDTH + x] = c == 'X' ? 0xFF000000u : c == '.' ? 0xFFFFFFFFu : 0u;   // premultiplied ARGB
+        }
+    linux_syscall2(LINUX_SYS_munmap, map, size);
+    wayland_argument pool_args[3];
+    pool_args[0].n = 0;
+    pool_args[1].h = (i32)fd;
+    pool_args[2].i = size;
+    wayland_proxy* pool = wayland_send(linux_wayland.shm, WL_SHM_CREATE_POOL, &WL_SHM_POOL, 0, 0, pool_args);
+    linux_syscall1(LINUX_SYS_close, fd);
+    wayland_argument buffer_args[6];
+    buffer_args[0].n = 0;
+    buffer_args[1].i = 0;
+    buffer_args[2].i = WAYLAND_ARROW_WIDTH;
+    buffer_args[3].i = WAYLAND_ARROW_HEIGHT;
+    buffer_args[4].i = WAYLAND_ARROW_WIDTH * 4;
+    buffer_args[5].u = 0;   // WL_SHM_FORMAT_ARGB8888
+    linux_wayland.cursor_buffer = wayland_send(pool, WL_SHM_POOL_CREATE_BUFFER, &WL_BUFFER, 0, 0, buffer_args);
+    wayland_send_simple(pool, WL_SHM_POOL_DESTROY, WAYLAND_MARSHAL_FLAG_DESTROY);
+    wayland_argument none[1];
+    none[0].n = 0;
+    linux_wayland.cursor_surface = wayland_send(linux_wayland.compositor, WL_COMPOSITOR_CREATE_SURFACE, &WL_SURFACE, 0, 0, none);
+    wayland_argument attach[3];
+    attach[0].o = linux_wayland.cursor_buffer;
+    attach[1].i = 0;
+    attach[2].i = 0;
+    wayland_send(linux_wayland.cursor_surface, WL_SURFACE_ATTACH, 0, 0, 0, attach);
+    wayland_argument damage[4];
+    damage[0].i = 0;
+    damage[1].i = 0;
+    damage[2].i = WAYLAND_ARROW_WIDTH;
+    damage[3].i = WAYLAND_ARROW_HEIGHT;
+    wayland_send(linux_wayland.cursor_surface, WL_SURFACE_DAMAGE, 0, 0, 0, damage);
+    wayland_send_simple(linux_wayland.cursor_surface, WL_SURFACE_COMMIT, 0);
+}
+
+// Sets the cursor for the pointer over our surface: none while captured or hidden, else the arrow.
+static void linux_wayland_show_cursor(void) {
+    if (!linux_wayland.pointer || !linux_wayland.pointer_inside) return;
+    b32 hidden = linux_window.captured || linux_wayland.locked_pointer || linux_window.cursor_hidden;
+    if (!hidden) linux_wayland_make_arrow();
+    wayland_argument args[4];
+    args[0].u = linux_wayland.pointer_serial;
+    args[1].o = hidden ? 0 : linux_wayland.cursor_surface;
+    args[2].i = 0;
+    args[3].i = 0;
+    wayland_send(linux_wayland.pointer, WL_POINTER_SET_CURSOR, 0, 0, 0, args);
+    linux_wayland_lib.api.wl_display_flush(linux_wayland.display);
+}
+
+static void wayland_relative_motion(void* data, wayland_proxy* relative, u32 time_hi, u32 time_lo, i32 dx, i32 dy, i32 dx_unaccel, i32 dy_unaccel) {
+    (void)data; (void)relative; (void)time_hi; (void)time_lo; (void)dx; (void)dy;
+    if (!linux_window.focused) return;
+    linux_window.raw_dx += (f64)dx_unaccel / 256.0;   // wl_fixed_t: 24.8
+    linux_window.raw_dy += (f64)dy_unaccel / 256.0;
+}
+static const wayland_listener_fn WAYLAND_RELATIVE_POINTER_LISTENER[1] = { (wayland_listener_fn)wayland_relative_motion };
+
+static void wayland_locked(void* data, wayland_proxy* locked) {
+    (void)data;
+    if (locked != linux_wayland.locked_pointer || linux_window.captured) return;
+    linux_window.captured = 1;
+    linux_wayland_show_cursor();
+    linux_push_simple(BMF_EVENT_MOUSE_CAPTURED);
+}
+// The compositor ended the lock (a one-shot lock is dead now: destroyed here).
+static void wayland_unlocked(void* data, wayland_proxy* locked) {
+    (void)data;
+    if (locked != linux_wayland.locked_pointer) return;
+    wayland_destroy(&linux_wayland.locked_pointer, ZWP_LOCKED_POINTER_V1_DESTROY, 1);
+    b32 was = linux_window.captured;
+    linux_window.captured = 0;
+    linux_wayland_show_cursor();
+    if (was || linux_window.focused) linux_push_simple(BMF_EVENT_MOUSE_RELEASED);
+}
+static const wayland_listener_fn WAYLAND_LOCKED_POINTER_LISTENER[2] = { (wayland_listener_fn)wayland_locked, (wayland_listener_fn)wayland_unlocked };
+
+static b32 linux_wayland_capture_pending(void) { return linux_wayland.locked_pointer != 0; }
+
+// capture = 1 (focused, not captured: linux_window.c checks): a one-shot lock on our surface; the
+// answer comes as `locked` (MOUSE_CAPTURED) or `unlocked`; without the protocol (or a pointer) it is
+// refused at once. capture = 0: the lock goes, no event (the caller sends it when it is one).
+static void linux_wayland_capture(b32 capture) {
+    if (!capture) {
+        wayland_destroy(&linux_wayland.locked_pointer, ZWP_LOCKED_POINTER_V1_DESTROY, 1);
+        linux_window.captured = 0;
+        linux_wayland_show_cursor();
+        return;
+    }
+    if (linux_wayland.locked_pointer) return;   // asked already: the answer is on its way
+    if (!linux_wayland.constraints || !linux_wayland.pointer) {
+        linux_push_simple(BMF_EVENT_MOUSE_RELEASED);
+        return;
+    }
+    wayland_argument args[5];
+    args[0].n = 0;
+    args[1].o = linux_wayland.surface;
+    args[2].o = linux_wayland.pointer;
+    args[3].o = 0;   // the whole surface
+    args[4].u = WAYLAND_POINTER_CONSTRAINT_LIFETIME_ONESHOT;
+    linux_wayland.locked_pointer = wayland_send(linux_wayland.constraints, ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER, &ZWP_LOCKED_POINTER_V1, 0, 0, args);
+    linux_wayland_lib.api.wl_proxy_add_listener(linux_wayland.locked_pointer, (wayland_listener_fn*)WAYLAND_LOCKED_POINTER_LISTENER, 0);
+    linux_wayland_lib.api.wl_display_flush(linux_wayland.display);
+}
+
 // Pointer: surface coordinates (24.8 fixed point) times the buffer scale.
 static void wayland_pointer_enter(void* data, wayland_proxy* pointer, u32 serial, wayland_proxy* surface, i32 x, i32 y) {
-    (void)data; (void)pointer; (void)serial;
+    (void)data; (void)pointer;
     if (surface != linux_wayland.surface) return;
+    linux_wayland.pointer_serial = serial;
+    linux_wayland.pointer_inside = 1;
+    linux_wayland_show_cursor();   // the cursor image is ours to set at every enter
     linux_input_mouse_move((f32)x / 256.0f * (f32)linux_wayland.scale, (f32)y / 256.0f * (f32)linux_wayland.scale);
 }
-static void wayland_pointer_leave(void* data, wayland_proxy* pointer, u32 serial, wayland_proxy* surface) { (void)data; (void)pointer; (void)serial; (void)surface; }
+static void wayland_pointer_leave(void* data, wayland_proxy* pointer, u32 serial, wayland_proxy* surface) {
+    (void)data; (void)pointer; (void)serial;
+    if (surface != linux_wayland.surface) return;
+    linux_wayland.pointer_inside = 0;
+    linux_push_simple(BMF_EVENT_MOUSE_LEAVE);   // task B-07
+}
 static void wayland_pointer_motion(void* data, wayland_proxy* pointer, u32 time, i32 x, i32 y) {
     (void)data; (void)pointer; (void)time;
     linux_input_mouse_move((f32)x / 256.0f * (f32)linux_wayland.scale, (f32)y / 256.0f * (f32)linux_wayland.scale);
@@ -842,7 +1034,16 @@ static void wayland_seat_capabilities(void* data, wayland_proxy* seat, u32 capab
     if ((capabilities & WAYLAND_SEAT_POINTER) && !linux_wayland.pointer) {
         linux_wayland.pointer = wayland_send(seat, WL_SEAT_GET_POINTER, &WL_POINTER, 0, 0, none);
         linux_wayland_lib.api.wl_proxy_add_listener(linux_wayland.pointer, (wayland_listener_fn*)WAYLAND_POINTER_LISTENER, 0);
+        if (linux_wayland.relative_manager) {   // relative motion of this pointer (task B-21a)
+            wayland_argument args[2];
+            args[0].n = 0;
+            args[1].o = linux_wayland.pointer;
+            linux_wayland.relative_pointer = wayland_send(linux_wayland.relative_manager, ZWP_RELATIVE_POINTER_MANAGER_V1_GET_RELATIVE_POINTER, &ZWP_RELATIVE_POINTER_V1, 0, 0, args);
+            linux_wayland_lib.api.wl_proxy_add_listener(linux_wayland.relative_pointer, (wayland_listener_fn*)WAYLAND_RELATIVE_POINTER_LISTENER, 0);
+        }
     } else if (!(capabilities & WAYLAND_SEAT_POINTER)) {
+        wayland_destroy(&linux_wayland.locked_pointer, ZWP_LOCKED_POINTER_V1_DESTROY, 1);
+        wayland_destroy(&linux_wayland.relative_pointer, ZWP_RELATIVE_POINTER_V1_DESTROY, 1);
         wayland_release_device(&linux_wayland.pointer, WL_POINTER_RELEASE);
     }
     if ((capabilities & WAYLAND_SEAT_KEYBOARD) && !linux_wayland.keyboard) {
@@ -886,6 +1087,10 @@ static void wayland_registry_global(void* data, wayland_proxy* registry, u32 nam
         linux_wayland_lib.api.wl_proxy_add_listener(linux_wayland.wm_base, (wayland_listener_fn*)WAYLAND_WM_BASE_LISTENER, 0);
     } else if (bmf_cstr_eq(interface, "zxdg_decoration_manager_v1") && !linux_wayland.decoration_manager) {
         linux_wayland.decoration_manager = wayland_bind(registry, name, &ZXDG_DECORATION_MANAGER_V1, 1);
+    } else if (bmf_cstr_eq(interface, "zwp_relative_pointer_manager_v1") && !linux_wayland.relative_manager) {
+        linux_wayland.relative_manager = wayland_bind(registry, name, &ZWP_RELATIVE_POINTER_MANAGER_V1, 1);
+    } else if (bmf_cstr_eq(interface, "zwp_pointer_constraints_v1") && !linux_wayland.constraints) {
+        linux_wayland.constraints = wayland_bind(registry, name, &ZWP_POINTER_CONSTRAINTS_V1, 1);
     } else if (bmf_cstr_eq(interface, "wl_output")) {
         for (i32 i = 0; i < WAYLAND_OUTPUT_MAX; i++) {
             if (linux_wayland.outputs[i].proxy) continue;
@@ -918,12 +1123,18 @@ static void linux_wayland_close(void) {
         wayland_destroy(&linux_wayland.xdg_surface, XDG_SURFACE_DESTROY, 1);
         wayland_destroy(&linux_wayland.surface, WL_SURFACE_DESTROY, 1);
         wayland_destroy(&linux_wayland.buffer, WL_BUFFER_DESTROY, 1);
+        wayland_destroy(&linux_wayland.locked_pointer, ZWP_LOCKED_POINTER_V1_DESTROY, 1);
+        wayland_destroy(&linux_wayland.relative_pointer, ZWP_RELATIVE_POINTER_V1_DESTROY, 1);
+        wayland_destroy(&linux_wayland.cursor_surface, WL_SURFACE_DESTROY, 1);
+        wayland_destroy(&linux_wayland.cursor_buffer, WL_BUFFER_DESTROY, 1);
         wayland_release_device(&linux_wayland.pointer, WL_POINTER_RELEASE);
         wayland_release_device(&linux_wayland.keyboard, WL_KEYBOARD_RELEASE);
         wayland_release_device(&linux_wayland.touch, WL_TOUCH_RELEASE);
         for (i32 i = 0; i < WAYLAND_OUTPUT_MAX; i++) wayland_release_device(&linux_wayland.outputs[i].proxy, WL_OUTPUT_RELEASE);
         if (linux_wayland.seat) wayland_destroy(&linux_wayland.seat, WL_SEAT_RELEASE, linux_wayland_lib.api.wl_proxy_get_version(linux_wayland.seat) >= 5);
         wayland_destroy(&linux_wayland.decoration_manager, ZXDG_DECORATION_MANAGER_V1_DESTROY, 1);
+        wayland_destroy(&linux_wayland.constraints, ZWP_POINTER_CONSTRAINTS_V1_DESTROY, 1);
+        wayland_destroy(&linux_wayland.relative_manager, ZWP_RELATIVE_POINTER_MANAGER_V1_DESTROY, 1);
         wayland_destroy(&linux_wayland.wm_base, XDG_WM_BASE_DESTROY, 1);
         wayland_destroy(&linux_wayland.shm, 0, 0);
         wayland_destroy(&linux_wayland.compositor, 0, 0);

@@ -451,3 +451,74 @@ static void test_gpu_timing_ring(bmf_test* t) {
     bmf_check(t, popped == 64 && values && info.dropped == 36, __FILE__, __LINE__, message);
     gpu_test_timing_stop();
 }
+
+// ---------------------------------------------------------------- Metal (task 3-43)
+// gpu.metal_compile_options (every OS): the MTLCompileOptions every generated MSL library is
+// compiled with keep fast math off and MSL 2.3 (D-14 as amended 2026-12-06; the parity tolerance
+// assumes IEEE results): mathMode Safe and precise functions where the OS has them, else
+// fastMathEnabled NO, set only where mathMode was not.
+static void test_gpu_metal_compile_options(bmf_test* t) {
+    i32 language = -1, math_mode = -1, functions = -1, fast_math = -1;
+    for (i32 i = 0; i < GPU_METAL_COMPILE_OPTION_COUNT; i++) {
+        const gpu_metal_compile_option* o = &GPU_METAL_COMPILE_OPTIONS[i];
+        if (bmf_cstr_eq(o->setter, "setLanguageVersion:")) language = i;
+        if (bmf_cstr_eq(o->setter, "setMathMode:")) math_mode = i;
+        if (bmf_cstr_eq(o->setter, "setMathFloatingPointFunctions:")) functions = i;
+        if (bmf_cstr_eq(o->setter, "setFastMathEnabled:")) fast_math = i;
+        bmf_check(t, o->exclusive_with < i, __FILE__, __LINE__, "an exclusive entry names an earlier one");
+    }
+    bmf_check(t, language >= 0 && GPU_METAL_COMPILE_OPTIONS[language].value == 0x20003u && !GPU_METAL_COMPILE_OPTIONS[language].when_available,
+              __FILE__, __LINE__, "MSL 2.3 (MTLLanguageVersion2_3 = 0x20003), always set");
+    bmf_check(t, math_mode >= 0 && GPU_METAL_COMPILE_OPTIONS[math_mode].value == 0u && GPU_METAL_COMPILE_OPTIONS[math_mode].when_available,
+              __FILE__, __LINE__, "mathMode = MTLMathModeSafe (0) where the OS has it");
+    bmf_check(t, functions >= 0 && GPU_METAL_COMPILE_OPTIONS[functions].value == 1u && GPU_METAL_COMPILE_OPTIONS[functions].when_available,
+              __FILE__, __LINE__, "mathFloatingPointFunctions = Precise (1) where the OS has it");
+    bmf_check(t, fast_math >= 0 && GPU_METAL_COMPILE_OPTIONS[fast_math].value == 0u && GPU_METAL_COMPILE_OPTIONS[fast_math].exclusive_with == math_mode,
+              __FILE__, __LINE__, "fastMathEnabled = NO, set where mathMode is not available");
+}
+
+#if BMF_GPU_HAS_METAL
+// gpu.metal_clear_readback (a Mac): the device starts headless, a cleared render target reads
+// back as the clear color (RGBA8: 0.25, 0.5, 0.75, 1 -> 64, 128, 191, 255 within one step). The
+// drawing paths (pipelines from the generated MSL, draws, scissor, blending) are checked by the
+// `.macos` golden shots (test --golden-macos).
+static void test_gpu_metal_clear_readback(bmf_test* t) {
+    bmf_gpu_desc desc;
+    bmf_memset(&desc, 0, sizeof desc);
+    desc.backend = BMF_GPU_BACKEND_METAL;
+    desc.timing = 1;
+    if (bmf_gpu_init(&desc) != BMF_OK) { bmf_check(t, 0, __FILE__, __LINE__, bmf_gpu_unavailable_reason()); return; }
+    bmf_test_note(t, bmf_gpu_adapter_name());
+    bmf_gpu_texture_desc target;
+    bmf_memset(&target, 0, sizeof target);
+    target.format = BMF_GPU_FORMAT_RGBA8_UNORM;
+    target.usage = BMF_GPU_TEXTURE_RENDER_TARGET | BMF_GPU_TEXTURE_COPY_SRC;
+    target.width = 8;
+    target.height = 4;
+    target.label = "metal test target";
+    bmf_gpu_texture texture = bmf_gpu_texture_create(&target);
+    bmf_gpu_begin_frame();
+    bmf_gpu_pass_desc pass;
+    bmf_memset(&pass, 0, sizeof pass);
+    pass.color = texture;
+    pass.color_load = BMF_GPU_LOAD_CLEAR;
+    pass.clear_color = (bmf_v4){ 0.25f, 0.5f, 0.75f, 1.0f };
+    pass.label = "metal test clear";
+    bmf_gpu_begin_pass(&pass);
+    bmf_gpu_end_pass();
+    bmf_gpu_end_frame();
+    static u8 pixels[8 * 4 * 4];
+    bmf_check(t, bmf_gpu_texture_read_begin(texture) == BMF_OK, __FILE__, __LINE__, "read begins");
+    bmf_check(t, bmf_gpu_texture_read_end(pixels, (i64)sizeof pixels) == BMF_OK, __FILE__, __LINE__, "read ends");
+    b32 all = 1;
+    for (i32 i = 0; i < 8 * 4; i++) {
+        const u8* p = pixels + i * 4;
+        all &= p[0] >= 63 && p[0] <= 65 && p[1] >= 127 && p[1] <= 129 && p[2] >= 190 && p[2] <= 192 && p[3] == 255;
+    }
+    char message[128];
+    bmf_fmt_buf(message, (i32)sizeof message, "every pixel is the clear color (first %u,%u,%u,%u)", (u32)pixels[0], (u32)pixels[1], (u32)pixels[2], (u32)pixels[3]);
+    bmf_check(t, all, __FILE__, __LINE__, message);
+    bmf_gpu_texture_destroy(texture);
+    bmf_gpu_shutdown();
+}
+#endif

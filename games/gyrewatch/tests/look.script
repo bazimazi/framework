@@ -1,0 +1,97 @@
+# gyrewatch: turning the tower. Look mode: cursor motion turns it (280 px right, then back 100 px);
+# resting in the right edge band keeps turning (the band is lit); after the cursor leaves the view
+# through the band the push goes on for 0.8 s, then stops. Steer mode, chosen in Controls from the
+# pause menu by keyboard: the cursor's offset from the middle is a turn rate. The gamepad's right
+# stick; then touch: a drag turns, the on-screen fire button fires (held), and a tap on the pause
+# button pauses, a tap on Resume resumes.
+seed 3
+size 640x360
+step 10
+press confirm 1
+step 2
+expect screen 4
+pointer 0 320 180 move screen mouse
+step 1
+expect look.mouse_valid 1
+pointer 0 600 180 move screen mouse
+step 1
+expect look.mouse_degrees 128
+expect look.revolutions 0
+pointer 0 500 180 move screen mouse
+step 1
+expect look.mouse_degrees 174
+step 20
+golden look
+pointer 0 636 180 move screen mouse
+step 40
+expect look.edge_side 1
+golden edge
+pointer 0 700 180 move screen mouse
+step 2
+expect look.mouse_valid 0
+expect look.edge_side 1
+step 60
+expect look.edge_side 0
+press back 1
+step 2
+expect overlay 1
+press down 1
+step 2
+press down 1
+step 2
+expect focus_id 52
+press confirm 1
+step 2
+expect screen 3
+press right 1
+step 2
+expect focus_id 30
+press right 1
+step 2
+expect profile.mouse_mode 1
+press back 1
+step 2
+expect screen 4
+expect overlay 1
+expect focus_id 52
+press back 1
+step 2
+expect overlay 0
+pointer 0 560 180 move screen mouse
+step 30
+golden steer
+pointer 0 320 180 move screen mouse
+step 2
+axis look -1 0 30
+step 32
+pointer 1 300 200 down screen
+step 1
+expect touch_mode 1
+pointer 1 380 200 move screen
+step 1
+pointer 1 380 200 up screen
+step 2
+pointer 1 582 302 down screen
+step 20
+golden touch
+step 10
+pointer 1 582 302 up screen
+step 2
+expect run.shots 2
+pointer 1 25 21 down screen
+step 1
+pointer 1 25 21 up screen
+step 1
+expect overlay 1
+step 10
+pointer 1 320 135 down screen
+step 1
+pointer 1 320 135 up screen
+step 2
+expect overlay 0
+step 10
+expect look.mouse_degrees 236
+expect look.steer_degrees 93
+expect look.stick_degrees 93
+expect look.touch_degrees 36
+expect look.revolutions -1

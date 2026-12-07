@@ -358,7 +358,7 @@ static void test_replay_errors(bmf_test* t) {
     // A file that is not a replay.
     bmf_check_eq_i64(t, bmf_platform_file_write_atomic(path, "not a replay at all", 19), BMF_OK, __FILE__, __LINE__, "write junk");
     replay_test_run(request);
-    bmf_check(t, core_test_contains(protocol_capture.text, "is not a .bmfr replay of version 1..3"), __FILE__, __LINE__, protocol_capture.text);
+    bmf_check(t, core_test_contains(protocol_capture.text, "is not a .bmfr replay of version 1..4"), __FILE__, __LINE__, protocol_capture.text);
     bmf_protocol_end();
     bmf_core_stop();
     bmf_platform_file_delete(path);
@@ -478,4 +478,237 @@ static void test_replay_restart(bmf_test* t) {
     bmf_protocol_end();
     bmf_core_stop();
     bmf_platform_file_delete(path);
+}
+
+// ---------------------------------------------------------------- replay.aux (task B-21a)
+// A game that reads the second per-tick record (motion, focus, capture, the pressed binding) into
+// its state and asks for the capture on C (released on R): recorded through the protocol's
+// motion / focus / capture / key lines in a run without a window (requests granted at once), it
+// replays to the same hashes; a file without aux records (as version 3 wrote) plays with zero aux
+// even right after a file that ended captured; a mutated aux record is found by --verify; a
+// replay's capture requests do not reach the live input.
+typedef struct aux_test_state {
+    i32 ticks, motion_x, motion_y, unfocused_ticks, captured_ticks, presses, last_binding, presses_injected;
+} aux_test_state;
+static const bmf_field AUX_TEST_FIELDS[] = {
+    { "ticks", BMF_FIELD_I32, offsetof(aux_test_state, ticks), 1, 0 },
+    { "motion_x", BMF_FIELD_I32, offsetof(aux_test_state, motion_x), 1, 0 },
+    { "motion_y", BMF_FIELD_I32, offsetof(aux_test_state, motion_y), 1, 0 },
+    { "unfocused_ticks", BMF_FIELD_I32, offsetof(aux_test_state, unfocused_ticks), 1, 0 },
+    { "captured_ticks", BMF_FIELD_I32, offsetof(aux_test_state, captured_ticks), 1, 0 },
+    { "presses", BMF_FIELD_I32, offsetof(aux_test_state, presses), 1, 0 },
+    { "last_binding", BMF_FIELD_I32, offsetof(aux_test_state, last_binding), 1, 0 },
+    { "presses_injected", BMF_FIELD_I32, offsetof(aux_test_state, presses_injected), 1, 0 },
+};
+static const bmf_action AUX_TEST_ACTIONS[] = { { "act", BMF_ACTION_BUTTON, { BMF_KEY_SPACE } } };
+static void aux_test_init(bmf_ctx* cx, void* state, u64 seed) { (void)cx; (void)state; (void)seed; }
+static void aux_test_tick(bmf_ctx* cx, void* state, const bmf_input* in) {
+    (void)cx;
+    aux_test_state* s = (aux_test_state*)state;
+    s->ticks++;
+    bmf_v2 d = bmf_mouse_delta(in);
+    s->motion_x += bmf_f32_to_i32(d.x * 256.0f);   // exact: multiples of 1/256
+    s->motion_y += bmf_f32_to_i32(d.y * 256.0f);
+    if (!bmf_input_focused(in)) s->unfocused_ticks++;
+    if (bmf_mouse_captured(in)) s->captured_ticks++;
+    u16 pressed = bmf_input_pressed_binding(in);
+    if (pressed) { s->presses++; s->last_binding = pressed; }
+    if (bmf_input_pressed(in, 0)) s->presses_injected++;
+    if (pressed == BMF_KEY_C) bmf_mouse_capture(1);
+    if (pressed == BMF_KEY_R) bmf_mouse_capture(0);
+}
+static void aux_test_draw(bmf_ctx* cx, const void* state, f32 alpha) { (void)cx; (void)state; (void)alpha; }
+
+static void aux_test_begin(bmf_test* t) {
+    bmf_game_desc game;
+    bmf_memset(&game, 0, sizeof game);
+    game.api_version = BMF_API_VERSION;
+    game.name = "aux_test";
+    game.state_size = (i32)sizeof(aux_test_state);
+    game.fields = AUX_TEST_FIELDS;
+    game.field_count = (i32)(sizeof AUX_TEST_FIELDS / sizeof AUX_TEST_FIELDS[0]);
+    game.state_layout_hash = bmf_fields_hash(game.fields, game.field_count);
+    game.actions = AUX_TEST_ACTIONS;
+    game.action_count = 1;
+    game.init = aux_test_init;
+    game.tick = aux_test_tick;
+    game.draw = aux_test_draw;
+    char error[BMF_CORE_ERROR_MAX];
+    bmf_core_options options;
+    bmf_memset(&options, 0, sizeof options);
+    options.time_scale = 1.0f;
+    options.control = 1;
+    options.headless = 1;
+    bmf_check_eq_i64(t, bmf_core_start(&game, &options, error, (i32)sizeof error), BMF_OK, __FILE__, __LINE__, error);
+    bmf_protocol_begin(protocol_test_output, 0);
+}
+
+// Plays `path` from a fresh run with --verify semantics (the protocol's replay checks every
+// checkpoint) to its end; returns 1 when it ended verified, with `fields` dumped into `out`.
+static b32 aux_test_play(bmf_test* t, const char* path, char* out, i32 capacity) {
+    aux_test_begin(t);
+    char request[1300];
+    bmf_fmt_buf(request, (i32)sizeof request, "replay %s", path);
+    replay_test_run(request);
+    b32 started = core_test_contains(protocol_capture.text, "{\"ok\":1,");
+    protocol_capture.length = 0;
+    for (i32 i = 0; i < 400 && bmf_replay_playing(); i++) bmf_core_step(1);
+    b32 verified = started && !bmf_replay_playing() && bmf_replay_verified() && core_test_contains(protocol_capture.text, "\"verify\":\"ok\"");
+    replay_test_run("dump");
+    bmf_fmt_buf(out, capacity, "%s", protocol_capture.text);
+    return verified;
+}
+
+static void test_replay_aux(bmf_test* t) {
+    char path[1200], v3_path[1200], request[1300];
+    replay_test_path(path, (i32)sizeof path, "replay_aux.bmfr");
+    replay_test_path(v3_path, (i32)sizeof v3_path, "replay_aux_v3.bmfr");
+
+    // Recorded live.
+    aux_test_begin(t);
+    bmf_fmt_buf(request, (i32)sizeof request, "record start %s", path);
+    replay_test_run(request);
+    replay_test_run("step 2");
+    protocol_expect(t, "motion 3.5 -2", "{\"ok\":1}\n", __LINE__);
+    replay_test_run("step 1");
+    protocol_expect(t, "expect motion_x 896", "{\"ok\":1,\"path\":\"motion_x\",\"value\":896}\n", __LINE__);
+    protocol_expect(t, "key C down", "{\"ok\":1}\n", __LINE__);   // tick: the capture request, granted at once (no window)
+    replay_test_run("step 1");
+    protocol_expect(t, "capture", "{\"ok\":1,\"focused\":1,\"captured\":1,\"requested\":1,\"motion\":[0,0]}\n", __LINE__);
+    replay_test_run("key c up");
+    protocol_expect(t, "motion 1.5 -0.25", "{\"ok\":1}\n", __LINE__);
+    protocol_expect(t, "capture", "{\"ok\":1,\"focused\":1,\"captured\":1,\"requested\":1,\"motion\":[1.5,-0.25]}\n", __LINE__);
+    protocol_expect(t, "motion -1.5 0.25", "{\"ok\":1}\n", __LINE__);
+    replay_test_run("motion 10 0");
+    replay_test_run("motion 0.5 1");
+    replay_test_run("step 3");
+    protocol_expect(t, "expect captured_ticks 3", "{\"ok\":1,\"path\":\"captured_ticks\",\"value\":3}\n", __LINE__);
+    protocol_expect(t, "expect motion_x 3584", "{\"ok\":1,\"path\":\"motion_x\",\"value\":3584}\n", __LINE__);
+    protocol_expect(t, "focus off", "{\"ok\":1,\"focused\":0}\n", __LINE__);
+    replay_test_run("motion 50 50");   // ignored while unfocused
+    replay_test_run("step 2");
+    protocol_expect(t, "capture", "{\"ok\":1,\"focused\":0,\"captured\":0,\"requested\":0,\"motion\":[0,0]}\n", __LINE__);
+    protocol_expect(t, "expect unfocused_ticks 2", "{\"ok\":1,\"path\":\"unfocused_ticks\",\"value\":2}\n", __LINE__);
+    protocol_expect(t, "expect motion_y -256", "{\"ok\":1,\"path\":\"motion_y\",\"value\":-256}\n", __LINE__);
+    replay_test_run("key c down");     // a request while unfocused: ignored
+    replay_test_run("step 1");
+    protocol_expect(t, "capture", "{\"ok\":1,\"focused\":0,\"captured\":0,\"requested\":0,\"motion\":[0,0]}\n", __LINE__);
+    protocol_expect(t, "focus on", "{\"ok\":1,\"focused\":1}\n", __LINE__);
+    replay_test_run("key c up");
+    replay_test_run("key c down");
+    replay_test_run("step 2");
+    protocol_expect(t, "capture off", "{\"ok\":1,\"focused\":1,\"captured\":0,\"requested\":0,\"motion\":[0,0]}\n", __LINE__);   // the platform ended it
+    replay_test_run("key Space down");
+    replay_test_run("press act");
+    replay_test_run("step 3");
+    protocol_expect(t, "expect captured_ticks 4", "{\"ok\":1,\"path\":\"captured_ticks\",\"value\":4}\n", __LINE__);
+    char space_request[64], space_response[96];
+    bmf_fmt_buf(space_request, (i32)sizeof space_request, "expect last_binding %i", (i32)BMF_KEY_SPACE);
+    bmf_fmt_buf(space_response, (i32)sizeof space_response, "{\"ok\":1,\"path\":\"last_binding\",\"value\":%i}\n", (i32)BMF_KEY_SPACE);
+    protocol_expect(t, space_request, space_response, __LINE__);
+    protocol_expect(t, "capture on", "{\"ok\":1,\"focused\":1,\"captured\":1,\"requested\":0,\"motion\":[0,0]}\n", __LINE__);
+    replay_test_run("step 2");
+    replay_test_run("dump");
+    char live[4096];
+    bmf_fmt_buf(live, (i32)sizeof live, "%s", protocol_capture.text);
+    u64 live_hash = bmf_core_state_hash();
+    replay_test_run("record stop");
+    bmf_check(t, core_test_contains(protocol_capture.text, "{\"ok\":1,\"ticks\":17,"), __FILE__, __LINE__, protocol_capture.text);
+    bmf_protocol_end();
+    bmf_core_stop();
+    bmf_check(t, core_test_contains(live, "\"presses\":4") && core_test_contains(live, "\"captured_ticks\":6"), __FILE__, __LINE__, live);
+
+    // The file: version 4 with aux records; a replay gives the same end state.
+    bmf_file_map map;
+    bmf_check_eq_i64(t, bmf_platform_file_map(path, &map), BMF_OK, __FILE__, __LINE__, "map the recording");
+    bmf_replay_header header;
+    bmf_memcpy(&header, map.data, sizeof header);
+    i32 aux_records = 0;
+    for (i64 at = 0; at < header.stream_bytes;) {
+        u8 tag = ((const u8*)map.data)[header.stream_offset + at];
+        if (tag == 6) aux_records++;
+        i64 n = replay_record_size((const u8*)map.data + header.stream_offset, header.stream_bytes, at);
+        if (n < 0) break;
+        at += n;
+    }
+    bmf_platform_file_unmap(&map);
+    bmf_check(t, header.version == 4 && aux_records >= 8 && aux_records <= 20, __FILE__, __LINE__, "version 4 with aux records only where the aux changed");
+    char replayed[4096];
+    bmf_check(t, aux_test_play(t, path, replayed, (i32)sizeof replayed), __FILE__, __LINE__, "the recording verifies");
+    bmf_check(t, bmf_cstr_eq(replayed, live), __FILE__, __LINE__, replayed);
+    bmf_check(t, bmf_core_state_hash() == live_hash, __FILE__, __LINE__, "the same end hash");
+    // The replay's capture requests (tick asks on C) never reached the live input.
+    protocol_expect(t, "capture", "{\"ok\":1,\"focused\":1,\"captured\":0,\"requested\":0,\"motion\":[0,0]}\n", __LINE__);
+    bmf_protocol_end();
+    bmf_core_stop();
+
+    // A recording without aux changes (injected actions only) is what version 3 wrote: patched to
+    // version 3, it plays with zero aux, also right after a replay that ended captured.
+    aux_test_begin(t);
+    bmf_fmt_buf(request, (i32)sizeof request, "record start %s", v3_path);
+    replay_test_run(request);
+    replay_test_run("press act 2");
+    replay_test_run("step 6");
+    replay_test_run("record stop");
+    bmf_protocol_end();
+    bmf_core_stop();
+    bmf_check_eq_i64(t, bmf_platform_file_map(v3_path, &map), BMF_OK, __FILE__, __LINE__, "map the v3 recording");
+    static u8 copy[1 << 16];
+    i64 size = map.size;
+    b32 fits = size <= (i64)sizeof copy;
+    if (fits) bmf_memcpy(copy, map.data, size);
+    bmf_platform_file_unmap(&map);
+    bmf_check(t, fits, __FILE__, __LINE__, "small recording");
+    bmf_memcpy(&header, copy, sizeof header);
+    b32 no_aux = 1;
+    for (i64 at = 0; at < header.stream_bytes;) {
+        if (copy[header.stream_offset + at] == 6) no_aux = 0;
+        i64 n = replay_record_size(copy + header.stream_offset, header.stream_bytes, at);
+        if (n < 0) break;
+        at += n;
+    }
+    bmf_check(t, no_aux, __FILE__, __LINE__, "no aux record without a change");
+    header.version = 3;
+    bmf_memcpy(copy, &header, sizeof header);
+    bmf_check_eq_i64(t, bmf_platform_file_write_atomic(v3_path, copy, size), BMF_OK, __FILE__, __LINE__, "write the v3 file");
+    char v3_dump[4096];
+    bmf_check(t, aux_test_play(t, path, replayed, (i32)sizeof replayed), __FILE__, __LINE__, "the v4 file first (ends captured)");
+    char request2[1300];
+    bmf_fmt_buf(request2, (i32)sizeof request2, "replay %s", v3_path);
+    replay_test_run(request2);
+    protocol_capture.length = 0;
+    for (i32 i = 0; i < 50 && bmf_replay_playing(); i++) bmf_core_step(1);
+    b32 v3_verified = bmf_replay_verified() && core_test_contains(protocol_capture.text, "\"verify\":\"ok\"");
+    replay_test_run("dump");
+    bmf_fmt_buf(v3_dump, (i32)sizeof v3_dump, "%s", protocol_capture.text);
+    bmf_check(t, v3_verified, __FILE__, __LINE__, "the version 3 file verifies after the v4 one");
+    bmf_check(t, core_test_contains(v3_dump, "\"captured_ticks\":0") && core_test_contains(v3_dump, "\"unfocused_ticks\":0") &&
+                 core_test_contains(v3_dump, "\"motion_x\":0") && core_test_contains(v3_dump, "\"presses\":0") && core_test_contains(v3_dump, "\"presses_injected\":1"),
+              __FILE__, __LINE__, v3_dump);
+    bmf_protocol_end();
+    bmf_core_stop();
+
+    // One aux byte changed (the first aux record's motion): --verify finds it.
+    bmf_check_eq_i64(t, bmf_platform_file_map(path, &map), BMF_OK, __FILE__, __LINE__, "map again");
+    size = map.size;
+    fits = size <= (i64)sizeof copy;
+    if (fits) bmf_memcpy(copy, map.data, size);
+    bmf_platform_file_unmap(&map);
+    bmf_memcpy(&header, copy, sizeof header);
+    b32 mutated = 0;
+    for (i64 at = 0; fits && at < header.stream_bytes && !mutated;) {
+        u8* record = copy + header.stream_offset + at;
+        i64 n = replay_record_size(copy + header.stream_offset, header.stream_bytes, at);
+        if (n < 0) break;
+        if (record[0] == 6 && record[1] < 128) { record[2] ^= 0x01; mutated = 1; }   // a literal run: its first byte (mouse_dx's low byte)
+        at += n;
+    }
+    bmf_check(t, mutated, __FILE__, __LINE__, "an aux record to mutate");
+    bmf_check_eq_i64(t, bmf_platform_file_write_atomic(v3_path, copy, size), BMF_OK, __FILE__, __LINE__, "write the mutated file");
+    b32 verified = aux_test_play(t, v3_path, replayed, (i32)sizeof replayed);
+    bmf_check(t, !verified, __FILE__, __LINE__, "the mutated aux is a mismatch");
+    bmf_protocol_end();
+    bmf_core_stop();
+    bmf_platform_file_delete(path);
+    bmf_platform_file_delete(v3_path);
 }

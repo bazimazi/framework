@@ -172,6 +172,13 @@ void bmf_tex_gen_gradient(bmf_tex_image* image, const bmf_tex_gradient_desc* des
     f32 inv_length_squared = 1.0f / length_squared, inv_length = 1.0f / bmf_sqrtf(length_squared);
     BMF_ASSERT(desc->falloff >= 0.0f && desc->falloff <= 16.0f && "bmf_tex_gen_gradient: falloff 0..16 (0 means 1)");
     b32 curved = desc->falloff != 0.0f && desc->falloff != 1.0f;   // linear: exactly the t of before 2-06
+    i32 stop_count = desc->stop_count;
+    const bmf_tex_gradient_stop* stops = desc->stops;
+    BMF_ASSERT((stop_count == 0 || (stops && stop_count >= 2 && stop_count <= BMF_TEX_GRADIENT_MAX_STOPS)) &&
+               "bmf_tex_gen_gradient: stop_count 0 or 2..BMF_TEX_GRADIENT_MAX_STOPS, with stops");
+    for (i32 k = 0; k < stop_count; k++)
+        BMF_ASSERT(stops[k].position >= 0.0f && stops[k].position <= 1.0f && (k == 0 || stops[k].position >= stops[k - 1].position) &&
+                   "bmf_tex_gen_gradient: stop positions 0..1, ascending");
     for (i32 y = 0; y < image->height; y++) {
         u8* row = image->pixels + (i64)y * image->width * 4;
         f32 py = (f32)y + 0.5f - desc->from.y;
@@ -181,7 +188,17 @@ void bmf_tex_gen_gradient(bmf_tex_image* image, const bmf_tex_gradient_desc* des
                                                           : bmf_sqrtf(px * px + py * py) * inv_length;
             t = bmf_saturatef(t);
             if (curved) t = 1.0f - bmf_powf(1.0f - t, desc->falloff);
-            texgen_over_lerp(row + x * 4, desc->from_color, desc->to_color, t, 1.0f);
+            if (stop_count == 0) {
+                texgen_over_lerp(row + x * 4, desc->from_color, desc->to_color, t, 1.0f);
+                continue;
+            }
+            // Multi-stop (task B-04): the segment k..k+1 holding t; before the first stop and
+            // after the last, their colors (u clamped); a zero-length segment is a hard edge.
+            i32 k = 0;
+            while (k < stop_count - 2 && t > stops[k + 1].position) k++;
+            f32 span = stops[k + 1].position - stops[k].position;
+            f32 u = span > 0.0f ? bmf_saturatef((t - stops[k].position) / span) : (t >= stops[k + 1].position ? 1.0f : 0.0f);
+            texgen_over_lerp(row + x * 4, stops[k].color, stops[k + 1].color, u, 1.0f);
         }
     }
 }

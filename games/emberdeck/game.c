@@ -12,12 +12,12 @@
 // mouse (hover, click, drag, the wheel scrolls the list) and touch (tap to focus, tap again to use, drag a card up to play it,
 // drag the list to scroll).
 //
-// UI model: all UI state (screen, focus, scroll, drag) is simulation state, changed only in tick
-// from bmf_input; widget rectangles come from one layout function (ui_build) that tick (hit tests,
-// navigation) and present/draw (rendering) share. Layout is in a fixed 640 x 360 canvas fitted into
-// the view; tick maps pointer.screen into the canvas from the recorded in->view_width/height.
-// Animations (focus cursor, hand lift, popups, smoothed bars and scroll) live in the presentation
-// block, advanced by game_present.
+// UI model (the UI helpers, API-ui.md): all UI state (screen, focus, scroll, drag) is simulation
+// state, changed only in tick from bmf_input; widget rectangles come from one layout function
+// (ui_build) that tick (hit tests, navigation) and present/draw (rendering) share. Layout is in a
+// fixed 640 x 360 canvas fitted into the view; tick maps pointer.screen into the canvas from the
+// recorded in->view_width/height. Animations (focus cursor, hand lift, popups, smoothed bars and
+// scroll) live in the presentation block, advanced by game_present.
 //
 // bmf-lint: sim
 
@@ -47,9 +47,6 @@ enum {
 static const f32 CANVAS_W = 640.0f;
 static const f32 CANVAS_H = 360.0f;
 static const f32 PLAY_LINE_Y = 228.0f;      // a card dragged above this line and released is played
-static const f32 DRAG_THRESHOLD = 6.0f;     // canvas units a press moves before it is a drag
-static const f32 NAV_REPEAT_DELAY = 0.30f;  // seconds a direction is held before it repeats
-static const f32 NAV_REPEAT_PERIOD = 0.09f; // seconds between repeats
 static const f32 TOAST_SECONDS = 1.6f;
 
 static const u32 SAVE_MAGIC = 0x4B444D45u;  // "EMDK"
@@ -136,8 +133,7 @@ enum {
     W_REWARD_CARD = 60, W_REWARD_SKIP = 61,
     W_SUMMARY_CONTINUE = 70,
 };
-enum { WF_DISABLED = 1, WF_ADJUST = 2, WF_LIST = 4, WF_LOCKED = 8 };
-enum { DIR_NONE = 0, DIR_UP = 1, DIR_DOWN = 2, DIR_LEFT = 3, DIR_RIGHT = 4 };
+static const u32 WF_LOCKED = BMF_UI_WIDGET_GAME;   // a locked card row (drawn greyed, still focusable)
 
 enum {
     TOAST_NONE = 0, TOAST_NO_ENERGY, TOAST_DECK_MIN, TOAST_DECK_MAX, TOAST_COPY_MAX, TOAST_LOCKED,
@@ -200,13 +196,7 @@ typedef struct game_state {
     i32 load_result;                    // 0 no save, 1 loaded, 2 rejected (bad or other version)
     i32 save_requests;                  // bmf_save_write calls (not their result: replays do not write)
     i32 screen, overlay, confirm_kind, confirm_return_overlay, settings_return;
-    i32 focus_id, focus_arg;
-    i32 focus_before_id, focus_before_arg;   // restored when an overlay closes
-    i32 builder_scroll;                 // canvas units
-    i32 nav_dir, nav_hold_ticks;
-    i32 press_active, press_widget, press_arg, press_was_focused, press_in_list, press_scroll, dragging;
-    u32 press_pointer;
-    bmf_v2 press_pos, drag_pos, mouse_last;
+    bmf_ui_state ui;                    // focus, the focus under an overlay, the builder's scroll, presses
     i32 toast, toast_ticks;
     i32 actions;                        // UI activations (for tests)
     profile_state profile;
@@ -220,10 +210,10 @@ static const bmf_field game_fields[] = {
     { "screen", BMF_FIELD_I32, offsetof(game_state, screen), 1, 0 },
     { "overlay", BMF_FIELD_I32, offsetof(game_state, overlay), 1, 0 },
     { "confirm_kind", BMF_FIELD_I32, offsetof(game_state, confirm_kind), 1, 0 },
-    { "focus_id", BMF_FIELD_I32, offsetof(game_state, focus_id), 1, 0 },
-    { "focus_arg", BMF_FIELD_I32, offsetof(game_state, focus_arg), 1, 0 },
-    { "builder_scroll", BMF_FIELD_I32, offsetof(game_state, builder_scroll), 1, 0 },
-    { "dragging", BMF_FIELD_I32, offsetof(game_state, dragging), 1, 0 },
+    { "focus_id", BMF_FIELD_I32, offsetof(game_state, ui.focus_id), 1, 0 },
+    { "focus_arg", BMF_FIELD_I32, offsetof(game_state, ui.focus_arg), 1, 0 },
+    { "builder_scroll", BMF_FIELD_I32, offsetof(game_state, ui.scroll), 1, 0 },
+    { "dragging", BMF_FIELD_I32, offsetof(game_state, ui.dragging), 1, 0 },
     { "toast", BMF_FIELD_I32, offsetof(game_state, toast), 1, 0 },
     { "actions", BMF_FIELD_I32, offsetof(game_state, actions), 1, 0 },
     { "profile.runs_started", BMF_FIELD_I32, offsetof(game_state, profile.runs_started), 1, 0 },
@@ -299,6 +289,7 @@ static const bmf_field present_fields[] = {
 // Button bits in table order (BUTTON actions only).
 enum { BTN_UP = 0, BTN_DOWN, BTN_LEFT, BTN_RIGHT, BTN_CONFIRM, BTN_BACK, BTN_END_TURN, BTN_PAGE_UP, BTN_PAGE_DOWN, BTN_MENU, BTN_WHEEL_UP, BTN_WHEEL_DOWN };
 enum { AXIS_STICK = 0 };
+static const bmf_ui_nav_actions NAV_ACTIONS = { BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT, AXIS_STICK };
 
 static const bmf_action game_actions[] = {
     { "up", BMF_ACTION_BUTTON, { BMF_KEY_UP, BMF_KEY_W, BMF_PAD_DPAD_UP } },
@@ -500,18 +491,12 @@ static void run_begin_fight(bmf_ctx* cx, run_state* r) {
     run_start_player_turn(cx, r);
 }
 
-static void ui_set_focus(game_state* s, i32 id, i32 arg) {
-    s->focus_id = id;
-    s->focus_arg = arg;
-}
-
 static void game_go(game_state* s, i32 screen, i32 focus_id, i32 focus_arg) {
     s->screen = screen;
     s->overlay = OVERLAY_NONE;
     s->confirm_kind = CONFIRM_NONE;
-    s->press_active = 0;
-    s->dragging = 0;
-    ui_set_focus(s, focus_id, focus_arg);
+    bmf_ui_cancel_press(&s->ui);
+    bmf_ui_set_focus(&s->ui, focus_id, focus_arg);
 }
 
 static void run_start(bmf_ctx* cx, game_state* s, b32 daily) {
@@ -697,35 +682,14 @@ static void run_end_turn(bmf_ctx* cx, game_state* s) {
         return;
     }
     run_start_player_turn(cx, r);
-    ui_set_focus(s, W_HAND_CARD, 0);
+    bmf_ui_set_focus(&s->ui, W_HAND_CARD, 0);
 }
 
 // ---------------------------------------------------------------- layout (shared by tick, present and draw)
-typedef struct ui_widget {
-    bmf_rect rect;
-    i32 id, arg, flags;
-} ui_widget;
-
-typedef struct ui_layout {
-    i32 count;
-    ui_widget w[UI_MAX_WIDGETS];
-    b32 has_list;
-    bmf_rect list_view;       // the clipped, scrollable area (builder)
-    f32 list_content;         // height of the whole list
-} ui_layout;
-
-static void ui_add(ui_layout* L, f32 x, f32 y, f32 w, f32 h, i32 id, i32 arg, i32 flags) {
-    if (L->count >= UI_MAX_WIDGETS) return;
-    ui_widget* widget = &L->w[L->count++];
-    widget->rect = bmf_rect_make(x, y, w, h);
-    widget->id = id;
-    widget->arg = arg;
-    widget->flags = flags;
-}
-
 static f32 builder_row_height(const game_state* s) { return bmf_roundf(26.0f * text_scale(s)); }
 static const f32 BUILDER_LIST_X = 20.0f, BUILDER_LIST_Y = 54.0f, BUILDER_LIST_W = 336.0f, BUILDER_LIST_H = 244.0f;
 
+// The builder list's largest scroll from the state (also off the builder screen: a text size change).
 static i32 builder_max_scroll(const game_state* s) {
     f32 content = builder_row_height(s) * (f32)CARD_KIND_COUNT + 4.0f;
     f32 extra = content - BUILDER_LIST_H;
@@ -741,159 +705,88 @@ static bmf_rect hand_card_rect(i32 count, i32 index) {
     return bmf_rect_make(x0 + spacing * (f32)index, HAND_Y, HAND_CARD_W, HAND_CARD_H);
 }
 
-static void ui_build(const game_state* s, f32 scroll, ui_layout* L) {
-    L->count = 0;
-    L->has_list = 0;
-    L->list_view = bmf_rect_make(0, 0, 0, 0);
-    L->list_content = 0.0f;
+// The current screen's (or overlay's) widgets into `L` (begun over its array), the list at `scroll`.
+static void ui_build(const game_state* s, f32 scroll, bmf_ui_layout* L) {
+    bmf_ui_layout_begin(L, L->widgets, L->capacity);
     if (s->overlay == OVERLAY_PAUSE) {
         static const i32 ids[4] = { W_PAUSE_RESUME, W_PAUSE_SETTINGS, W_PAUSE_SAVE_QUIT, W_PAUSE_ABANDON };
-        for (i32 i = 0; i < 4; i++) ui_add(L, 220.0f, 118.0f + 42.0f * (f32)i, 200.0f, 34.0f, ids[i], 0, 0);
+        for (i32 i = 0; i < 4; i++) bmf_ui_add(L, bmf_rect_make(220.0f, 118.0f + 42.0f * (f32)i, 200.0f, 34.0f), ids[i], 0, 0);
         return;
     }
     if (s->overlay == OVERLAY_CONFIRM) {
-        ui_add(L, 172.0f, 222.0f, 136.0f, 34.0f, W_CONFIRM_YES, 0, 0);
-        ui_add(L, 332.0f, 222.0f, 136.0f, 34.0f, W_CONFIRM_NO, 0, 0);
+        bmf_ui_add(L, bmf_rect_make(172.0f, 222.0f, 136.0f, 34.0f), W_CONFIRM_YES, 0, 0);
+        bmf_ui_add(L, bmf_rect_make(332.0f, 222.0f, 136.0f, 34.0f), W_CONFIRM_NO, 0, 0);
         return;
     }
     switch (s->screen) {
     case SCREEN_TITLE: {
         static const i32 ids[5] = { W_TITLE_CONTINUE, W_TITLE_NEW, W_TITLE_DAILY, W_TITLE_DECK, W_TITLE_SETTINGS };
         for (i32 i = 0; i < 5; i++) {
-            i32 flags = 0;
-            if (ids[i] == W_TITLE_CONTINUE && !s->run.active) flags = WF_DISABLED;
-            if (ids[i] == W_TITLE_DAILY && s->utc_day == 0) flags = WF_DISABLED;
-            ui_add(L, 48.0f, 122.0f + 40.0f * (f32)i, 220.0f, 32.0f, ids[i], 0, flags);
+            u32 flags = 0;
+            if (ids[i] == W_TITLE_CONTINUE && !s->run.active) flags = BMF_UI_WIDGET_DISABLED;
+            if (ids[i] == W_TITLE_DAILY && s->utc_day == 0) flags = BMF_UI_WIDGET_DISABLED;
+            bmf_ui_add(L, bmf_rect_make(48.0f, 122.0f + 40.0f * (f32)i, 220.0f, 32.0f), ids[i], 0, flags);
         }
     } break;
     case SCREEN_BUILDER: {
         f32 row = builder_row_height(s);
-        L->has_list = 1;
-        L->list_view = bmf_rect_make(BUILDER_LIST_X, BUILDER_LIST_Y, BUILDER_LIST_W, BUILDER_LIST_H);
-        L->list_content = row * (f32)CARD_KIND_COUNT + 4.0f;
+        bmf_ui_set_list(L, W_BUILD_ROW, bmf_rect_make(BUILDER_LIST_X, BUILDER_LIST_Y, BUILDER_LIST_W, BUILDER_LIST_H), row, 2.0f, CARD_KIND_COUNT);
         for (i32 kind = 0; kind < CARD_KIND_COUNT; kind++) {
-            i32 flags = WF_ADJUST | WF_LIST | (card_unlocked(&s->profile, kind) ? 0 : WF_LOCKED);
-            ui_add(L, BUILDER_LIST_X + 4.0f, BUILDER_LIST_Y + 2.0f + row * (f32)kind - scroll, BUILDER_LIST_W - 20.0f, row - 4.0f, W_BUILD_ROW, kind, flags);
+            u32 flags = BMF_UI_WIDGET_ADJUST | (card_unlocked(&s->profile, kind) ? 0u : WF_LOCKED);
+            bmf_ui_add(L, bmf_rect_make(BUILDER_LIST_X + 4.0f, bmf_ui_list_row_top(L, kind, scroll), BUILDER_LIST_W - 20.0f, row - 4.0f), W_BUILD_ROW, kind, flags);
         }
-        ui_add(L, 20.0f, 310.0f, 130.0f, 34.0f, W_BUILD_DONE, 0, 0);
-        ui_add(L, 160.0f, 310.0f, 150.0f, 34.0f, W_BUILD_DEFAULT, 0, 0);
+        bmf_ui_add(L, bmf_rect_make(20.0f, 310.0f, 130.0f, 34.0f), W_BUILD_DONE, 0, 0);
+        bmf_ui_add(L, bmf_rect_make(160.0f, 310.0f, 150.0f, 34.0f), W_BUILD_DEFAULT, 0, 0);
     } break;
     case SCREEN_SETTINGS: {
         static const i32 ids[4] = { W_SET_SFX, W_SET_MUSIC, W_SET_TEXT, W_SET_PALETTE };
-        for (i32 i = 0; i < 4; i++) ui_add(L, 90.0f, 66.0f + 44.0f * (f32)i, 460.0f, 36.0f, ids[i], 0, WF_ADJUST);
-        ui_add(L, 90.0f, 300.0f, 200.0f, 34.0f, W_SET_RESET, 0, s->settings_return == SCREEN_BATTLE ? WF_DISABLED : 0);
-        ui_add(L, 350.0f, 300.0f, 200.0f, 34.0f, W_SET_BACK, 0, 0);
+        for (i32 i = 0; i < 4; i++) bmf_ui_add(L, bmf_rect_make(90.0f, 66.0f + 44.0f * (f32)i, 460.0f, 36.0f), ids[i], 0, BMF_UI_WIDGET_ADJUST);
+        bmf_ui_add(L, bmf_rect_make(90.0f, 300.0f, 200.0f, 34.0f), W_SET_RESET, 0, s->settings_return == SCREEN_BATTLE ? BMF_UI_WIDGET_DISABLED : 0);
+        bmf_ui_add(L, bmf_rect_make(350.0f, 300.0f, 200.0f, 34.0f), W_SET_BACK, 0, 0);
     } break;
     case SCREEN_BATTLE: {
-        ui_add(L, 600.0f, 4.0f, 34.0f, 24.0f, W_PAUSE, 0, 0);
-        ui_add(L, 250.0f, 32.0f, 140.0f, 152.0f, W_ENEMY, 0, 0);
-        ui_add(L, 518.0f, 194.0f, 110.0f, 36.0f, W_END_TURN, 0, 0);
-        for (i32 i = 0; i < s->run.hand_count; i++) {
-            bmf_rect r = hand_card_rect(s->run.hand_count, i);
-            ui_add(L, r.x, r.y, r.w, r.h, W_HAND_CARD, i, 0);
-        }
+        bmf_ui_add(L, bmf_rect_make(600.0f, 4.0f, 34.0f, 24.0f), W_PAUSE, 0, 0);
+        bmf_ui_add(L, bmf_rect_make(250.0f, 32.0f, 140.0f, 152.0f), W_ENEMY, 0, 0);
+        bmf_ui_add(L, bmf_rect_make(518.0f, 194.0f, 110.0f, 36.0f), W_END_TURN, 0, BMF_UI_WIDGET_DEFAULT);   // the focus once the hand is empty
+        for (i32 i = 0; i < s->run.hand_count; i++) bmf_ui_add(L, hand_card_rect(s->run.hand_count, i), W_HAND_CARD, i, 0);
     } break;
     case SCREEN_REWARD: {
-        for (i32 i = 0; i < REWARD_CHOICES; i++) ui_add(L, 105.0f + 150.0f * (f32)i, 60.0f, 130.0f, 182.0f, W_REWARD_CARD, i, 0);
-        ui_add(L, 230.0f, 262.0f, 180.0f, 34.0f, W_REWARD_SKIP, 0, 0);
+        for (i32 i = 0; i < REWARD_CHOICES; i++) bmf_ui_add(L, bmf_rect_make(105.0f + 150.0f * (f32)i, 60.0f, 130.0f, 182.0f), W_REWARD_CARD, i, 0);
+        bmf_ui_add(L, bmf_rect_make(230.0f, 262.0f, 180.0f, 34.0f), W_REWARD_SKIP, 0, 0);
     } break;
     case SCREEN_SUMMARY: {
-        ui_add(L, 250.0f, 300.0f, 140.0f, 34.0f, W_SUMMARY_CONTINUE, 0, 0);
+        bmf_ui_add(L, bmf_rect_make(250.0f, 300.0f, 140.0f, 34.0f), W_SUMMARY_CONTINUE, 0, 0);
     } break;
     default: break;
     }
 }
 
-static i32 ui_find(const ui_layout* L, i32 id, i32 arg) {
-    for (i32 i = 0; i < L->count; i++)
-        if (L->w[i].id == id && L->w[i].arg == arg) return i;
-    return -1;
-}
-
-// Keeps the focus on an existing, enabled widget: the same id with the nearest arg (a played
-// card's neighbour), else the first enabled widget.
-static void ui_fix_focus(game_state* s, const ui_layout* L) {
-    i32 index = ui_find(L, s->focus_id, s->focus_arg);
-    if (index >= 0 && !(L->w[index].flags & WF_DISABLED)) return;
-    i32 best = -1, best_distance = 1 << 30;
-    for (i32 i = 0; i < L->count; i++) {
-        if (L->w[i].id != s->focus_id || (L->w[i].flags & WF_DISABLED)) continue;
-        i32 distance = L->w[i].arg > s->focus_arg ? L->w[i].arg - s->focus_arg : s->focus_arg - L->w[i].arg;
-        if (distance < best_distance) { best = i; best_distance = distance; }
-    }
-    if (best < 0) {
-        // A battle with an empty hand focuses "end turn".
-        i32 end_turn = ui_find(L, W_END_TURN, 0);
-        if (end_turn >= 0) best = end_turn;
-    }
-    if (best < 0)
-        for (i32 i = 0; i < L->count; i++)
-            if (!(L->w[i].flags & WF_DISABLED)) { best = i; break; }
-    if (best >= 0) ui_set_focus(s, L->w[best].id, L->w[best].arg);
-}
-
-static void ui_refresh(game_state* s, ui_layout* L) {
-    ui_build(s, (f32)s->builder_scroll, L);
-    ui_fix_focus(s, L);
-}
-
-// The topmost enabled-or-not widget under `pos` (later widgets are on top); list rows only inside
-// the list view.
-static i32 ui_hit(const ui_layout* L, bmf_v2 pos) {
-    for (i32 i = L->count - 1; i >= 0; i--) {
-        if (!bmf_rect_contains(L->w[i].rect, pos)) continue;
-        if ((L->w[i].flags & WF_LIST) && !bmf_rect_contains(L->list_view, pos)) continue;
-        return i;
-    }
-    return -1;
-}
-
-// Spatial navigation: the nearest enabled widget in direction `dir` (distance along it plus twice
-// the sideways distance).
-static i32 ui_nav_target(const ui_layout* L, i32 from, i32 dir) {
-    bmf_v2 c = bmf_rect_center(L->w[from].rect);
-    i32 best = -1;
-    f32 best_score = BMF_F32_MAX;
-    for (i32 i = 0; i < L->count; i++) {
-        if (i == from || (L->w[i].flags & WF_DISABLED)) continue;
-        bmf_v2 d = bmf_v2_sub(bmf_rect_center(L->w[i].rect), c);
-        f32 along = dir == DIR_UP ? -d.y : dir == DIR_DOWN ? d.y : dir == DIR_LEFT ? -d.x : d.x;
-        f32 side = (dir == DIR_UP || dir == DIR_DOWN) ? bmf_fabsf(d.x) : bmf_fabsf(d.y);
-        if (along <= 1.0f) continue;
-        f32 score = along + side * 2.0f;
-        if (score < best_score) { best_score = score; best = i; }
-    }
-    return best;
-}
-
-// Scrolls the builder list so row `kind` is fully visible.
-static void builder_scroll_to(game_state* s, i32 kind) {
-    f32 row = builder_row_height(s);
-    i32 top = bmf_f32_to_i32(row * (f32)kind);
-    i32 bottom = bmf_f32_to_i32(row * (f32)(kind + 1) + 4.0f);
-    i32 view = bmf_f32_to_i32(BUILDER_LIST_H);
-    if (top < s->builder_scroll) s->builder_scroll = top;
-    if (bottom > s->builder_scroll + view) s->builder_scroll = bottom - view;
-    s->builder_scroll = bmf_clamp_i32(s->builder_scroll, 0, builder_max_scroll(s));
+static void ui_refresh(game_state* s, bmf_ui_layout* L) {
+    ui_build(s, (f32)s->ui.scroll, L);
+    bmf_ui_fix_focus(&s->ui, L);
 }
 
 // ---------------------------------------------------------------- UI actions
+// Destructive questions default to No. Over the pause menu only the focus moves (one saved focus).
 static void overlay_open_confirm(game_state* s, i32 kind) {
     s->confirm_return_overlay = s->overlay;
-    if (s->overlay == OVERLAY_NONE) {
-        s->focus_before_id = s->focus_id;
-        s->focus_before_arg = s->focus_arg;
-    }
+    if (s->overlay == OVERLAY_NONE) bmf_ui_overlay_open(&s->ui, W_CONFIRM_NO, 0);
+    else bmf_ui_set_focus(&s->ui, W_CONFIRM_NO, 0);
     s->overlay = OVERLAY_CONFIRM;
     s->confirm_kind = kind;
-    ui_set_focus(s, W_CONFIRM_NO, 0);   // destructive questions default to No
 }
 
 static void overlay_close_confirm(game_state* s) {
     s->overlay = s->confirm_return_overlay;
     s->confirm_kind = CONFIRM_NONE;
-    if (s->overlay == OVERLAY_PAUSE) ui_set_focus(s, W_PAUSE_RESUME, 0);
-    else ui_set_focus(s, s->focus_before_id, s->focus_before_arg);
+    if (s->overlay == OVERLAY_PAUSE) bmf_ui_set_focus(&s->ui, W_PAUSE_RESUME, 0);
+    else bmf_ui_overlay_close(&s->ui);
+}
+
+static void pause_open(bmf_ctx* cx, game_state* s) {
+    s->overlay = OVERLAY_PAUSE;
+    bmf_ui_overlay_open(&s->ui, W_PAUSE_RESUME, 0);
+    sfx(cx, SND_CONFIRM, 0.6f, 0.8f);
 }
 
 static void builder_change(bmf_ctx* cx, game_state* s, i32 kind, i32 delta) {
@@ -925,7 +818,7 @@ static void settings_adjust(bmf_ctx* cx, game_state* s, i32 id, i32 delta) {
     } else if (id == W_SET_TEXT) {
         p->text_size = bmf_clamp_i32(p->text_size + delta, 0, 2);
         sfx(cx, SND_MOVE, 0.7f, 1.0f);
-        s->builder_scroll = bmf_clamp_i32(s->builder_scroll, 0, builder_max_scroll(s));
+        s->ui.scroll = bmf_clamp_i32(s->ui.scroll, 0, builder_max_scroll(s));
     } else if (id == W_SET_PALETTE) {
         p->palette = bmf_clamp_i32(p->palette + delta, 0, 1);
         sfx(cx, SND_MOVE, 0.7f, 1.0f);
@@ -933,17 +826,15 @@ static void settings_adjust(bmf_ctx* cx, game_state* s, i32 id, i32 delta) {
 }
 
 // Sets a settings row from a pointer x (sliders and option chips). Geometry as drawn.
-static void settings_pointer(bmf_ctx* cx, game_state* s, const ui_widget* w, f32 x) {
+static void settings_pointer(bmf_ctx* cx, game_state* s, const bmf_ui_widget* w, f32 x) {
     f32 x0 = w->rect.x + 190.0f, x1 = w->rect.x + w->rect.w - 16.0f;
-    f32 t = bmf_saturatef((x - x0) / (x1 - x0));
     profile_state* p = &s->profile;
     if (w->id == W_SET_SFX || w->id == W_SET_MUSIC) {
-        i32 value = bmf_f32_to_i32(bmf_roundf(t * (f32)VOLUME_STEPS));
+        i32 value = bmf_ui_slider_value(x, x0, x1, 0, VOLUME_STEPS);
         i32 current = w->id == W_SET_SFX ? p->sfx_volume : p->music_volume;
         if (value != current) settings_adjust(cx, s, w->id, value - current);
     } else if (w->id == W_SET_TEXT || w->id == W_SET_PALETTE) {
-        i32 options = w->id == W_SET_TEXT ? 3 : 2;
-        i32 value = bmf_clamp_i32(bmf_f32_to_i32(t * (f32)options), 0, options - 1);
+        i32 value = bmf_ui_option_value(x, x0, x1, 0, w->id == W_SET_TEXT ? 2 : 1);
         i32 current = w->id == W_SET_TEXT ? p->text_size : p->palette;
         if (value != current) settings_adjust(cx, s, w->id, value - current);
     }
@@ -953,7 +844,7 @@ static void screen_leave_settings(bmf_ctx* cx, game_state* s) {
     game_save(cx, s);
     if (s->settings_return == SCREEN_BATTLE) {
         game_go(s, SCREEN_BATTLE, W_PAUSE_SETTINGS, 0);
-        s->overlay = OVERLAY_PAUSE;
+        s->overlay = OVERLAY_PAUSE;   // the saved focus is still the battle's
     } else {
         game_go(s, SCREEN_TITLE, W_TITLE_SETTINGS, 0);
     }
@@ -979,15 +870,15 @@ static void confirm_yes(bmf_ctx* cx, game_state* s) {
         s->run.active = 0;
         game_save(cx, s);
         toast(s, cx, TOAST_PROFILE_RESET);
-        ui_set_focus(s, W_SET_BACK, 0);
+        bmf_ui_set_focus(&s->ui, W_SET_BACK, 0);
         sfx(cx, SND_BACK, 0.8f, 0.8f);
     }
 }
 
 // Activates widget `w`. `from_pointer`: a click or tap at `pos`; `instant`: a mouse click or a tap
 // on the widget that already had the focus (a first tap on a card only focuses it).
-static void ui_activate(bmf_ctx* cx, game_state* s, const ui_widget* w, b32 from_pointer, bmf_v2 pos, b32 instant) {
-    if (w->flags & WF_DISABLED) {
+static void ui_activate(bmf_ctx* cx, game_state* s, const bmf_ui_widget* w, b32 from_pointer, bmf_v2 pos, b32 instant) {
+    if (w->flags & BMF_UI_WIDGET_DISABLED) {
         if (w->id == W_TITLE_DAILY) toast(s, cx, TOAST_NO_DAILY);
         sfx(cx, SND_DENIED, 0.6f, 1.0f);
         return;
@@ -1008,7 +899,7 @@ static void ui_activate(bmf_ctx* cx, game_state* s, const ui_widget* w, b32 from
         break;
     case W_TITLE_DECK:
         game_go(s, SCREEN_BUILDER, W_BUILD_ROW, 0);
-        s->builder_scroll = 0;
+        s->ui.scroll = 0;
         sfx(cx, SND_CONFIRM, 0.7f, 1.0f);
         break;
     case W_TITLE_SETTINGS:
@@ -1017,7 +908,7 @@ static void ui_activate(bmf_ctx* cx, game_state* s, const ui_widget* w, b32 from
         sfx(cx, SND_CONFIRM, 0.7f, 1.0f);
         break;
     case W_BUILD_ROW: {
-        ui_set_focus(s, w->id, w->arg);
+        bmf_ui_set_focus(&s->ui, w->id, w->arg);
         if (!from_pointer) { builder_change(cx, s, w->arg, 1); break; }
         // The row's - and + buttons (as drawn): the right end of the row.
         f32 plus_x = w->rect.x + w->rect.w - 30.0f, minus_x = w->rect.x + w->rect.w - 84.0f;
@@ -1035,7 +926,7 @@ static void ui_activate(bmf_ctx* cx, game_state* s, const ui_widget* w, b32 from
         sfx(cx, SND_CONFIRM, 0.7f, 0.8f);
         break;
     case W_SET_SFX: case W_SET_MUSIC: case W_SET_TEXT: case W_SET_PALETTE:
-        ui_set_focus(s, w->id, w->arg);
+        bmf_ui_set_focus(&s->ui, w->id, w->arg);
         if (from_pointer) settings_pointer(cx, s, w, pos.x);
         else if (w->id == W_SET_TEXT) settings_adjust(cx, s, w->id, s->profile.text_size == 2 ? -2 : 1);
         else if (w->id == W_SET_PALETTE) settings_adjust(cx, s, w->id, s->profile.palette == 1 ? -1 : 1);
@@ -1050,7 +941,7 @@ static void ui_activate(bmf_ctx* cx, game_state* s, const ui_widget* w, b32 from
         break;
     case W_HAND_CARD:
         if (from_pointer && !instant) {
-            ui_set_focus(s, w->id, w->arg);
+            bmf_ui_set_focus(&s->ui, w->id, w->arg);
             sfx(cx, SND_MOVE, 0.5f, 1.0f);
         } else {
             run_play_card(cx, s, w->arg);
@@ -1060,18 +951,14 @@ static void ui_activate(bmf_ctx* cx, game_state* s, const ui_widget* w, b32 from
         run_end_turn(cx, s);
         break;
     case W_ENEMY:
-        ui_set_focus(s, w->id, w->arg);
+        bmf_ui_set_focus(&s->ui, w->id, w->arg);
         break;
     case W_PAUSE:
-        s->focus_before_id = s->focus_id;
-        s->focus_before_arg = s->focus_arg;
-        s->overlay = OVERLAY_PAUSE;
-        ui_set_focus(s, W_PAUSE_RESUME, 0);
-        sfx(cx, SND_CONFIRM, 0.6f, 0.8f);
+        pause_open(cx, s);
         break;
     case W_PAUSE_RESUME:
         s->overlay = OVERLAY_NONE;
-        ui_set_focus(s, W_HAND_CARD, 0);
+        bmf_ui_set_focus(&s->ui, W_HAND_CARD, 0);
         sfx(cx, SND_BACK, 0.6f, 1.0f);
         break;
     case W_PAUSE_SETTINGS:
@@ -1094,7 +981,7 @@ static void ui_activate(bmf_ctx* cx, game_state* s, const ui_widget* w, b32 from
         break;
     case W_REWARD_CARD:
         if (from_pointer && !instant) {
-            ui_set_focus(s, w->id, w->arg);
+            bmf_ui_set_focus(&s->ui, w->id, w->arg);
             sfx(cx, SND_MOVE, 0.5f, 1.0f);
         } else {
             run_reward_taken(cx, s, w->arg);
@@ -1119,7 +1006,7 @@ static void ui_back(bmf_ctx* cx, game_state* s) {
     }
     if (s->overlay == OVERLAY_PAUSE) {
         s->overlay = OVERLAY_NONE;
-        ui_set_focus(s, s->focus_before_id, s->focus_before_arg);
+        bmf_ui_overlay_close(&s->ui);
         sfx(cx, SND_BACK, 0.6f, 1.0f);
         return;
     }
@@ -1130,13 +1017,7 @@ static void ui_back(bmf_ctx* cx, game_state* s) {
         sfx(cx, SND_BACK, 0.7f, 1.0f);
         break;
     case SCREEN_SETTINGS: screen_leave_settings(cx, s); break;
-    case SCREEN_BATTLE:
-        s->focus_before_id = s->focus_id;
-        s->focus_before_arg = s->focus_arg;
-        s->overlay = OVERLAY_PAUSE;
-        ui_set_focus(s, W_PAUSE_RESUME, 0);
-        sfx(cx, SND_CONFIRM, 0.6f, 0.8f);
-        break;
+    case SCREEN_BATTLE: pause_open(cx, s); break;
     case SCREEN_SUMMARY:
         game_go(s, SCREEN_TITLE, W_TITLE_NEW, 0);
         sfx(cx, SND_BACK, 0.7f, 1.0f);
@@ -1146,140 +1027,39 @@ static void ui_back(bmf_ctx* cx, game_state* s) {
 }
 
 // ---------------------------------------------------------------- input handling
-// The 640 x 360 canvas fitted (letterboxed) into a view of `view` logical pixels.
-static void canvas_fit(bmf_v2 view, f32* scale, bmf_v2* offset) {
-    if (view.x <= 0.0f || view.y <= 0.0f) {
-        *scale = 1.0f;
-        *offset = bmf_v2_make(0.0f, 0.0f);
-        return;
-    }
-    *scale = bmf_fminf(view.x / CANVAS_W, view.y / CANVAS_H);
-    *offset = bmf_v2_make((view.x - CANVAS_W * *scale) * 0.5f, (view.y - CANVAS_H * *scale) * 0.5f);
-}
+static const bmf_v2 CANVAS_SIZE = { 640.0f, 360.0f };
 
-static void ui_pointer(bmf_ctx* cx, game_state* s, const bmf_input* in, ui_layout* L) {
-    f32 scale;
-    bmf_v2 offset;
-    canvas_fit(bmf_v2_make((f32)in->view_width, (f32)in->view_height), &scale, &offset);
-    // The pointer of the current press, else the first that went down this tick.
-    i32 slot = -1;
-    if (s->press_active) {
-        for (i32 i = 0; i < BMF_INPUT_MAX_POINTERS; i++)
-            if (in->pointer[i].id == s->press_pointer) slot = i;
-        if (slot < 0) { s->press_active = 0; s->dragging = 0; }   // the contact is gone
+// Pointers: hover-to-focus, taps (activate), slider drags, a card dragged above the play line.
+static void ui_pointer(bmf_ctx* cx, game_state* s, const bmf_input* in, bmf_ui_layout* L) {
+    bmf_ui_canvas canvas = bmf_ui_canvas_fit(CANVAS_SIZE, bmf_v2_make((f32)in->view_width, (f32)in->view_height));
+    bmf_ui_pointer_event event = bmf_ui_pointer(&s->ui, L, in, canvas);
+    if (event.kind == BMF_UI_POINTER_HOVER) sfx(cx, SND_MOVE, 0.25f, 1.2f);
+    if (event.kind == BMF_UI_POINTER_DRAG && (s->ui.press_id == W_SET_SFX || s->ui.press_id == W_SET_MUSIC)) {
+        i32 index = bmf_ui_find(L, s->ui.press_id, 0);
+        if (index >= 0) settings_pointer(cx, s, &L->widgets[index], event.position.x);
     }
-    if (slot < 0)
-        for (i32 i = 0; i < BMF_INPUT_MAX_POINTERS && slot < 0; i++)
-            if (in->pointer[i].id != 0 && in->pointer[i].pressed) slot = i;
-    if (slot < 0) {
-        // Mouse hover (id 1, no button): moving onto a widget focuses it.
-        const bmf_pointer* mouse = &in->pointer[0];
-        if (mouse->id != 1) return;
-        bmf_v2 pos = bmf_v2_div(bmf_v2_sub(mouse->screen, offset), scale);
-        if (bmf_v2_equal(pos, s->mouse_last)) return;
-        s->mouse_last = pos;
-        i32 hit = ui_hit(L, pos);
-        if (hit < 0 || (L->w[hit].flags & WF_DISABLED)) return;
-        if (L->w[hit].id == s->focus_id && L->w[hit].arg == s->focus_arg) return;
-        ui_set_focus(s, L->w[hit].id, L->w[hit].arg);
-        sfx(cx, SND_MOVE, 0.25f, 1.2f);
-        return;
-    }
-    const bmf_pointer* p = &in->pointer[slot];
-    bmf_v2 pos = bmf_v2_div(bmf_v2_sub(p->screen, offset), scale);
-    if (p->id == 1) s->mouse_last = pos;
-    if (p->pressed && !s->press_active) {
-        i32 hit = ui_hit(L, pos);
-        s->press_active = 1;
-        s->press_pointer = p->id;
-        s->press_pos = pos;
-        s->drag_pos = pos;
-        s->dragging = 0;
-        s->press_widget = hit >= 0 ? L->w[hit].id : W_NONE;
-        s->press_arg = hit >= 0 ? L->w[hit].arg : 0;
-        s->press_was_focused = hit >= 0 && L->w[hit].id == s->focus_id && L->w[hit].arg == s->focus_arg;
-        s->press_in_list = L->has_list && bmf_rect_contains(L->list_view, pos);
-        s->press_scroll = s->builder_scroll;
-    }
-    if (!s->press_active) return;
-    if (p->down) {
-        s->drag_pos = pos;
-        if (!s->dragging && bmf_v2_distance(pos, s->press_pos) > DRAG_THRESHOLD) s->dragging = 1;
-        if (s->dragging && s->press_in_list) {
-            i32 delta = bmf_f32_to_i32(bmf_roundf(pos.y - s->press_pos.y));
-            s->builder_scroll = bmf_clamp_i32(s->press_scroll - delta, 0, builder_max_scroll(s));
-        }
-        if (s->dragging && (s->press_widget == W_SET_SFX || s->press_widget == W_SET_MUSIC)) {
-            i32 index = ui_find(L, s->press_widget, 0);
-            if (index >= 0) settings_pointer(cx, s, &L->w[index], pos.x);
+    if (event.kind == BMF_UI_POINTER_TAP) {
+        bmf_ui_widget w = L->widgets[event.index];
+        ui_activate(cx, s, &w, 1, event.position, event.instant);
+    } else if (event.kind == BMF_UI_POINTER_DRAG_END && s->ui.press_id == W_HAND_CARD && s->screen == SCREEN_BATTLE && s->overlay == OVERLAY_NONE) {
+        if (event.position.y < PLAY_LINE_Y) {
+            bmf_ui_set_focus(&s->ui, W_HAND_CARD, s->ui.press_arg);
+            run_play_card(cx, s, s->ui.press_arg);
         }
     }
-    if (p->released) {
-        b32 was_drag = s->dragging;
-        s->press_active = 0;
-        s->dragging = 0;
-        if (!was_drag) {
-            i32 hit = ui_hit(L, pos);
-            if (hit >= 0 && L->w[hit].id == s->press_widget && L->w[hit].arg == s->press_arg) {
-                ui_widget w = L->w[hit];
-                ui_activate(cx, s, &w, 1, pos, p->id == 1 || s->press_was_focused);
-            }
-        } else if (s->press_widget == W_HAND_CARD && s->screen == SCREEN_BATTLE && s->overlay == OVERLAY_NONE) {
-            if (pos.y < PLAY_LINE_Y) {
-                ui_set_focus(s, W_HAND_CARD, s->press_arg);
-                run_play_card(cx, s, s->press_arg);
-            }
-        }
-        ui_refresh(s, L);
-    }
+    if (event.kind == BMF_UI_POINTER_TAP || event.kind == BMF_UI_POINTER_DRAG_END || event.kind == BMF_UI_POINTER_RELEASE) ui_refresh(s, L);
 }
 
-// The navigation direction of this tick: a new press, or a held one repeating.
-static i32 nav_read(bmf_ctx* cx, game_state* s, const bmf_input* in) {
-    i32 dir = DIR_NONE;
-    if (bmf_input_down(in, BTN_UP)) dir = DIR_UP;
-    else if (bmf_input_down(in, BTN_DOWN)) dir = DIR_DOWN;
-    else if (bmf_input_down(in, BTN_LEFT)) dir = DIR_LEFT;
-    else if (bmf_input_down(in, BTN_RIGHT)) dir = DIR_RIGHT;
-    bmf_v2 stick = in->axis[AXIS_STICK];
-    if (dir == DIR_NONE && bmf_v2_length_sq(stick) > 0.25f) {
-        if (bmf_fabsf(stick.x) > bmf_fabsf(stick.y)) dir = stick.x > 0.0f ? DIR_RIGHT : DIR_LEFT;
-        else dir = stick.y > 0.0f ? DIR_UP : DIR_DOWN;   // axes are +y up
+// Arrows, d-pad and stick: move the focus, or step a deck count or a setting.
+static void ui_navigate(bmf_ctx* cx, game_state* s, bmf_ui_layout* L, bmf_ui_direction dir) {
+    bmf_ui_nav nav = bmf_ui_navigate(&s->ui, L, dir);
+    if (nav.kind == BMF_UI_NAV_ADJUST) {
+        const bmf_ui_widget* w = &L->widgets[nav.index];
+        if (w->id == W_BUILD_ROW) builder_change(cx, s, w->arg, nav.step);
+        else settings_adjust(cx, s, w->id, nav.step);
+    } else if (nav.kind == BMF_UI_NAV_MOVED) {
+        sfx(cx, SND_MOVE, 0.4f, 1.0f);
     }
-    if (dir == DIR_NONE) {
-        s->nav_dir = DIR_NONE;
-        s->nav_hold_ticks = 0;
-        return DIR_NONE;
-    }
-    b32 fresh = dir != s->nav_dir;
-    if (bmf_input_pressed(in, BTN_UP) || bmf_input_pressed(in, BTN_DOWN) || bmf_input_pressed(in, BTN_LEFT) || bmf_input_pressed(in, BTN_RIGHT)) fresh = 1;
-    if (fresh) {
-        s->nav_dir = dir;
-        s->nav_hold_ticks = 0;
-        return dir;
-    }
-    s->nav_hold_ticks++;
-    i32 delay = bmf_f32_to_i32(NAV_REPEAT_DELAY * (f32)cx->tick_rate);
-    i32 period = bmf_max_i32(1, bmf_f32_to_i32(NAV_REPEAT_PERIOD * (f32)cx->tick_rate));
-    if (s->nav_hold_ticks >= delay && (s->nav_hold_ticks - delay) % period == 0) return dir;
-    return DIR_NONE;
-}
-
-static void ui_navigate(bmf_ctx* cx, game_state* s, ui_layout* L, i32 dir) {
-    i32 from = ui_find(L, s->focus_id, s->focus_arg);
-    if (from < 0) return;
-    const ui_widget* w = &L->w[from];
-    if ((w->flags & WF_ADJUST) && (dir == DIR_LEFT || dir == DIR_RIGHT)) {
-        i32 delta = dir == DIR_RIGHT ? 1 : -1;
-        if (w->id == W_BUILD_ROW) builder_change(cx, s, w->arg, delta);
-        else settings_adjust(cx, s, w->id, delta);
-        return;
-    }
-    i32 to = ui_nav_target(L, from, dir);
-    if (to < 0) return;
-    ui_set_focus(s, L->w[to].id, L->w[to].arg);
-    if (L->w[to].id == W_BUILD_ROW) builder_scroll_to(s, L->w[to].arg);
-    sfx(cx, SND_MOVE, 0.4f, 1.0f);
 }
 
 // ---------------------------------------------------------------- init and tick
@@ -1390,20 +1170,22 @@ static const f32 MUSIC_PITCH[16] = { 1.0f, 1.5f, 1.2f, 1.5f, 0.89f, 1.33f, 1.2f,
 
 static void game_tick(bmf_ctx* cx, void* state, const bmf_input* in) {
     game_state* s = (game_state*)state;
-    ui_layout L;
+    bmf_ui_widget widgets[UI_MAX_WIDGETS];
+    bmf_ui_layout L;
+    bmf_ui_layout_begin(&L, widgets, UI_MAX_WIDGETS);
     ui_refresh(s, &L);
     ui_pointer(cx, s, in, &L);
     ui_refresh(s, &L);
 
-    i32 dir = nav_read(cx, s, in);
-    if (dir != DIR_NONE && !s->press_active) {
+    bmf_ui_direction dir = bmf_ui_nav_read(&s->ui, in, &NAV_ACTIONS, cx->tick_rate);
+    if (dir != BMF_UI_DIRECTION_NONE && !s->ui.press_active) {
         ui_navigate(cx, s, &L, dir);
         ui_refresh(s, &L);
     }
     if (bmf_input_pressed(in, BTN_CONFIRM)) {
-        i32 index = ui_find(&L, s->focus_id, s->focus_arg);
+        i32 index = bmf_ui_find(&L, s->ui.focus_id, s->ui.focus_arg);
         if (index >= 0) {
-            ui_widget w = L.w[index];
+            bmf_ui_widget w = L.widgets[index];
             ui_activate(cx, s, &w, 0, bmf_v2_make(0.0f, 0.0f), 1);
         }
         ui_refresh(s, &L);
@@ -1414,8 +1196,8 @@ static void game_tick(bmf_ctx* cx, void* state, const bmf_input* in) {
     }
     if (bmf_input_pressed(in, BTN_MENU) && s->screen == SCREEN_BATTLE) {
         if (s->overlay == OVERLAY_NONE) {
-            ui_widget pause = { .id = W_PAUSE };
-            ui_activate(cx, s, &pause, 0, bmf_v2_make(0.0f, 0.0f), 1);
+            s->actions++;
+            pause_open(cx, s);
         } else if (s->overlay == OVERLAY_PAUSE) {
             ui_back(cx, s);
         }
@@ -1427,22 +1209,13 @@ static void game_tick(bmf_ctx* cx, void* state, const bmf_input* in) {
         ui_refresh(s, &L);
     }
     if (s->screen == SCREEN_BUILDER && s->overlay == OVERLAY_NONE && (bmf_input_pressed(in, BTN_PAGE_UP) || bmf_input_pressed(in, BTN_PAGE_DOWN))) {
-        // A page: as many rows as the view shows, moving the focus with the scroll.
-        i32 rows = bmf_max_i32(1, bmf_f32_to_i32(BUILDER_LIST_H / builder_row_height(s)) - 1);
-        i32 delta = bmf_input_pressed(in, BTN_PAGE_DOWN) ? rows : -rows;
-        i32 kind = s->focus_id == W_BUILD_ROW ? s->focus_arg : 0;
-        kind = bmf_clamp_i32(kind + delta, 0, CARD_KIND_COUNT - 1);
-        ui_set_focus(s, W_BUILD_ROW, kind);
-        s->builder_scroll = bmf_clamp_i32(s->builder_scroll + bmf_f32_to_i32(builder_row_height(s) * (f32)delta), 0, builder_max_scroll(s));
-        builder_scroll_to(s, kind);
+        // A page moves the focus and the view (from the first row when no row has the focus).
+        i32 from = s->ui.focus_id == W_BUILD_ROW ? s->ui.focus_arg : 0;
+        bmf_ui_scroll_page(&s->ui, &L, from, bmf_input_pressed(in, BTN_PAGE_DOWN) ? 1 : -1);
         sfx(cx, SND_MOVE, 0.4f, 0.9f);
     }
-    if (s->screen == SCREEN_BUILDER && s->overlay == OVERLAY_NONE && (bmf_input_pressed(in, BTN_WHEEL_UP) || bmf_input_pressed(in, BTN_WHEEL_DOWN))) {
-        // The mouse wheel scrolls the list three rows per notch; the focus stays where it is.
-        i32 step = bmf_f32_to_i32(builder_row_height(s) * 3.0f);
-        i32 delta = bmf_input_pressed(in, BTN_WHEEL_DOWN) ? step : -step;
-        s->builder_scroll = bmf_clamp_i32(s->builder_scroll + delta, 0, builder_max_scroll(s));
-    }
+    if (s->screen == SCREEN_BUILDER && s->overlay == OVERLAY_NONE && (bmf_input_pressed(in, BTN_WHEEL_UP) || bmf_input_pressed(in, BTN_WHEEL_DOWN)))
+        bmf_ui_scroll_wheel(&s->ui, &L, bmf_input_pressed(in, BTN_WHEEL_DOWN) ? 1 : -1);   // three rows a notch; the focus stays
     if (s->toast_ticks > 0 && --s->toast_ticks == 0) s->toast = TOAST_NONE;
 
     // Bus volumes from the settings (cheap; also right after a load or a replay seek).
@@ -1486,25 +1259,19 @@ static void game_present(bmf_ctx* cx, const void* state, void* present, const bm
     b32 changed = !p->initialized || s->screen != p->last_screen || s->overlay != p->last_overlay;
     if (changed) p->screen_age = 0.0f; else p->screen_age += dt;
 
-    ui_layout L;
-    p->scroll = changed ? (f32)s->builder_scroll : bmf_lerpf(p->scroll, (f32)s->builder_scroll, fast);
-    if (bmf_fabsf(p->scroll - (f32)s->builder_scroll) < 0.05f) p->scroll = (f32)s->builder_scroll;
+    bmf_ui_widget widgets[UI_MAX_WIDGETS];
+    bmf_ui_layout L;
+    bmf_ui_layout_begin(&L, widgets, UI_MAX_WIDGETS);
+    p->scroll = bmf_ui_present_scroll(p->scroll, s->ui.scroll, changed, dt);
     ui_build(s, p->scroll, &L);
-    i32 focus = ui_find(&L, s->focus_id, s->focus_arg);
+    i32 focus = bmf_ui_find(&L, s->ui.focus_id, s->ui.focus_arg);
     if (focus >= 0) {
-        bmf_rect target = L.w[focus].rect;
-        if (s->screen == SCREEN_BATTLE && s->overlay == OVERLAY_NONE && s->focus_id == W_HAND_CARD) target.y -= 16.0f;
-        if (changed || p->focus_rect.w <= 0.0f) {
-            p->focus_rect = target;
-        } else {
-            p->focus_rect.x = bmf_lerpf(p->focus_rect.x, target.x, fast);
-            p->focus_rect.y = bmf_lerpf(p->focus_rect.y, target.y, fast);
-            p->focus_rect.w = bmf_lerpf(p->focus_rect.w, target.w, fast);
-            p->focus_rect.h = bmf_lerpf(p->focus_rect.h, target.h, fast);
-        }
+        bmf_rect target = L.widgets[focus].rect;
+        if (s->screen == SCREEN_BATTLE && s->overlay == OVERLAY_NONE && s->ui.focus_id == W_HAND_CARD) target.y -= 16.0f;
+        p->focus_rect = bmf_ui_present_rect(p->focus_rect, target, changed, dt);
     }
     for (i32 i = 0; i < HAND_MAX; i++) {
-        b32 lifted = s->screen == SCREEN_BATTLE && s->focus_id == W_HAND_CARD && s->focus_arg == i && s->overlay == OVERLAY_NONE;
+        b32 lifted = s->screen == SCREEN_BATTLE && s->ui.focus_id == W_HAND_CARD && s->ui.focus_arg == i && s->overlay == OVERLAY_NONE;
         p->hand_lift[i] = bmf_lerpf(p->hand_lift[i], lifted ? 1.0f : 0.0f, fast);
     }
 
@@ -1610,12 +1377,6 @@ static void textf(i32 layer, f32 x, f32 y, f32 size, bmf_color color, i32 align,
     __builtin_va_end(args);
     if (length > (i32)sizeof buffer - 1) length = (i32)sizeof buffer - 1;
     text_at(layer, x, y, size, color, align, bmf_str_make(buffer, length));
-}
-
-// A font size no larger than `size` at which `text` fits in `width`.
-static f32 text_fit(f32 size, f32 width, bmf_str text) {
-    f32 w = bmf_text_measure(size, text).x;
-    return w > width && w > 0.0f ? size * width / w : size;
 }
 
 // Greedy word wrap into lines no wider than `width` (a word longer than a line gets its own line).
@@ -1748,7 +1509,7 @@ static void draw_card(i32 layer, const game_state* s, bmf_v2 c, f32 w, f32 h, i3
     f32 band_h = big ? 24.0f : 18.0f;
     bmf_draw_rect_rounded(layer, bmf_v2_make(c.x, top + 4.0f + band_h * 0.5f), bmf_v2_make(w - 8.0f, band_h), 0.0f, 4.0f, color_alpha(band, 0.55f));
     bmf_str name = str_c(d->name);
-    f32 name_size = text_fit((big ? 13.0f : 9.5f) * ts, w - (big ? 44.0f : 30.0f), name);
+    f32 name_size = bmf_ui_text_fit((big ? 13.0f : 9.5f) * ts, w - (big ? 44.0f : 30.0f), name);
     text_at(layer, c.x + (big ? 8.0f : 7.0f), top + 4.0f + band_h * 0.5f, name_size, dim ? COL_DIM : COL_TEXT, BMF_TEXT_ALIGN_CENTER | BMF_TEXT_ALIGN_MIDDLE, name);
     // Cost orb.
     f32 orb_r = big ? 12.0f : 9.0f;
@@ -1767,7 +1528,7 @@ static void draw_card(i32 layer, const game_state* s, bmf_v2 c, f32 w, f32 h, i3
         text_wrapped(layer, c.x, art_y + art_r + 20.0f, w - 16.0f, 10.5f * ts, dim ? COL_DIM : COL_TEXT, BMF_TEXT_ALIGN_CENTER, str_c(d->text));
     } else {
         bmf_str line = str_c(d->short_text);
-        text_at(layer, c.x, top + h - 20.0f, text_fit(10.0f * ts, w - 10.0f, line), dim ? COL_DIM : COL_TEXT, BMF_TEXT_ALIGN_CENTER | BMF_TEXT_ALIGN_MIDDLE, line);
+        text_at(layer, c.x, top + h - 20.0f, bmf_ui_text_fit(10.0f * ts, w - 10.0f, line), dim ? COL_DIM : COL_TEXT, BMF_TEXT_ALIGN_CENTER | BMF_TEXT_ALIGN_MIDDLE, line);
     }
 }
 
@@ -1778,7 +1539,7 @@ static void draw_button(i32 layer, const game_state* s, bmf_rect r, const char* 
     draw_rect_tl(layer, bmf_rect_make(r.x + 1.5f, r.y + 1.5f, r.w - 3.0f, r.h - 3.0f), 5.0f, fill);
     bmf_str text = str_c(label);
     bmf_v2 c = bmf_rect_center(r);
-    text_at(layer, c.x, c.y, text_fit(13.0f * ts, r.w - 14.0f, text), enabled ? COL_TEXT : 0x5A6272FF, BMF_TEXT_ALIGN_CENTER | BMF_TEXT_ALIGN_MIDDLE, text);
+    text_at(layer, c.x, c.y, bmf_ui_text_fit(13.0f * ts, r.w - 14.0f, text), enabled ? COL_TEXT : 0x5A6272FF, BMF_TEXT_ALIGN_CENTER | BMF_TEXT_ALIGN_MIDDLE, text);
 }
 
 static void draw_bar(i32 layer, bmf_rect r, f32 fraction, bmf_color color) {
@@ -1786,8 +1547,6 @@ static void draw_bar(i32 layer, bmf_rect r, f32 fraction, bmf_color color) {
     f32 w = (r.w - 4.0f) * bmf_saturatef(fraction);
     if (w > 0.5f) draw_rect_tl(layer, bmf_rect_make(r.x + 2.0f, r.y + 2.0f, w, r.h - 4.0f), (r.h - 4.0f) * 0.5f, color);
 }
-
-static b32 widget_focused(const game_state* s, const ui_widget* w) { return w->id == s->focus_id && w->arg == s->focus_arg; }
 
 // The focus cursor: a ring around the animated focus rectangle.
 static void draw_focus(i32 layer, const present_state* p) {
@@ -1843,7 +1602,7 @@ static void draw_header(const game_state* s, const char* title, const char* hint
     if (hint) text_at(LAYER_UI, 620.0f, 22.0f, 9.0f * ts, COL_DIM, BMF_TEXT_ALIGN_RIGHT, str_c(hint));
 }
 
-static void draw_title(const game_state* s, const ui_layout* L, const present_state* p) {
+static void draw_title(const game_state* s, const bmf_ui_layout* L, const present_state* p) {
     f32 ts = text_scale(s);
     const palette* pal = &PALETTES[s->profile.palette];
     // A slow ember glow behind the title.
@@ -1859,8 +1618,8 @@ static void draw_title(const game_state* s, const ui_layout* L, const present_st
     text_at(LAYER_UI, 48.0f, 30.0f, 44.0f, pal->energy, BMF_TEXT_ALIGN_LEFT, str_c("EMBERDECK"));
     text_at(LAYER_UI, 50.0f, 84.0f, 11.0f * ts, COL_DIM, BMF_TEXT_ALIGN_LEFT, str_c("Build a deck. Survive three fights. Keep the ember."));
     for (i32 i = 0; i < L->count; i++) {
-        const ui_widget* w = &L->w[i];
-        draw_button(LAYER_UI, s, w->rect, widget_label(s, w->id), widget_focused(s, w), !(w->flags & WF_DISABLED));
+        const bmf_ui_widget* w = &L->widgets[i];
+        draw_button(LAYER_UI, s, w->rect, widget_label(s, w->id), bmf_ui_focused(&s->ui, w), !(w->flags & BMF_UI_WIDGET_DISABLED));
     }
     // Profile panel.
     bmf_rect panel = bmf_rect_make(320.0f, 122.0f, 296.0f, 192.0f);
@@ -1883,10 +1642,10 @@ static void draw_title(const game_state* s, const ui_layout* L, const present_st
         textf(LAYER_UI, x, y, 11.0f * ts, pal->energy, BMF_TEXT_ALIGN_LEFT, "Saved run: fight %i/%i, HP %i/%i", s->run.fight_index + 1, s->run.fight_count, s->run.player_hp, s->run.player_max_hp);
     }
     // The focused item's hint (a tooltip line).
-    text_at(LAYER_UI, 48.0f, 330.0f, 10.5f * ts, COL_DIM, BMF_TEXT_ALIGN_LEFT, str_c(title_hint(s, s->focus_id)));
+    text_at(LAYER_UI, 48.0f, 330.0f, 10.5f * ts, COL_DIM, BMF_TEXT_ALIGN_LEFT, str_c(title_hint(s, s->ui.focus_id)));
 }
 
-static void draw_builder(const game_state* s, const ui_layout* L, const present_state* p) {
+static void draw_builder(const game_state* s, const bmf_ui_layout* L, const present_state* p) {
     f32 ts = text_scale(s);
     const palette* pal = &PALETTES[s->profile.palette];
     const profile_state* pr = &s->profile;
@@ -1898,13 +1657,13 @@ static void draw_builder(const game_state* s, const ui_layout* L, const present_
     draw_panel(LAYER_BG, bmf_rect_make(view.x - 2.0f, view.y - 2.0f, view.w + 4.0f, view.h + 4.0f), COL_PANEL, COL_PANEL_EDGE);
     bmf_draw_set_clip(LAYER_LIST, view);
     for (i32 i = 0; i < L->count; i++) {
-        const ui_widget* w = &L->w[i];
+        const bmf_ui_widget* w = &L->widgets[i];
         if (w->id != W_BUILD_ROW) continue;
         bmf_rect r = w->rect;
         if (r.y + r.h < view.y || r.y > view.y + view.h) continue;   // outside the view: nothing to draw
         b32 locked = (w->flags & WF_LOCKED) != 0;
         const card_def* d = &CARDS[w->arg];
-        b32 focused = widget_focused(s, w);
+        b32 focused = bmf_ui_focused(&s->ui, w);
         draw_rect_tl(LAYER_LIST, r, 5.0f, focused ? COL_BUTTON_HOT : (w->arg % 2 ? 0x222837FF : 0x252B3BFF));
         f32 cy = r.y + r.h * 0.5f;
         bmf_draw_circle(LAYER_LIST, bmf_v2_make(r.x + 12.0f, cy), 8.0f, locked ? 0x50555FFF : pal->energy);
@@ -1927,22 +1686,20 @@ static void draw_builder(const game_state* s, const ui_layout* L, const present_
     }
     bmf_draw_clear_clip(LAYER_LIST);
     // Scroll bar.
-    f32 max_scroll = (f32)builder_max_scroll(s);
-    if (max_scroll > 0.0f) {
+    bmf_v2 thumb = bmf_ui_scroll_thumb(L, p->scroll, 24.0f);   // (top, length)
+    if (thumb.y > 0.0f) {
         f32 track_x = view.x + view.w - 9.0f;
-        f32 thumb_h = bmf_fmaxf(24.0f, view.h * view.h / L->list_content);
-        f32 thumb_y = view.y + (view.h - thumb_h) * bmf_saturatef(p->scroll / max_scroll);
         draw_rect_tl(LAYER_UI, bmf_rect_make(track_x, view.y + 2.0f, 5.0f, view.h - 4.0f), 2.5f, 0x161A22FF);
-        draw_rect_tl(LAYER_UI, bmf_rect_make(track_x, thumb_y, 5.0f, thumb_h), 2.5f, COL_DIM);
+        draw_rect_tl(LAYER_UI, bmf_rect_make(track_x, thumb.x, 5.0f, thumb.y), 2.5f, COL_DIM);
     }
     for (i32 i = 0; i < L->count; i++) {
-        const ui_widget* w = &L->w[i];
-        if (w->id == W_BUILD_DONE || w->id == W_BUILD_DEFAULT) draw_button(LAYER_UI, s, w->rect, widget_label(s, w->id), widget_focused(s, w), 1);
+        const bmf_ui_widget* w = &L->widgets[i];
+        if (w->id == W_BUILD_DONE || w->id == W_BUILD_DEFAULT) draw_button(LAYER_UI, s, w->rect, widget_label(s, w->id), bmf_ui_focused(&s->ui, w), 1);
     }
     // Detail panel of the focused card.
     bmf_rect panel = bmf_rect_make(372.0f, 52.0f, 250.0f, 292.0f);
     draw_panel(LAYER_UI, panel, COL_PANEL, COL_PANEL_EDGE);
-    i32 kind = s->focus_id == W_BUILD_ROW ? s->focus_arg : -1;
+    i32 kind = s->ui.focus_id == W_BUILD_ROW ? s->ui.focus_arg : -1;
     if (kind < 0) {
         text_wrapped(LAYER_UI, panel.x + panel.w * 0.5f, panel.y + 120.0f, panel.w - 30.0f, 11.0f * ts, COL_DIM, BMF_TEXT_ALIGN_CENTER, str_c("Pick a card in the list to see it here."));
         return;
@@ -1965,7 +1722,7 @@ static void draw_builder(const game_state* s, const ui_layout* L, const present_
     text_wrapped(LAYER_UI, panel.x + panel.w * 0.5f, y, panel.w - 24.0f, 9.5f * ts, COL_DIM, BMF_TEXT_ALIGN_CENTER, str_c(glossary));
 }
 
-static void draw_settings(const game_state* s, const ui_layout* L) {
+static void draw_settings(const game_state* s, const bmf_ui_layout* L) {
     f32 ts = text_scale(s);
     const palette* pal = &PALETTES[s->profile.palette];
     const profile_state* pr = &s->profile;
@@ -1973,10 +1730,10 @@ static void draw_settings(const game_state* s, const ui_layout* L) {
     static const char* const text_names[3] = { "Small", "Normal", "Large" };
     static const char* const palette_names[2] = { "Standard", "Colour-blind" };
     for (i32 i = 0; i < L->count; i++) {
-        const ui_widget* w = &L->w[i];
-        b32 focused = widget_focused(s, w);
+        const bmf_ui_widget* w = &L->widgets[i];
+        b32 focused = bmf_ui_focused(&s->ui, w);
         if (w->id == W_SET_RESET || w->id == W_SET_BACK) {
-            draw_button(LAYER_UI, s, w->rect, widget_label(s, w->id), focused, !(w->flags & WF_DISABLED));
+            draw_button(LAYER_UI, s, w->rect, widget_label(s, w->id), focused, !(w->flags & BMF_UI_WIDGET_DISABLED));
             continue;
         }
         bmf_rect r = w->rect;
@@ -1999,7 +1756,7 @@ static void draw_settings(const game_state* s, const ui_layout* L) {
                 bmf_rect chip = bmf_rect_make(x0 + chip_w * (f32)o + 2.0f, cy - 12.0f, chip_w - 4.0f, 24.0f);
                 draw_rect_tl(LAYER_UI, chip, 5.0f, o == value ? (focused ? COL_FOCUS : pal->block) : COL_BUTTON);
                 const char* name = w->id == W_SET_TEXT ? text_names[o] : palette_names[o];
-                text_at(LAYER_UI, chip.x + chip.w * 0.5f, cy, text_fit(11.0f * ts, chip.w - 8.0f, str_c(name)), o == value ? COL_DARK : COL_TEXT,
+                text_at(LAYER_UI, chip.x + chip.w * 0.5f, cy, bmf_ui_text_fit(11.0f * ts, chip.w - 8.0f, str_c(name)), o == value ? COL_DARK : COL_TEXT,
                         BMF_TEXT_ALIGN_CENTER | BMF_TEXT_ALIGN_MIDDLE, str_c(name));
             }
         }
@@ -2071,7 +1828,7 @@ static void draw_statuses(i32 layer, const game_state* s, f32 x, f32 y, i32 stre
     }
 }
 
-static void draw_battle(const game_state* s, const ui_layout* L, const present_state* p) {
+static void draw_battle(const game_state* s, const bmf_ui_layout* L, const present_state* p) {
     f32 ts = text_scale(s);
     const palette* pal = &PALETTES[s->profile.palette];
     const run_state* r = &s->run;
@@ -2082,8 +1839,8 @@ static void draw_battle(const game_state* s, const ui_layout* L, const present_s
     textf(LAYER_UI, 300.0f, 16.0f, 12.0f * ts, COL_TEXT, BMF_TEXT_ALIGN_CENTER | BMF_TEXT_ALIGN_MIDDLE, "Turn %i", r->turn);
     textf(LAYER_UI, 588.0f, 16.0f, 10.0f * ts, COL_DIM, BMF_TEXT_ALIGN_RIGHT | BMF_TEXT_ALIGN_MIDDLE, "Draw %i  Discard %i  Deck %i", r->draw_count, r->discard_count, r->deck_count);
     // The foe: a blob with eyes, shaking and flashing when hit.
-    i32 enemy_index = ui_find(L, W_ENEMY, 0);
-    bmf_rect er = L->w[enemy_index].rect;
+    i32 enemy_index = bmf_ui_find(L, W_ENEMY, 0);
+    bmf_rect er = L->widgets[enemy_index].rect;
     bmf_v2 ec = bmf_v2_make(er.x + er.w * 0.5f, 104.0f);
     ec.x += bmf_sinf(p->time * 70.0f) * 5.0f * p->enemy_hurt;
     ec.y += bmf_sinf(p->time * 1.8f) * 2.0f;
@@ -2130,10 +1887,10 @@ static void draw_battle(const game_state* s, const ui_layout* L, const present_s
     draw_statuses(LAYER_UI, s, panel.x + 2.0f, panel.y - 10.0f, r->player_strength, r->player_weak, 0);
     // Buttons: pause and end turn.
     for (i32 i = 0; i < L->count; i++) {
-        const ui_widget* w = &L->w[i];
-        if (w->id == W_END_TURN) draw_button(LAYER_UI, s, w->rect, widget_label(s, w->id), widget_focused(s, w), 1);
+        const bmf_ui_widget* w = &L->widgets[i];
+        if (w->id == W_END_TURN) draw_button(LAYER_UI, s, w->rect, widget_label(s, w->id), bmf_ui_focused(&s->ui, w), 1);
         if (w->id == W_PAUSE) {
-            draw_rect_tl(LAYER_UI, w->rect, 5.0f, widget_focused(s, w) ? COL_BUTTON_HOT : COL_BUTTON);
+            draw_rect_tl(LAYER_UI, w->rect, 5.0f, bmf_ui_focused(&s->ui, w) ? COL_BUTTON_HOT : COL_BUTTON);
             bmf_v2 c = bmf_rect_center(w->rect);
             bmf_draw_rect(LAYER_UI, bmf_v2_make(c.x - 4.0f, c.y), bmf_v2_make(4.0f, 12.0f), 0.0f, COL_TEXT);
             bmf_draw_rect(LAYER_UI, bmf_v2_make(c.x + 4.0f, c.y), bmf_v2_make(4.0f, 12.0f), 0.0f, COL_TEXT);
@@ -2141,8 +1898,8 @@ static void draw_battle(const game_state* s, const ui_layout* L, const present_s
     }
     text_at(LAYER_UI, 573.0f, 240.0f, 8.5f * ts, COL_DIM, BMF_TEXT_ALIGN_CENTER, str_c("E / Y"));
     // The hand: cards in order, the focused one lifted and drawn last, the dragged one at the pointer.
-    i32 dragged = s->press_active && s->dragging && s->press_widget == W_HAND_CARD ? s->press_arg : -1;
-    i32 focused_card = s->focus_id == W_HAND_CARD && s->overlay == OVERLAY_NONE ? s->focus_arg : -1;
+    i32 dragged = s->ui.press_active && s->ui.dragging && s->ui.press_id == W_HAND_CARD ? s->ui.press_arg : -1;
+    i32 focused_card = s->ui.focus_id == W_HAND_CARD && s->overlay == OVERLAY_NONE ? s->ui.focus_arg : -1;
     for (i32 pass = 0; pass < 2; pass++) {
         for (i32 i = 0; i < r->hand_count; i++) {
             if (i == dragged || (pass == 0) == (i == focused_card)) continue;
@@ -2153,10 +1910,10 @@ static void draw_battle(const game_state* s, const ui_layout* L, const present_s
         }
     }
     if (dragged >= 0 && dragged < r->hand_count) {
-        b32 will_play = s->drag_pos.y < PLAY_LINE_Y;
+        b32 will_play = s->ui.drag_pos.y < PLAY_LINE_Y;
         bmf_draw_line(LAYER_DRAG, bmf_v2_make(20.0f, PLAY_LINE_Y), bmf_v2_make(500.0f, PLAY_LINE_Y), 1.0f, color_alpha(will_play ? COL_FOCUS : COL_DIM, 0.5f));
-        draw_card(LAYER_DRAG, s, s->drag_pos, HAND_CARD_W, HAND_CARD_H, r->hand[dragged], 0, CARDS[r->hand[dragged]].cost > r->player_energy);
-        if (will_play) text_at(LAYER_DRAG, s->drag_pos.x, s->drag_pos.y - HAND_CARD_H * 0.5f - 14.0f, 10.0f * ts, COL_FOCUS, BMF_TEXT_ALIGN_CENTER, str_c("release to play"));
+        draw_card(LAYER_DRAG, s, s->ui.drag_pos, HAND_CARD_W, HAND_CARD_H, r->hand[dragged], 0, CARDS[r->hand[dragged]].cost > r->player_energy);
+        if (will_play) text_at(LAYER_DRAG, s->ui.drag_pos.x, s->ui.drag_pos.y - HAND_CARD_H * 0.5f - 14.0f, 10.0f * ts, COL_FOCUS, BMF_TEXT_ALIGN_CENTER, str_c("release to play"));
     }
     // The detail panel (tooltip) for the focused card or the foe.
     if (s->overlay == OVERLAY_NONE && dragged < 0) {
@@ -2170,7 +1927,7 @@ static void draw_battle(const game_state* s, const ui_layout* L, const present_s
             y += text_wrapped(LAYER_POPUP, panel_r.x + 10.0f, y, panel_r.w - 20.0f, 10.5f * ts, COL_TEXT, BMF_TEXT_ALIGN_LEFT, str_c(d->text));
             if (d->cost > r->player_energy) text_wrapped(LAYER_POPUP, panel_r.x + 10.0f, y + 4.0f, panel_r.w - 20.0f, 9.5f * ts, pal->damage, BMF_TEXT_ALIGN_LEFT, str_c("Not enough energy."));
             else text_wrapped(LAYER_POPUP, panel_r.x + 10.0f, y + 4.0f, panel_r.w - 20.0f, 9.5f * ts, COL_DIM, BMF_TEXT_ALIGN_LEFT, str_c("Enter / A, click, or drag it up to play."));
-        } else if (s->focus_id == W_ENEMY) {
+        } else if (s->ui.focus_id == W_ENEMY) {
             char buffer[120];
             draw_panel(LAYER_POPUP, panel_r, 0x1A1F2CF0, e->color);
             text_at(LAYER_POPUP, panel_r.x + 10.0f, panel_r.y + 9.0f, 12.0f * ts, COL_TEXT, BMF_TEXT_ALIGN_LEFT, str_c(e->name));
@@ -2193,25 +1950,25 @@ static void draw_battle(const game_state* s, const ui_layout* L, const present_s
     }
 }
 
-static void draw_reward(const game_state* s, const ui_layout* L) {
+static void draw_reward(const game_state* s, const bmf_ui_layout* L) {
     f32 ts = text_scale(s);
     const run_state* r = &s->run;
     text_at(LAYER_UI, 320.0f, 18.0f, 20.0f * ts, COL_FOCUS, BMF_TEXT_ALIGN_CENTER, str_c("FIGHT WON"));
     textf(LAYER_UI, 320.0f, 42.0f, 10.5f * ts, COL_DIM, BMF_TEXT_ALIGN_CENTER, "Add one card to your run deck (%i cards), or rest.   HP %i/%i", r->deck_count, r->player_hp, r->player_max_hp);
     for (i32 i = 0; i < L->count; i++) {
-        const ui_widget* w = &L->w[i];
+        const bmf_ui_widget* w = &L->widgets[i];
         if (w->id == W_REWARD_CARD) {
             bmf_rect cr = w->rect;
-            f32 lift = widget_focused(s, w) ? 4.0f : 0.0f;
+            f32 lift = bmf_ui_focused(&s->ui, w) ? 4.0f : 0.0f;
             draw_card(LAYER_CARDS, s, bmf_v2_make(cr.x + cr.w * 0.5f, cr.y + cr.h * 0.5f - lift), cr.w, cr.h, r->reward[w->arg], 1, 0);
         } else {
-            draw_button(LAYER_UI, s, w->rect, widget_label(s, w->id), widget_focused(s, w), 1);
+            draw_button(LAYER_UI, s, w->rect, widget_label(s, w->id), bmf_ui_focused(&s->ui, w), 1);
         }
     }
     text_at(LAYER_UI, 320.0f, 312.0f, 9.5f * ts, COL_DIM, BMF_TEXT_ALIGN_CENTER, str_c("Arrows / D-pad choose   Enter / A take   Tap twice on touch"));
 }
 
-static void draw_summary(const game_state* s, const ui_layout* L) {
+static void draw_summary(const game_state* s, const bmf_ui_layout* L) {
     f32 ts = text_scale(s);
     const palette* pal = &PALETTES[s->profile.palette];
     const run_state* r = &s->run;
@@ -2237,7 +1994,7 @@ static void draw_summary(const game_state* s, const ui_layout* L) {
     } else {
         text_at(LAYER_UI, 320.0f, y, 11.0f * ts, COL_DIM, BMF_TEXT_ALIGN_CENTER, str_c("Every card is unlocked."));
     }
-    for (i32 i = 0; i < L->count; i++) draw_button(LAYER_UI, s, L->w[i].rect, widget_label(s, L->w[i].id), widget_focused(s, &L->w[i]), 1);
+    for (i32 i = 0; i < L->count; i++) draw_button(LAYER_UI, s, L->widgets[i].rect, widget_label(s, L->widgets[i].id), bmf_ui_focused(&s->ui, &L->widgets[i]), 1);
 }
 
 static const char* confirm_text(i32 kind, const char** title) {
@@ -2251,7 +2008,7 @@ static const char* confirm_text(i32 kind, const char** title) {
     }
 }
 
-static void draw_overlay(const game_state* s, const ui_layout* L, const present_state* p) {
+static void draw_overlay(const game_state* s, const bmf_ui_layout* L, const present_state* p) {
     f32 ts = text_scale(s);
     f32 fade = bmf_saturatef(p->screen_age * 8.0f);
     bmf_draw_rect(LAYER_OVERLAY, bmf_v2_make(CANVAS_W * 0.5f, CANVAS_H * 0.5f), bmf_v2_make(CANVAS_W * 3.0f, CANVAS_H * 3.0f), 0.0f, color_alpha(0x05060AFF, 0.78f * fade));
@@ -2270,7 +2027,7 @@ static void draw_overlay(const game_state* s, const ui_layout* L, const present_
         text_at(LAYER_OVERLAY_UI, 320.0f, 124.0f, 16.0f * ts, COL_TEXT, BMF_TEXT_ALIGN_CENTER, str_c(title));
         text_wrapped(LAYER_OVERLAY_UI, 320.0f, 152.0f, 300.0f, 11.0f * ts, COL_DIM, BMF_TEXT_ALIGN_CENTER, str_c(message));
     }
-    for (i32 i = 0; i < L->count; i++) draw_button(LAYER_OVERLAY_UI, s, L->w[i].rect, widget_label(s, L->w[i].id), widget_focused(s, &L->w[i]), 1);
+    for (i32 i = 0; i < L->count; i++) draw_button(LAYER_OVERLAY_UI, s, L->widgets[i].rect, widget_label(s, L->widgets[i].id), bmf_ui_focused(&s->ui, &L->widgets[i]), 1);
 }
 
 static void game_draw(bmf_ctx* cx, const void* state, f32 alpha) {
@@ -2278,17 +2035,14 @@ static void game_draw(bmf_ctx* cx, const void* state, f32 alpha) {
     const game_state* s = (const game_state*)state;
     const present_state* p = (const present_state*)cx->present;
     // The canvas camera: 640 x 360 units fitted into the view, centered.
-    f32 scale;
-    bmf_v2 offset;
-    canvas_fit(cx->view_size, &scale, &offset);
-    bmf_camera camera = bmf_camera_screen_default();
-    camera.pixels_per_unit = scale;
-    camera.position = bmf_v2_make(-offset.x / scale, -offset.y / scale);
+    bmf_camera camera = bmf_ui_canvas_camera(bmf_ui_canvas_fit(CANVAS_SIZE, cx->view_size));
     for (i32 layer = 0; layer < LAYER_COUNT; layer++) bmf_draw_camera_push(layer, &camera);
     bmf_draw_set_clear_color(0x0A0B0FFF);
     bmf_draw_rect(LAYER_BG, bmf_v2_make(CANVAS_W * 0.5f, CANVAS_H * 0.5f), bmf_v2_make(CANVAS_W, CANVAS_H), 0.0f, COL_BG);
 
-    ui_layout L;
+    bmf_ui_widget widgets[UI_MAX_WIDGETS];
+    bmf_ui_layout L;
+    bmf_ui_layout_begin(&L, widgets, UI_MAX_WIDGETS);
     // The screen below an overlay is drawn from its own layout.
     game_state below = *s;
     below.overlay = OVERLAY_NONE;
@@ -2308,9 +2062,9 @@ static void game_draw(bmf_ctx* cx, const void* state, f32 alpha) {
         draw_focus(LAYER_OVERLAY_FOCUS, p);
     } else {
         // A focused list row's cursor is clipped to the list (its row may be half scrolled out).
-        if (s->screen == SCREEN_BUILDER && s->focus_id == W_BUILD_ROW)
+        if (s->screen == SCREEN_BUILDER && s->ui.focus_id == W_BUILD_ROW)
             bmf_draw_set_clip(LAYER_FOCUS, bmf_rect_make(BUILDER_LIST_X - 4.0f, BUILDER_LIST_Y - 2.0f, BUILDER_LIST_W + 8.0f, BUILDER_LIST_H + 4.0f));
-        if (!(s->press_active && s->dragging && s->press_widget == W_HAND_CARD)) draw_focus(LAYER_FOCUS, p);
+        if (!(s->ui.press_active && s->ui.dragging && s->ui.press_id == W_HAND_CARD)) draw_focus(LAYER_FOCUS, p);
     }
     if (s->toast != TOAST_NONE) {
         f32 ts = text_scale(s);
@@ -2330,7 +2084,7 @@ static const bmf_game_desc game_desc = {
     .api_version = BMF_API_VERSION,
     .name = "emberdeck",
     .state_size = (i32)sizeof(game_state),
-    .state_layout_hash = 0x23008a6dfae1d565ull,   // of game_fields; a debug run with a stale value prints the right one
+    .state_layout_hash = 0xe9f8391c6a2a8d73ull,   // of game_fields; a debug run with a stale value prints the right one
     .tick_rate = 60,
     // Sized from `mem` and `profile` over the golden replays: level high water 382 KB (the baked
     // sounds), frame high water 0.7 MB, instances_max 3838 (scroll_settings, large text); scratch and

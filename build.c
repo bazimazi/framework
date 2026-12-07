@@ -57,13 +57,17 @@
 //                                          those whose name contains <text>): no host checks,
 //                                          goldens or perf (task 2-06; rules in test_phases_for)
 //                                          `build test host.<name>`: that one host check only (task
-//                                          3-21; the names: HOST_CHECKS)
+//                                          3-21; the names: HOST_CHECKS);
+//                                          `build test host.linux_unit.<text>`: the Linux unit tests
+//                                          whose name contains <text>; `--build-only` with
+//                                          host.linux_unit[.<text>]: build and check the linux64
+//                                          runner, print the WSL command, run nothing (task 3-91)
 //   build bake <game_dir> [--force]        assets/ to out/gen/<game>/game.pak + assets.h with
 //                                          out/tools/win64-debug/bake.exe (tools/bake; built first when
 //                                          its sources changed); skipped when the inputs are unchanged.
 //                                          `build win64` bakes first for a game with an assets/ folder
 //                                          and copies game.pak next to game.exe
-//   build api                              API.md and the module files (API-physics.md, API-texgen.md, API-audio.md, API-simd.md) from src/bmf.h (contract-comment check, token targets)
+//   build api                              API.md and the module files (API-physics.md, API-texgen.md, API-audio.md, API-simd.md, API-input.md, API-ui.md) from src/bmf.h (contract-comment check, token targets)
 //   build clean                            delete out/
 //
 // Every binary is one translation unit (D-08): build.c writes a tiny generated root to
@@ -502,6 +506,154 @@ static __attribute__((noreturn)) void fail_json(const char* error, const char* d
     ExitProcess(1);
 }
 
+// ================================================================ build.exe staleness (task 3-91)
+// An edit to build.c, or to a file it includes, did nothing until bootstrap.bat ran (3-13 and 3-30
+// friction: a stale build.exe ignored a new input, and a planted bug looked uncaught). So
+// bootstrap.bat also writes build.d (clang -MMD: build.c and every file it includes, as clang
+// opened them), and every build.exe run first compares the write times of those files with
+// build.exe's own. When one is newer (or gone), build.exe re-bootstraps itself (docs/decisions.md
+// 2026-12-06): it runs bootstrap.bat with BMF_BOOTSTRAP_OUT=build.exe.new (its lines pass
+// through); a running exe cannot be overwritten on Windows but can be renamed, so it then renames
+// build.exe to build.exe.<pid>.old and build.exe.new to build.exe (build.exe is missing only
+// between the two renames), and runs the new build.exe with the same arguments and standard
+// handles, exiting with its exit code. A named mutex lets one run at a time bootstrap; a run that
+// waited checks again and finds build.exe fresh. When bootstrap.bat fails, build.exe is untouched
+// and the command fails naming bootstrap.bat (the next run tries again and shows the compile
+// errors again). Old copies are deleted by the next re-bootstrap (a running one stays). Cost on an
+// up-to-date run: one small file read and one attribute query per input (well under 1 ms).
+
+// The last-write time of `path` (FILETIME units), or 0 when it does not exist.
+static u64 file_write_time(const char* path) {
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!GetFileAttributesExW(wide(path), WIN32_GetFileExInfoStandard, &info)) return 0;
+    return (u64)info.ftLastWriteTime.dwHighDateTime << 32 | info.ftLastWriteTime.dwLowDateTime;
+}
+
+// The inputs of a make-style dependency file (clang -MMD -MF): the words after the first ':'
+// followed by a blank (the target's drive colon in "C:\x\build.exe:" has none), separated by blanks
+// and backslash-newline continuations; "\ " is a blank inside a name, "\#" a '#', "$$" a '$'.
+// Writes at most `cap` names (arena copies) and returns how many it wrote.
+static i32 depfile_inputs(const char* text, char** out, i32 cap) {
+    const char* p = text;
+    while (*p && !(p[0] == ':' && (p[1] == ' ' || p[1] == '\t' || p[1] == '\r' || p[1] == '\n'))) p++;
+    if (!*p) return 0;
+    p++;
+    i32 count = 0;
+    for (;;) {
+        for (;;) {   // blanks and continuations
+            if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') { p++; continue; }
+            if (p[0] == '\\' && p[1] == '\n') { p += 2; continue; }
+            if (p[0] == '\\' && p[1] == '\r' && p[2] == '\n') { p += 3; continue; }
+            break;
+        }
+        if (!*p || count >= cap) break;
+        sbuf name = sb_make(4096);
+        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && !(p[0] == '\\' && (p[1] == '\n' || p[1] == '\r'))) {
+            if (p[0] == '\\' && (p[1] == ' ' || p[1] == '#')) { sb_put_char(&name, p[1]); p += 2; continue; }
+            if (p[0] == '$' && p[1] == '$') { sb_put_char(&name, '$'); p += 2; continue; }
+            sb_put_char(&name, *p++);
+        }
+        out[count++] = name.buf;
+    }
+    return count;
+}
+
+// The input of build.exe (`exe_path`) that is newer than it or missing, by the dependency file
+// `depfile_path` (relative names against `root`), or 0 when build.exe is up to date. Without a
+// dependency file (a build.exe bootstrapped before task 3-91) the one input is root\build.c.
+// When several are newer, the newest is named.
+static const char* build_exe_newer_input(const char* root, const char* exe_path, const char* depfile_path) {
+    u64 exe_time = file_write_time(exe_path);
+    i64 len = 0;
+    char* text = (char*)read_file(depfile_path, &len);
+    char* inputs[256];
+    i32 count = text ? depfile_inputs(text, inputs, 256) : 0;
+    if (count == 0) { inputs[0] = cat2(root, "\\build.c"); count = 1; }
+    const char* newest = 0;
+    u64 newest_time = exe_time;
+    for (i32 i = 0; i < count; i++) {
+        char* path = inputs[i];
+        if (!(path[0] && path[1] == ':') && path[0] != '\\' && path[0] != '/') path = cat3(root, "\\", path);
+        u64 time = file_write_time(path);
+        if (time == 0) return path;
+        if (time > newest_time) { newest = path; newest_time = time; }
+    }
+    return newest;
+}
+
+// The check above, run first by every build.exe command (build_entry). Returns when build.exe is
+// up to date; otherwise re-bootstraps, runs the new build.exe and exits with its code.
+static void build_exe_check_fresh(char** argv, i32 argc) {
+    WCHAR module[2048];
+    u32 module_len = GetModuleFileNameW(0, module, 2048);
+    if (module_len == 0 || module_len >= 2048) return;
+    char* module_path = narrow(module);
+    const char* module_name = path_name(module_path);
+    const char* expected_name = "build.exe";
+    i32 at = 0;
+    while (module_name[at] && expected_name[at] && (module_name[at] | 0x20) == expected_name[at]) at++;
+    if (module_name[at] || expected_name[at]) return;   // only the bootstrapped build.exe (any case)
+    char* root = path_dir(module_path);
+    char* exe = cat2(root, "\\build.exe");
+    char* depfile = cat2(root, "\\build.d");
+    const char* newer = build_exe_newer_input(root, exe, depfile);
+    if (!newer) return;
+    if (env_var("BMF_BUILD_REBOOTSTRAPPED"))   // the new build.exe still looks stale: do not loop
+        fail_json("build_exe_stale", cat3(slashes_forward(newer), " is still newer than build.exe right after bootstrap.bat ran (a file time in the future?)",
+                                          "; run bootstrap.bat by hand (PowerShell: .\\bootstrap.bat; Git Bash: ./bootstrap.bat; from the framework folder)"));
+    sbuf mutex_name = sb_make(128);
+    sb_put(&mutex_name, "Local\\bmf_build_bootstrap_");
+    sb_put_hex64(&mutex_name, hash_cstr(HASH_SEED, root));
+    HANDLE mutex = CreateMutexW(0, 0, wide(mutex_name.buf));
+    if (mutex) WaitForSingleObject(mutex, (u32)WIN32_INFINITE);
+    newer = build_exe_newer_input(root, exe, depfile);   // another run may have bootstrapped meanwhile
+    if (newer) {
+        sbuf start = sb_make(4096);
+        sb_put(&start, "{\"bootstrap\":\"start\",\"reason\":"); sb_put_json(&start, cat2(slashes_forward(newer), " is newer than build.exe"));
+        sb_put(&start, ",\"script\":\"bootstrap.bat\"}");
+        out_line(start.buf);
+        // Leftovers of earlier re-bootstraps (a still-running one stays: its delete fails).
+        WIN32_FIND_DATAW found;
+        HANDLE find = FindFirstFileW(wide(cat2(root, "\\build.exe.*.old")), &found);
+        if (find != WIN32_INVALID_HANDLE_VALUE) {
+            do { DeleteFileW(wide(cat3(root, "\\", narrow(found.cFileName)))); } while (FindNextFileW(find, &found));
+            FindClose(find);
+        }
+        // bootstrap.bat writes build.exe.new (BMF_BOOTSTRAP_OUT); build.exe stays in place meanwhile,
+        // so a build started during the bootstrap finds one (it waits on the mutex, then runs the new).
+        char* fresh = cat2(exe, ".new");
+        DeleteFileW(wide(fresh));
+        char* comspec = env_var("ComSpec");
+        char* system_root = env_var("SystemRoot");
+        const char* shell = comspec ? comspec : cat2(system_root ? system_root : "C:\\Windows", "\\System32\\cmd.exe");
+        const char* bootstrap_args[4] = { shell, "/d", "/c", cat2(root, "\\bootstrap.bat") };
+        SetEnvironmentVariableW(wide("BMF_BOOTSTRAP_OUT"), wide(fresh));
+        i32 code = run_process(bootstrap_args, 4, 0, 0);
+        SetEnvironmentVariableW(wide("BMF_BOOTSTRAP_OUT"), 0);
+        if (code != 0 || !file_exists(fresh)) {
+            if (mutex) ReleaseMutex(mutex);
+            fail_json("bootstrap_failed", "build.c or a file it includes changed and bootstrap.bat failed (its lines above): fix it; build.exe is unchanged and the next build command re-bootstraps again");
+        }
+        // The swap: a running exe cannot be overwritten but can be renamed (this one, or another run's).
+        sbuf old = sb_make(4096);
+        sb_put(&old, exe); sb_put(&old, "."); sb_put_i64(&old, (i64)GetCurrentProcessId()); sb_put(&old, ".old");
+        b32 moved = !file_exists(exe) || MoveFileExW(wide(exe), wide(old.buf), 0);
+        if (!moved || !MoveFileExW(wide(fresh), wide(exe), 0)) {
+            if (moved && !file_exists(exe)) MoveFileExW(wide(old.buf), wide(exe), 0);
+            if (mutex) ReleaseMutex(mutex);
+            fail_json("build_exe_stale", cat3(slashes_forward(newer), " is newer than build.exe, and build.exe.new (bootstrapped) cannot replace build.exe",
+                                              "; run bootstrap.bat (PowerShell: .\\bootstrap.bat; Git Bash: ./bootstrap.bat; from the framework folder)"));
+        }
+    }
+    if (mutex) { ReleaseMutex(mutex); CloseHandle(mutex); }
+    SetEnvironmentVariableW(wide("BMF_BUILD_REBOOTSTRAPPED"), wide("1"));
+    const char* args[64];
+    args[0] = exe;
+    for (i32 i = 1; i < argc && i < 64; i++) args[i] = argv[i];
+    i32 code = run_process(args, argc < 64 ? argc : 64, 0, 0);
+    ExitProcess(code < 0 ? 1u : (u32)code);
+}
+
 // Splits "10.0.26100.0" into a comparable u64 (16 bits per component).
 static u64 version_key(const char* v) {
     u64 key = 0;
@@ -671,17 +823,24 @@ enum { ANDROID_PAGE = 16384 };   // the largest Android page size: PT_LOAD align
 // win64's and Linux's -march=x86-64-v2. -fno-stack-protector: the Darwin driver enables it by
 // default (libSystem's ___stack_chk_* are not ours to call). No -fstack-clash-protection: the
 // Darwin targets ignore it (an unused-argument error under -Werror); upstream clang emits no
-// ___chkstk_darwin probes either (thread stacks get guard pages: 3-42). No -g in debug: the
+// ___chkstk_darwin probes either, so (task 3-42, docs/decisions.md "Apple stack frames") every
+// Apple build compiles with -Wframe-larger-than=32768 as an error (APPLE_FRAME_LIMIT in
+// apple_core.c, which maps that many bytes plus a page of PROT_NONE below every thread stack it
+// starts; the largest frame measured on 2026-12-06 was 25 104 bytes, infinitebounce's ib_init at
+// -O0 on arm64; the engine's largest 9 216, bmf_sort_u64_varying_digits) and links with
+// -fatal_warnings: release frames are laid out by the LTO link, where the limit is a linker
+// warning, so this makes it an error there too. No -g in debug: the
 // Darwin driver would run dsymutil after a one-step link, and there is none here. Every
 // configuration links the game statically (no hot reload yet). LC_MAIN enters at
 // _bmf_apple_main (apple_core.c); -adhoc_codesign signs every slice (arm64 macOS refuses unsigned
 // code; codesign on the owner's Mac replaces it, 3-45); -dead_strip drops unreferenced code.
-static const char* const FLAGS_MACOS_ARM64[] = { "--target=arm64-apple-macos11", "-fuse-ld=lld", "-fno-stack-protector", 0 };
-static const char* const FLAGS_MACOS_X64[] = { "--target=x86_64-apple-macos11", "-march=x86-64-v2", "-fuse-ld=lld", "-fno-stack-protector", 0 };
-static const char* const FLAGS_IOS_ARM64[] = { "--target=arm64-apple-ios14", "-fuse-ld=lld", "-fno-stack-protector", 0 };
+#define APPLE_FRAME_LIMIT_FLAG "-Wframe-larger-than=32768"   // = APPLE_FRAME_LIMIT (src/platform/apple/apple_core.c); host check apple_build compares them
+static const char* const FLAGS_MACOS_ARM64[] = { "--target=arm64-apple-macos11", "-fuse-ld=lld", "-fno-stack-protector", APPLE_FRAME_LIMIT_FLAG, 0 };
+static const char* const FLAGS_MACOS_X64[] = { "--target=x86_64-apple-macos11", "-march=x86-64-v2", "-fuse-ld=lld", "-fno-stack-protector", APPLE_FRAME_LIMIT_FLAG, 0 };
+static const char* const FLAGS_IOS_ARM64[] = { "--target=arm64-apple-ios14", "-fuse-ld=lld", "-fno-stack-protector", APPLE_FRAME_LIMIT_FLAG, 0 };
 static const char* const FLAGS_APPLE_DEBUG[] = { "-O0", "-DBMF_DEBUG=1", "-fsanitize=undefined", "-fsanitize-trap=undefined", 0 };
 static const char* const FLAGS_APPLE_RELEASE[] = { "-O2", "-DBMF_DEBUG=0", "-flto", 0 };
-static const char* const LINK_APPLE_EXE[] = { "-Wl,-e,_bmf_apple_main", "-Wl,-adhoc_codesign", "-Wl,-dead_strip", 0 };
+static const char* const LINK_APPLE_EXE[] = { "-Wl,-e,_bmf_apple_main", "-Wl,-adhoc_codesign", "-Wl,-dead_strip", "-Wl,-fatal_warnings", 0 };
 
 // Flags that are never allowed (D-09): checked against every table at startup.
 static const char* const FLAGS_BANNED[] = {
@@ -780,11 +939,11 @@ static i32 write_exports_def(const char* obj_path, const char* def_path) {
 // Vulkan backend (task 3-27; generate_shaders_vulkan through linux_shaders).
 // android-arm64 (task 3-31): shaders_vulkan.h for both binaries (the Vulkan backend is compiled in,
 // gpu.h; it is the null GPU by default there until task 3-33).
-// macOS and iOS (task 3-40): shaders_ids.h, the shader ids only (no GPU backend there until Metal,
-// 3-43; apple_shader_ids writes it).
+// macOS and iOS (task 3-43): shaders_metal.h, the ids and the Metal backend's MSL sources
+// (apple_shaders writes it).
 static const char* binary_shader_header(const binary_desc* d) {
     if (d->kind != BIN_RUNTIME_EXE && d->kind != BIN_TESTS && d->kind != BIN_ANDROID_ACTIVITY) return 0;
-    if (d->target == TARGET_MACOS_ARM64 || d->target == TARGET_MACOS_X64 || d->target == TARGET_IOS_ARM64) return "\\out\\gen\\shaders_ids.h";
+    if (d->target == TARGET_MACOS_ARM64 || d->target == TARGET_MACOS_X64 || d->target == TARGET_IOS_ARM64) return "\\out\\gen\\shaders_metal.h";
     return d->target == TARGET_WASM ? "\\out\\gen\\shaders_web.h"
          : d->target == TARGET_LINUX64 || d->target == TARGET_LINUX_ARM64 || d->target == TARGET_ANDROID_ARM64 ? "\\out\\gen\\shaders_vulkan.h" : "\\out\\gen\\shaders_d3d11.h";
 }
@@ -1107,7 +1266,7 @@ static char* find_msvc_tools(void) {
 }
 
 static void host_check_line(const char* check, const char* status_json) {
-    sbuf b = sb_make(2048);
+    sbuf b = sb_make(2 * cstr_len(check) + cstr_len(status_json) + 256);
     sb_put(&b, "{\"host_check\":"); sb_put_json(&b, check); sb_put(&b, ","); sb_put(&b, status_json); sb_put(&b, "}");
     out_line(b.buf);
 }
@@ -1345,6 +1504,8 @@ static const api_module api_modules[] = {
     { "Generated textures", "API-texgen.md" },   // 1B-52: API.md near its target; textures made in code are optional
     { "Procedural sounds", "API-audio.md" },     // 2-12: API.md near its target; sounds made in code are optional
     { "SIMD", "API-simd.md" },                   // 2-60: no game uses the 4-lane vectors; optional like physics
+    { "Mouse capture, focus and rebinding", "API-input.md" },   // B-21a: API.md at its target; mouse-look and rebinding are optional
+    { "UI helpers", "API-ui.md" },               // B-21b: menu screens (canvas, widgets, focus, navigation, scrolling) are optional
 };
 enum { API_MODULE_COUNT = (i32)(sizeof api_modules / sizeof api_modules[0]), API_MODULE_TOKEN_TARGET = 20000 };
 
@@ -2567,7 +2728,7 @@ static i32 generate_shaders_vulkan(const toolchain* tc, b32 tests) {
 
 // ================================================================ commands
 static void usage(void) {
-    out_line("usage: build win64 debug|release <game_dir> [--agent] | build wasm debug|release <game_dir> [--agent] | build linux64 debug|release <game_dir> [--agent] | build linux-arm64 debug|release <game_dir> [--agent] | build android debug|release <game_dir> [--agent] | build macos debug|release <game_dir> [--agent] | build ios debug|release <game_dir> [--agent] | build android-control <game_dir> [--runner] [--agent] [--serial S] [-- <game flags>] | build serve <game_dir> [--control [-- <game flags>]] | build test [unit[.<text>] | host.<name> | filter] [--update-golden NAME] | build bake <game_dir> [--force] | build api | build shaders | build clean (a game's own flags: out/<game>/win64-debug/game.exe --help)");
+    out_line("usage: build win64 debug|release <game_dir> [--agent] | build wasm debug|release <game_dir> [--agent] | build linux64 debug|release <game_dir> [--agent] | build linux-arm64 debug|release <game_dir> [--agent] | build android debug|release <game_dir> [--agent] | build macos debug|release <game_dir> [--agent] | build ios debug|release <game_dir> [--agent] | build apple-check | build ios-check | build android-control <game_dir> [--runner] [--agent] [--serial S] [-- <game flags>] | build serve <game_dir> [--control [-- <game flags>]] | build test [unit[.<text>] | host.<name> | host.linux_unit[.<text>] [--build-only] | filter] [--update-golden NAME] | build bake <game_dir> [--force] | build api | build shaders | build clean (a game's own flags: out/<game>/win64-debug/game.exe --help)");
     fail_json("usage", 0);
 }
 
@@ -3900,6 +4061,12 @@ static i32 linux_runner_mode(const toolchain* tc, const char* runner, const char
     return code;
 }
 
+// `build test host.linux_unit.<text>` sets the filter (the runner's own: test names containing
+// <text>) and `--build-only` builds and checks the runner without running it (task 3-91, the
+// 3-24 and 3-28 friction entries: the whole suite costs 90 to 100 s per iteration).
+static const char* linux_unit_filter = "";
+static b32 linux_unit_build_only;
+
 static i32 host_check_linux_unit(const toolchain* tc) {
     build_status s;
     const char* runner = linux_test_runner(tc, &s);
@@ -3907,11 +4074,27 @@ static i32 host_check_linux_unit(const toolchain* tc) {
         host_check_line("linux_unit", "\"ok\":0,\"detail\":\"the Vulkan shader headers, the link stubs or the linux64 test runner do not build (lines above)\"");
         return 1;
     }
+    if (linux_unit_build_only) {
+        sbuf command = sb_make(2048);   // what the check would run, for a run by hand
+        sb_put(&command, "wsl.exe -d "); sb_put(&command, wsl_distro()); sb_put(&command, " -- /usr/bin/env -C ");
+        sh_quote(&command, wsl_path(tc->root)); sb_put(&command, " ");
+        sh_quote(&command, wsl_path(runner)); sb_put(&command, " ");
+        if (linux_unit_filter[0]) { sh_quote(&command, linux_unit_filter); sb_put(&command, " "); }
+        sb_put(&command, "--no-host-checks");
+        sbuf result = sb_make(4096);
+        sb_put(&result, "\"ok\":1,\"build\":"); sb_put_json(&result, status_name(s));
+        sb_put(&result, ",\"runner\":"); sb_put_json(&result, slashes_forward(runner));
+        sb_put(&result, ",\"run\":\"skipped: --build-only\",\"command\":"); sb_put_json(&result, command.buf);
+        host_check_line("linux_unit", result.buf);
+        return 0;
+    }
     static char output[4 << 20];
-    const char* args[5] = { "/usr/bin/env", "-C", wsl_path(tc->root), wsl_path(runner), "--no-host-checks" };
+    const char* args[6] = { "/usr/bin/env", "-C", wsl_path(tc->root), wsl_path(runner), linux_unit_filter, "--no-host-checks" };
+    i32 arg_count = 6;
+    if (!linux_unit_filter[0]) { args[4] = "--no-host-checks"; arg_count = 5; }
     sbuf why = sb_make(1024);
     i64 started = elapsed_ms();
-    i32 code = wsl_run(args, 5, output, (i32)sizeof output, &why);
+    i32 code = wsl_run(args, arg_count, output, (i32)sizeof output, &why);
     if (code == -2) {
         sbuf skip = sb_make(1024);
         sb_put(&skip, "\"ok\":1,\"skipped\":"); sb_put_json(&skip, why.buf);
@@ -3943,6 +4126,8 @@ static i32 host_check_linux_unit(const toolchain* tc) {
     sb_put(&result, ok ? "\"ok\":1" : "\"ok\":0");
     sb_put(&result, ",\"distro\":"); sb_put_json(&result, wsl_distro());
     sb_put(&result, ",\"build\":"); sb_put_json(&result, status_name(s));
+    if (linux_unit_filter[0]) { sb_put(&result, ",\"filter\":"); sb_put_json(&result, linux_unit_filter); }
+    if (summary && passed + failed + skipped == 0) sb_put(&result, ",\"error\":\"no Linux unit test name contains the filter\"");
     sb_put(&result, ",\"tests\":"); sb_put_i64(&result, passed + failed);
     sb_put(&result, ",\"passed\":"); sb_put_i64(&result, passed);
     sb_put(&result, ",\"failed\":"); sb_put_i64(&result, failed);
@@ -4026,6 +4211,72 @@ static i32 host_check_linux_reload(const toolchain* tc) {
     if (!ok) { sb_put(&result, ",\"exit\":"); sb_put_i64(&result, code); sb_put(&result, ",\"detail\":"); sb_put_json(&result, output); }
     host_check_line("linux_reload", result.buf);
     return ok ? 0 : 1;
+}
+
+// Host check `dll_copy` (task 3-91): the win64 debug loader's copy names (core.c, core_dll_load).
+// games/_loop's win64 debug game.exe and game.dll are copied to out/test/dll_copy/ and run under
+// the control protocol (`step 1`, `hash`, `quit`, --no-gpu) three times: with nothing held, the
+// copy is game_0.dll (no spare name written); with game_0.dll held open without sharing (what a
+// second debug game.exe of the folder, or a scanner, does), it starts on the spare game_2.dll; with
+// game_0.dll and all 8 spare names held, it stops with the error that names them.
+static i32 host_check_dll_copy(const toolchain* tc) {
+    char* loop = cat2(tc->root, "\\games\\_loop");
+    char* dir = cat2(tc->root, "\\out\\test\\dll_copy");
+    if (command_win64(tc, "debug", loop, 0) != 0) {
+        host_check_line("dll_copy", "\"ok\":0,\"detail\":\"games/_loop does not build for win64 debug (lines above)\"");
+        return 1;
+    }
+    delete_tree(dir);
+    make_dirs(dir);
+    const char* names[2] = { "\\game.exe", "\\game.dll" };
+    for (i32 i = 0; i < 2; i++) {
+        i64 len = 0;
+        u8* data = read_file(cat3(tc->root, "\\out\\_loop\\win64-debug", names[i]), &len);
+        if (!data || !write_file(cat2(dir, names[i]), data, len)) fail_json("write_failed", cat2(dir, names[i]));
+    }
+    char* requests = cat2(dir, "\\requests.txt");
+    const char* request_text = "step 1\nhash\nquit\n";
+    if (!write_file(requests, request_text, cstr_len(request_text))) fail_json("write_failed", requests);
+    struct { const char* name; i32 held; b32 starts; const char* copy; } cases[3] = {
+        { "nothing held",                 0, 1, "\\game_0.dll" },
+        { "game_0.dll held",              1, 1, "\\game_2.dll" },
+        { "game_0.dll and 8 spares held", 9, 0, 0 },
+    };
+    sbuf problems = sb_make(16 * 1024);
+    static char output[64 * 1024];
+    for (i32 c = 0; c < 3; c++) {
+        for (i32 n = 0; n < 20; n++) {   // no copy left from the case before
+            sbuf copy = sb_make(1024);
+            sb_put(&copy, dir); sb_put(&copy, "\\game_"); sb_put_i64(&copy, n); sb_put(&copy, ".dll");
+            DeleteFileW(wide(copy.buf));
+        }
+        HANDLE held[9];
+        for (i32 h = 0; h < cases[c].held; h++) {
+            sbuf copy = sb_make(1024);
+            sb_put(&copy, dir); sb_put(&copy, "\\game_"); sb_put_i64(&copy, 2 * h); sb_put(&copy, ".dll");
+            held[h] = CreateFileW(wide(copy.buf), (u32)WIN32_GENERIC_WRITE, 0, 0, WIN32_CREATE_ALWAYS, 0, 0);
+        }
+        const char* args[5] = { cat2(dir, "\\game.exe"), "--headless", "--control", "--no-gpu", 0 };
+        i32 code = run_process_input(args, 4, requests, output, (i32)sizeof output);
+        for (i32 h = 0; h < cases[c].held; h++) if (held[h] != WIN32_INVALID_HANDLE_VALUE) CloseHandle(held[h]);
+        b32 started = code == 0 && contains(output, "{\"ok\":1,\"tick\":1,\"hash\":");
+        b32 ok = started == cases[c].starts;
+        if (cases[c].copy) {
+            ok = ok && file_exists(cat2(dir, cases[c].copy));
+            if (c == 0) ok = ok && !file_exists(cat2(dir, "\\game_2.dll"));
+        } else {
+            ok = ok && contains(output, "nor its 8 spare names up to game_16.dll");
+        }
+        if (ok) continue;
+        sb_put(&problems, cases[c].name); sb_put(&problems, ": exit "); sb_put_i64(&problems, code);
+        sb_put(&problems, ", output: "); sb_put(&problems, cstr_len(output) > 2000 ? output + cstr_len(output) - 2000 : output); sb_put(&problems, "; ");
+    }
+    sbuf result = sb_make(problems.len + 256);
+    sb_put(&result, problems.len ? "\"ok\":0" : "\"ok\":1");
+    sb_put(&result, ",\"cases\":3");
+    if (problems.len) { sb_put(&result, ",\"detail\":"); sb_put_json(&result, problems.buf); }
+    host_check_line("dll_copy", result.buf);
+    return problems.len ? 1 : 0;
 }
 
 
@@ -4642,7 +4893,7 @@ static i32 host_check_android_build(const toolchain* tc) {
         if (command_android(tc, runs[r].config, cat3(tc->root, "\\games\\", runs[r].game), 0) != 0) { sb_put(&problems, cat3("games/", runs[r].game, cat3(" ", runs[r].config, " does not build (lines above); "))); }
     }
     if (problems.len) {
-        sbuf fail = sb_make(problems.len + 256);
+        sbuf fail = sb_make(2 * problems.len + 256);
         sb_put(&fail, "\"ok\":0,\"detail\":"); sb_put_json(&fail, problems.buf);
         host_check_line("android_build", fail.buf);
         return 1;
@@ -4943,7 +5194,7 @@ static i32 host_check_android_build(const toolchain* tc) {
 //   iOS:   out/<g>/ios-arm64-<config>/<g>.app/{Info.plist, PkgInfo, game, game.pak}
 // Nothing here can run a Mach-O: the owner's Mac does (O-9; docs/setup.md).
 enum { APPLE_MACOS = 0, APPLE_IOS = 1 };
-enum { APPLE_MAX_LIBRARIES = 16, APPLE_MAX_SYMBOLS = 256 };
+enum { APPLE_MAX_LIBRARIES = 24, APPLE_MAX_SYMBOLS = 256 };   // libraries of both platforms together (3-45: 17)
 enum { APPLE_ARCH_ANY = 0, APPLE_ARCH_X86_64 = 1, APPLE_ARCH_ARM64 = 2 };
 enum { APPLE_CPU_X86_64 = 0x01000007, APPLE_CPU_ARM64 = 0x0100000C };
 enum { APPLE_PAGE = 16384 };   // arm64's page: universal slices start at multiples of it
@@ -5133,25 +5384,75 @@ static i32 apple_link_stubs(const toolchain* tc, b32 ios, char** out, i32 cap) {
     return apple_stubs(tc, &imports, ios ? APPLE_IOS : APPLE_MACOS, out, cap);
 }
 
-// out/gen/shaders_ids.h: the shader id enum alone (BMF_SHADER_<NAME> in name order, as the
-// backends' generated headers number them), for the Apple runtimes, which have no GPU backend
-// until Metal (3-43) and still compile draw2d. From the names of shaders/*.bsl; written only when
-// its text changes.
-static void apple_shader_ids(const toolchain* tc) {
+// out/gen/shaders_metal.h (task 3-43): the shader ids in name order (the same enum as the other
+// backends' headers), each shader's MSL text from shader.exe (out/gen/shaders/msl/<name>.metal,
+// 3-05) as a C string, and its resource masks from the text's `// bmf_resources uniform_mask=0x...
+// texture_mask=0x... sampler_mask=0x...` line (the Metal backend checks bind sets against them).
+// The Metal backend compiles the text at run time (D-14 as amended 2026-12-06: no Apple shader
+// compiler on Windows). Written only when its text changes. Returns 0, or 1 after printing why.
+static i32 generate_shaders_metal(const toolchain* tc) {
+    static const char* const msl_ext[] = { ".metal", 0 };
     char* items[256];
-    path_list list = { items, 0, 256 };
-    static const char* const exts[] = { ".bsl", 0 };
-    list_files(&list, cat2(tc->root, "\\shaders"), exts);
-    sort_paths(&list);
-    sbuf out = sb_make(4096);
-    sb_put(&out, "// Generated by build.c from the names of shaders/*.bsl (task 3-40). Do not edit.\n"
-                 "// The shader ids alone, for builds without a GPU backend that draws (macOS and iOS until 3-43).\n"
-                 "#ifndef BMF_SHADER_ID_ENUM\n#define BMF_SHADER_ID_ENUM\ntypedef enum bmf_shader_id {\n");
-    for (i32 s = 0; s < list.count; s++) {
-        sb_put(&out, "    "); sb_put_shader_enum(&out, "BMF_SHADER_", shader_name_of(list.items[s], "")); sb_put(&out, " = "); sb_put_i64(&out, s); sb_put(&out, ",\n");
+    path_list generated = { items, 0, 256 };
+    list_files(&generated, cat2(tc->root, "\\out\\gen\\shaders\\msl"), msl_ext);
+    sort_paths(&generated);
+    i32 count = generated.count;
+    sbuf out = sb_make(256 * 1024);
+    sbuf masks = sb_make(4096);
+    sb_put(&out, "// Generated by build.c from out/gen/shaders/msl/*.metal (shader.exe from the .bsl files, tasks 3-05, 3-43). Do not edit.\n");
+    sb_put(&out, "// Shader ids in name order (the same enum as the other backends' headers), each shader's MSL source and its\n");
+    sb_put(&out, "// resource masks {uniform, texture, sampler} (bit N = slot N, from the source's bmf_resources line).\n");
+    sb_put(&out, "#ifndef BMF_SHADERS_METAL_H\n#define BMF_SHADERS_METAL_H\n\n#ifndef BMF_SHADER_ID_ENUM\n#define BMF_SHADER_ID_ENUM\ntypedef enum bmf_shader_id {\n");
+    for (i32 i = 0; i < count; i++) {
+        sb_put(&out, "    "); sb_put_shader_enum(&out, "BMF_SHADER_", shader_name_of(items[i], ""));
+        sb_put(&out, " = "); sb_put_i64(&out, i); sb_put(&out, ",\n");
     }
-    sb_put(&out, "    BMF_SHADER_COUNT = "); sb_put_i64(&out, list.count); sb_put(&out, ",\n} bmf_shader_id;\n#endif\n");
-    write_if_changed(cat2(tc->root, "\\out\\gen\\shaders_ids.h"), out.buf, out.len);
+    sb_put(&out, "    BMF_SHADER_COUNT = "); sb_put_i64(&out, count); sb_put(&out, ",\n} bmf_shader_id;\n#endif\n\n");
+    sb_put(&out, "static const char* const gpu_metal_shader_names[BMF_SHADER_COUNT] = {\n");
+    for (i32 i = 0; i < count; i++) { sb_put(&out, "    "); sb_put_json(&out, shader_name_of(items[i], "")); sb_put(&out, ",\n"); }
+    sb_put(&out, "};\n\nstatic const char* const gpu_metal_shader_sources[BMF_SHADER_COUNT] = {\n");
+    for (i32 i = 0; i < count; i++) {
+        i64 len = 0;
+        char* text = (char*)read_file(items[i], &len);
+        if (!text) fail_json("read_failed", items[i]);
+        static const char* const keys[3] = { "uniform_mask=0x", "texture_mask=0x", "sampler_mask=0x" };
+        u32 values[3] = { 0, 0, 0 };
+        b32 found = contains(text, "// bmf_resources ");
+        for (i32 k = 0; k < 3 && found; k++) {
+            const char* at = text;
+            while (*at && !starts_with(at, keys[k])) at++;
+            if (!*at) { found = 0; break; }
+            at += cstr_len(keys[k]);
+            for (; (*at >= '0' && *at <= '9') || (*at >= 'a' && *at <= 'f'); at++) values[k] = values[k] * 16 + (u32)(*at <= '9' ? *at - '0' : *at - 'a' + 10);
+        }
+        if (!found) {
+            out_line(cat3("{\"build\":\"fail\",\"error\":\"shader_metal\",\"detail\":\"no bmf_resources line in ", slashes_forward(items[i]), "\"}"));
+            return 1;
+        }
+        sb_put(&masks, "    { "); sb_put_hex32(&masks, values[0]); sb_put(&masks, "u, "); sb_put_hex32(&masks, values[1]); sb_put(&masks, "u, "); sb_put_hex32(&masks, values[2]); sb_put(&masks, "u },\n");
+        sb_put(&out, "    \"");
+        for (i64 k = 0; k < len; k++) {
+            char c = text[k];
+            if (c == '\r') continue;
+            if (c == '\n') { sb_put(&out, "\\n\"\n    \""); continue; }
+            if (c == '\"' || c == '\\') sb_put_char(&out, '\\');
+            sb_put_char(&out, c);
+        }
+        sb_put(&out, "\",\n");
+    }
+    sb_put(&out, "};\n\nstatic const u32 gpu_metal_shader_resources[BMF_SHADER_COUNT][3] = {\n");
+    sb_put(&out, masks.buf);
+    sb_put(&out, "};\n\n#endif\n");
+    write_if_changed(cat2(tc->root, "\\out\\gen\\shaders_metal.h"), out.buf, out.len);
+    return 0;
+}
+
+// The Apple shader header: shader.exe's MSL for shaders/*.bsl (emit_shaders, as linux_shaders
+// does for SPIR-V; no d3dcompiler), then shaders_metal.h. Returns 0, or 1 (errors printed).
+static i32 apple_shaders(const toolchain* tc) {
+    i32 count = 0;
+    if (emit_shaders(tc, &EMIT_RUNTIME, &count) == SHADERS_FAILED) return 1;
+    return generate_shaders_metal(tc);
 }
 
 // ---------------------------------------------------------------- Mach-O reader (apple_build)
@@ -5169,6 +5470,7 @@ typedef struct {
     i32 load_commands;
     i32 dylibs;
     i32 imports;             // undefined external symbols
+    i32 weak_imports;        // of them weak references (N_WEAK_REF: os_sync_*, AudioToolbox, CoreAudio)
     u32 minos, sdk;          // LC_BUILD_VERSION, X.Y.Z as xxxx.yy.zz nibbles
     u64 entry_offset;        // LC_MAIN
     i64 signature_offset, signature_size;
@@ -5196,7 +5498,8 @@ static char* apple_version_text(u32 v) {
 // magic 0xfade0c02) uses SHA-256 (hashType 2, 32-byte hashes), covers the file up to the
 // signature (codeLimit = the signature's offset), has one hash per page (pageSize log2) and each
 // hash equals SHA-256 of that page of the file (the last page short); ad-hoc (CS_ADHOC 0x2); the
-// executable segment (execSeg*) is __TEXT and marked main binary (version 0x20400 and later).
+// executable segment (execSeg*) is __TEXT and marked main binary (version 0x20400 and later); the
+// identifier is `identifier` when given (the output's file name: no build path in the binary).
 static i32 apple_signature_problems(const u8* data, i64 len, i64 offset, i64 size, u64 text_offset, u64 text_size, const char* identifier, apple_slice_info* info, sbuf* problems) {
     i32 found = 0;
     if (offset <= 0 || size < 12 || offset + size > len || (offset & 15) != 0) { apple_problem(problems, &found, "code signature: LC_CODE_SIGNATURE outside the file or not 16-byte aligned", 0); return found; }
@@ -5273,6 +5576,7 @@ static i32 apple_macho_problems(const u8* data, i64 len, const apple_slice_rules
     if (32 + (u64)sizeofcmds > (u64)len) { apple_problem(problems, &found, "load commands run past the file", 0); return found; }
     info->load_commands = (i32)ncmds;
     const char* dylibs[64];
+    b32 dylib_weak[64];   // LC_LOAD_WEAK_DYLIB (task 3-44): allowed only when every symbol bound to it is a weak reference
     i32 dylib_count = 0;
     b32 build_version = 0, main_seen = 0, dylinker = 0;
     u64 text_offset = 0, text_size = 0, text_vmaddr = 0, linkedit_end = 0;
@@ -5309,11 +5613,16 @@ static i32 apple_macho_problems(const u8* data, i64 len, const apple_slice_rules
         } else if (cmd == 0xC && cmdsize >= 24) {   // LC_LOAD_DYLIB
             u32 name = read_u32_le(lc + 8);
             const char* path = name < cmdsize ? (const char*)lc + name : "";
-            if (dylib_count < 64) dylibs[dylib_count++] = path;
+            if (dylib_count < 64) { dylib_weak[dylib_count] = 0; dylibs[dylib_count++] = path; }
             if (!apple_library_find(imports, rules->platform, path)) apple_problem(problems, &found, "a dylib that apple_imports.txt does not list for the platform: ", path);
-        } else if (cmd == 0x80000018 || cmd == 0x8000001F || cmd == 0x80000023 || cmd == 0x80000020) {   // LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LOAD_UPWARD_DYLIB, LC_LAZY_LOAD_DYLIB
-            apple_problem(problems, &found, "a weak, re-exported, upward or lazy dylib", 0);
-            if (dylib_count < 64) dylibs[dylib_count++] = "";
+        } else if (cmd == 0x80000018 && cmdsize >= 24) {   // LC_LOAD_WEAK_DYLIB: the linker's choice when every symbol from it is weak (task 3-44: AudioToolbox, CoreAudio)
+            u32 name = read_u32_le(lc + 8);
+            const char* path = name < cmdsize ? (const char*)lc + name : "";
+            if (dylib_count < 64) { dylib_weak[dylib_count] = 1; dylibs[dylib_count++] = path; }
+            if (!apple_library_find(imports, rules->platform, path)) apple_problem(problems, &found, "a dylib that apple_imports.txt does not list for the platform: ", path);
+        } else if (cmd == 0x8000001F || cmd == 0x80000023 || cmd == 0x20) {   // LC_REEXPORT_DYLIB, LC_LOAD_UPWARD_DYLIB, LC_LAZY_LOAD_DYLIB
+            apple_problem(problems, &found, "a re-exported, upward or lazy dylib", 0);
+            if (dylib_count < 64) { dylib_weak[dylib_count] = 0; dylibs[dylib_count++] = ""; }
         } else if (cmd == 0x8000001C) {   // LC_RPATH
             apple_problem(problems, &found, "an LC_RPATH (the runtime loads nothing by search path)", 0);
         } else if (cmd == 0x1D && cmdsize >= 16) {   // LC_CODE_SIGNATURE
@@ -5346,6 +5655,8 @@ static i32 apple_macho_problems(const u8* data, i64 len, const apple_slice_rules
         const apple_library* library = apple_library_find(imports, rules->platform, dylibs[ordinal - 1]);
         if (library && !apple_library_has(library, name, x86_64))
             apple_problem(problems, &found, cat3("an import apple_imports.txt does not list for ", dylibs[ordinal - 1], ": "), name);
+        if (dylib_weak[ordinal - 1] && !(desc & 0x40)) apple_problem(problems, &found, cat3("a strong import from the weak dylib ", dylibs[ordinal - 1], ": "), name);   // N_WEAK_REF
+        if (desc & 0x40) info->weak_imports++;
     }
     if (!signature_offset) apple_problem(problems, &found, "no LC_CODE_SIGNATURE (arm64 macOS refuses unsigned code)", 0);
     else {
@@ -5445,6 +5756,18 @@ static char* apple_info_plist(const char* game, b32 ios) {
         sb_put(&b, "\t<key>UIRequiredDeviceCapabilities</key>\n\t<array>\n\t\t<string>arm64</string>\n\t\t<string>metal</string>\n\t</array>\n");
         sb_put(&b, "\t<key>UIRequiresFullScreen</key>\n\t<true/>\n");
         sb_put(&b, "\t<key>UIStatusBarHidden</key>\n\t<true/>\n");
+        // Task 3-45: every orientation the device allows (the game reads its view size), indirect
+        // pointer events from an iPad trackpad as touches (UITouchTypeIndirectPointer).
+        sb_put(&b, "\t<key>UISupportedInterfaceOrientations</key>\n\t<array>\n\t\t<string>UIInterfaceOrientationPortrait</string>\n"
+                   "\t\t<string>UIInterfaceOrientationLandscapeLeft</string>\n\t\t<string>UIInterfaceOrientationLandscapeRight</string>\n\t</array>\n");
+        sb_put(&b, "\t<key>UISupportedInterfaceOrientations~ipad</key>\n\t<array>\n\t\t<string>UIInterfaceOrientationPortrait</string>\n"
+                   "\t\t<string>UIInterfaceOrientationPortraitUpsideDown</string>\n\t\t<string>UIInterfaceOrientationLandscapeLeft</string>\n"
+                   "\t\t<string>UIInterfaceOrientationLandscapeRight</string>\n\t</array>\n");
+        sb_put(&b, "\t<key>UIApplicationSupportsIndirectInputEvents</key>\n\t<true/>\n");
+        // Task 3-45a: game controllers (the extended gamepad profile apple_gamepad.c reads),
+        // declared as Apple asks of games that take them.
+        sb_put(&b, "\t<key>GCSupportsControllerUserInteraction</key>\n\t<true/>\n");
+        sb_put(&b, "\t<key>GCSupportedGameControllers</key>\n\t<array>\n\t\t<dict>\n\t\t\t<key>ProfileName</key>\n\t\t\t<string>ExtendedGamepad</string>\n\t\t</dict>\n\t</array>\n");
     } else {
         sb_put(&b, "\t<key>LSMinimumSystemVersion</key>\n\t<string>11.0</string>\n");
         sb_put(&b, "\t<key>NSHighResolutionCapable</key>\n\t<true/>\n");
@@ -5496,8 +5819,8 @@ static i32 command_apple(const toolchain* tc, b32 ios, const char* config, const
     static apple_imports imports;
     char* stubs[APPLE_MAX_LIBRARIES];
     const char* error = 0;
-    apple_shader_ids(tc);   // draw2d names the shader ids (no backend until 3-43)
-    if (bake_step(tc, game_dir, 0) != 0) error = "bake_failed";
+    if (apple_shaders(tc) != 0) error = "shader_failed";   // the Metal backend's MSL (task 3-43)
+    else if (bake_step(tc, game_dir, 0) != 0) error = "bake_failed";
     else if (apple_imports_read(tc, &imports) != 0 || apple_stubs(tc, &imports, platform, stubs, APPLE_MAX_LIBRARIES) < 0) error = "apple_stub_failed";
     if (error) {
         sbuf f = sb_make(1024);
@@ -5582,6 +5905,273 @@ static i32 command_apple(const toolchain* tc, b32 ios, const char* config, const
     return failed ? 1 : 0;
 }
 
+// The FPU mode at thread start in an Apple slice (task 3-42, D-37 rule 10): llvm-objdump -d of
+// APPLE_FPU_SYMBOLS. apple_thread_main (apple_core.c's trampoline) must write the mode (arm64:
+// `msr FPCR`; x86_64: `ldmxcsr`, or a call of bmf_fpu_setup when that writes it) before its first
+// indirect call (the thread's function), and the main thread's start (bmf_platform_init, or
+// bmf_apple_entry / bmf_apple_main where LTO inlined it) must write it. Pure text: apple_build
+// runs it on each slice and on fixtures with the writes removed.
+static const char APPLE_FPU_SYMBOLS[] = "_apple_thread_main,_bmf_platform_init,_bmf_apple_entry,_bmf_apple_main,_bmf_fpu_setup";
+static i32 apple_fpu_problems(const char* text, b32 x86_64, sbuf* problems) {
+    enum { FUNCTION_MAX = 8 };
+    struct { char name[64]; i32 first_write, first_setup_call, first_indirect; } f[FUNCTION_MAX];
+    i32 count = 0, line = 0;
+    for (const char* c = text; *c; line++) {
+        const char* end = c;
+        while (*end && *end != '\n') end++;
+        const char* open = c;
+        while (open < end && *open != '<') open++;
+        if (c[0] != ' ' && open < end && end > c && end[-1] == ':' && count < FUNCTION_MAX) {   // "0000000100000980 <_apple_thread_main>:"
+            i32 n = 0;
+            for (const char* p = open + 1; p < end && *p != '>' && n < 63; p++) f[count].name[n++] = *p;
+            f[count].name[n] = 0;
+            f[count].first_write = f[count].first_setup_call = f[count].first_indirect = 1 << 30;
+            count++;
+        } else if (count > 0) {
+            b32 write = 0, setup_call = 0, indirect = 0;
+            for (const char* p = c; p < end; p++) {
+                if (x86_64 && starts_with(p, "ldmxcsr")) write = 1;
+                if (!x86_64 && (starts_with(p, "msr\tFPCR") || starts_with(p, "msr\tfpcr") || starts_with(p, "msr FPCR") || starts_with(p, "msr fpcr"))) write = 1;
+                if ((starts_with(p, "bl\t") || starts_with(p, "callq\t") || starts_with(p, "call\t")) && contains_before_newline(p, "<_bmf_fpu_setup>")) setup_call = 1;
+                if (starts_with(p, "blr\t") || starts_with(p, "callq\t*") || starts_with(p, "call\t*")) indirect = 1;
+            }
+            if (write && f[count - 1].first_write > line) f[count - 1].first_write = line;
+            if (setup_call && f[count - 1].first_setup_call > line) f[count - 1].first_setup_call = line;
+            if (indirect && f[count - 1].first_indirect > line) f[count - 1].first_indirect = line;
+        }
+        c = *end ? end + 1 : end;
+    }
+    b32 setup_writes = 0;
+    for (i32 i = 0; i < count; i++) if (cstr_eq(f[i].name, "_bmf_fpu_setup") && f[i].first_write < (1 << 30)) setup_writes = 1;
+    b32 thread_ok = 0, init_ok = 0, thread_seen = 0;
+    for (i32 i = 0; i < count; i++) {
+        i32 first = f[i].first_write;
+        if (setup_writes && f[i].first_setup_call < first) first = f[i].first_setup_call;
+        if (cstr_eq(f[i].name, "_apple_thread_main")) { thread_seen = 1; thread_ok = first < (1 << 30) && first < f[i].first_indirect; }
+        else if (!cstr_eq(f[i].name, "_bmf_fpu_setup")) init_ok |= first < (1 << 30);
+    }
+    const char* reg = x86_64 ? "MXCSR (ldmxcsr)" : "FPCR (msr FPCR)";
+    i32 found = 0;
+    if (!thread_seen) { sb_put(problems, "FPU: no apple_thread_main in the disassembly; "); found++; }
+    else if (!thread_ok) { sb_put(problems, cat3("FPU: apple_thread_main does not write ", reg, " before calling the thread's function: threads would inherit their creator's FP mode; ")); found++; }
+    if (!init_ok) { sb_put(problems, cat3("FPU: the main thread's start (bmf_platform_init, bmf_apple_entry or bmf_apple_main) does not write ", reg, "; ")); found++; }
+    return found;
+}
+
+// Task 3-44: the CoreAudio render callback (apple_audio_on_render, apple_audio.c) runs on the
+// unit's I/O thread, which we did not make: it must save that thread's FPU control (arm64: mrs
+// FPCR; x86_64: stmxcsr; or a call to bmf_fpu_save at -O0), set bmf's (msr FPCR / ldmxcsr /
+// bmf_fpu_setup) and put the saved value back after its last call, before every return (msr FPCR /
+// ldmxcsr / bmf_fpu_restore): at each `ret` a write must have come after the last call. Appends
+// "<what>; " per problem; returns the count. Pure text: apple_build runs it on fixtures too.
+static const char APPLE_FPU_CALLBACK_SYMBOLS[] = "_apple_audio_on_render";
+static i32 apple_fpu_callback_problems(const char* text, b32 x86_64, sbuf* problems) {
+    b32 seen = 0, saved = 0, set = 0, restored = 0;
+    i32 returns = 0, bad_returns = 0;
+    for (const char* c = text; *c; ) {
+        const char* end = c;
+        while (*end && *end != '\n') end++;
+        const char* open = c;
+        while (open < end && *open != '<') open++;
+        if (c[0] != ' ' && open < end && end > c && end[-1] == ':') {   // "0000000100000974 <_apple_audio_on_render>:"
+            seen |= contains_before_newline(open, "<_apple_audio_on_render>:");
+        } else if (seen) {
+            b32 save = 0, write = 0, call = 0, ret = 0;
+            for (const char* p = c; p < end; p++) {
+                if (x86_64 && starts_with(p, "stmxcsr")) save = 1;
+                if (x86_64 && starts_with(p, "ldmxcsr")) write = 1;
+                if (!x86_64 && (starts_with(p, "mrs\t") || starts_with(p, "mrs ")) && (contains_before_newline(p, "FPCR") || contains_before_newline(p, "fpcr"))) save = 1;
+                if (!x86_64 && (starts_with(p, "msr\tFPCR") || starts_with(p, "msr\tfpcr") || starts_with(p, "msr FPCR") || starts_with(p, "msr fpcr"))) write = 1;
+                if (starts_with(p, "bl\t") || starts_with(p, "blr\t") || starts_with(p, "callq\t") || starts_with(p, "call\t")) {
+                    if (contains_before_newline(p, "<_bmf_fpu_save>")) save = 1;
+                    else if (contains_before_newline(p, "<_bmf_fpu_setup>") || contains_before_newline(p, "<_bmf_fpu_restore>")) write = 1;
+                    else call = 1;
+                }
+                if (starts_with(p, "ret\t") || starts_with(p, "retq") || (starts_with(p, "ret") && p + 3 == end)) ret = 1;
+            }
+            if (save && !set) saved = 1;
+            if (write && saved && !set) set = 1;
+            else if (write && set) restored = 1;
+            if (call) restored = 0;
+            if (ret) { returns++; if (!saved || !set || !restored) bad_returns++; }
+        }
+        c = *end ? end + 1 : end;
+    }
+    const char* reg = x86_64 ? "MXCSR (stmxcsr, ldmxcsr)" : "FPCR (mrs, msr FPCR)";
+    i32 found = 0;
+    if (!seen) { sb_put(problems, "FPU callback: no apple_audio_on_render in the disassembly; "); return 1; }
+    if (!saved || !set) { sb_put(problems, cat3("FPU callback: apple_audio_on_render does not save and set ", reg, " before rendering; ")); found++; }
+    if (returns == 0 || bad_returns > 0) { sb_put(problems, cat3("FPU callback: apple_audio_on_render returns without restoring the caller's ", reg, " after its last call (the unit's I/O thread would keep bmf's mode); ")); found++; }
+    return found;
+}
+
+// Test-runner-only imports (apple_imports.txt's runner line): no runtime binary may import them.
+static const char* const APPLE_RUNNER_ONLY[] = { "_fork", "_execve", "_pipe", "_dup", "_dup2", "_waitpid", "_rmdir", "_ioctl", "_connect", "_poll", 0 };   // _connect, _poll: the iOS bridge (task 3-45a)
+
+// 1 when llvm-nm -u's output (one name per line, possibly indented) has the line `name`.
+static b32 apple_nm_has(const char* text, const char* name) {
+    i32 n = cstr_len(name);
+    for (const char* c = text; *c;) {
+        while (*c == ' ' || *c == '\t') c++;
+        const char* end = c;
+        while (*end && *end != '\n' && *end != '\r') end++;
+        if (end - c == n && starts_with(c, name)) return 1;
+        while (*end == '\n' || *end == '\r') end++;
+        c = end;
+    }
+    return 0;
+}
+
+// The unit-test runner for macOS (task 3-42): out/test/macos-debug/test, our universal file of
+// the x86_64 and arm64 debug runners (BIN_TESTS; slices in out/test/macos-debug/<arch>/test, each
+// built when its inputs changed and read by apple_macho_problems with the identifier "test").
+// Nothing here runs it (O-9). On a Mac, from a copy of the framework folder (the tests read
+// tests/, games/ and shaders/ by relative path): `out/test/macos-debug/test` and
+// `arch -x86_64 out/test/macos-debug/test` (docs/setup.md 7b). Returns its path, or 0 after
+// appending the problem.
+static const char* apple_test_runner(const toolchain* tc, i64* universal_bytes, sbuf* problems) {
+    static apple_imports imports;
+    if (apple_imports_read(tc, &imports) != 0) { sb_put(problems, "apple_imports.txt (line above); "); return 0; }
+    if (apple_shaders(tc) != 0) { sb_put(problems, "the Metal shader header (lines above); "); return 0; }
+    char* dir = cat2(tc->root, "\\out\\test\\macos-debug");
+    const u8* data[2] = { 0, 0 };
+    i64 lengths[2] = { 0, 0 };
+    for (i32 i = 0; i < 2; i++) {
+        const apple_slice* slice = &APPLE_SLICES_MACOS[i];
+        binary_desc d = { BIN_TESTS, "tests", 0, 0, cat3(tc->root, "\\out\\gen\\test\\macos-debug\\", slice->arch), cat3(dir, "\\", cat2(slice->arch, "\\test")), 0, slice->target };
+        if (build_binary(tc, &d) == BUILD_FAILED) { sb_put(problems, cat3("the macOS ", slice->arch, " test runner does not build (lines above); ")); return 0; }
+        apple_slice_rules rules = { slice->cputype, APPLE_MACOS, "test" };
+        apple_slice_info info;
+        if (apple_check(d.out_file, &rules, &imports, &info) != 0) { sb_put(problems, cat3("the macOS ", slice->arch, " test runner fails the Mach-O rules (line above); ")); return 0; }
+        data[i] = read_file(d.out_file, &lengths[i]);
+    }
+    i64 fat_len = 0;
+    u8* fat = apple_fat_write(data, lengths, 2, &fat_len);
+    char* path = cat2(dir, "\\test");
+    write_if_changed(path, fat, fat_len);
+    *universal_bytes = fat_len;
+    return path;
+}
+
+// The Objective-C bridge (task 3-41): its call-shape table and the ABI rule, for apple_build.
+#include "src/platform/apple/apple_objc.h"
+
+// The Objective-C bridge's call shapes in a built probe slice (task 3-41). `indirect` is
+// llvm-objdump --macho --indirect-symbols (the __stubs lines "0x<address> <index> <name>"),
+// `disassembly` is llvm-objdump -d of every probe_shape_<row name> function. Each function must
+// call or tail-jump to the stub of objc_msgSend_stret where the ABI rule says so
+// (apple_objc_send_for: x86_64 and a struct over 16 bytes) and to objc_msgSend everywhere else,
+// never both: the compiled wrappers are checked, not only their table rows (apple_objc.h).
+// Appends "<what>; " per problem; returns the count. Pure text: apple_build runs it on fixtures.
+static i32 apple_shape_problems(const char* disassembly, const char* indirect, b32 x86_64, sbuf* problems) {
+    u64 plain = 0, stret = 0;
+    b32 in_stubs = 0;
+    for (const char* c = indirect; *c;) {
+        const char* end = c;
+        while (*end && *end != '\n') end++;
+        if (starts_with(c, "Indirect symbols for ")) in_stubs = contains_before_newline(c, "(__TEXT,__stubs)");
+        else if (in_stubs && starts_with(c, "0x")) {
+            u64 address = 0;
+            const char* p = c + 2;
+            for (; (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'); p++) address = address * 16 + (u64)(*p <= '9' ? *p - '0' : *p - 'a' + 10);
+            const char* name = end;
+            while (name > c && name[-1] != ' ') name--;
+            i32 n = (i32)(end - name);
+            if (n > 0 && name[n - 1] == '\r') n--;
+            if (n == 13 && bmf_memcmp(name, "_objc_msgSend", 13) == 0) plain = address;
+            if (n == 19 && bmf_memcmp(name, "_objc_msgSend_stret", 19) == 0) stret = address;
+        }
+        c = *end ? end + 1 : end;
+    }
+    i32 found = 0;
+    if (!plain) { sb_put(problems, "no objc_msgSend stub in the probe; "); return 1; }
+    for (i32 s = 0; s < APPLE_SHAPE_COUNT; s++) {
+        const char* name = APPLE_OBJC_SHAPES[s].name;
+        char* header = cat3("<_probe_shape_", name, ">:");
+        b32 seen = 0, inside = 0, calls_plain = 0, calls_stret = 0;
+        for (const char* c = disassembly; *c;) {
+            const char* end = c;
+            while (*end && *end != '\n') end++;
+            const char* last = end;
+            while (last > c && (last[-1] == '\r' || last[-1] == ' ')) last--;
+            b32 function_line = last - c >= 2 && last[-2] == '>' && last[-1] == ':';   // "0000000100000780 <_probe_shape_rect>:"
+            if (function_line) { inside = contains_before_newline(c, header); seen |= inside; }
+            else if (inside) {
+                // x86_64 "callq\t0x..." / "jmp\t0x..."; arm64 "bl\t0x..." / "b\t0x...".
+                const char* p = c;
+                while (p < end && *p != '\t') p++;
+                const char* mnemonic = p < end ? p + 1 : end;
+                b32 branch = starts_with(mnemonic, "callq\t0x") || starts_with(mnemonic, "jmp\t0x") || starts_with(mnemonic, "bl\t0x") || starts_with(mnemonic, "b\t0x");
+                if (branch) {
+                    const char* q = mnemonic;
+                    while (*q != 'x') q++;
+                    u64 target = 0;
+                    for (q++; (*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'f'); q++) target = target * 16 + (u64)(*q <= '9' ? *q - '0' : *q - 'a' + 10);
+                    if (target == plain) calls_plain = 1;
+                    if (stret && target == stret) calls_stret = 1;
+                }
+            }
+            c = *end ? end + 1 : end;
+        }
+        b32 wants_stret = apple_objc_send_for(APPLE_OBJC_SHAPES[s].ret, x86_64) == APPLE_SEND_STRET;
+        if (!seen) { sb_put(problems, cat3("probe_shape_", name, " not in the disassembly; ")); found++; }
+        else if (wants_stret && (!calls_stret || calls_plain)) { sb_put(problems, cat3("probe_shape_", name, ": a struct over 16 bytes on x86_64 must go through objc_msgSend_stret only; ")); found++; }
+        else if (!wants_stret && (!calls_plain || calls_stret)) { sb_put(problems, cat3("probe_shape_", name, x86_64 ? ": must go through objc_msgSend only (x86_64); " : ": must go through objc_msgSend only (arm64 has no stret); ")); found++; }
+    }
+    return found;
+}
+
+// The probe (tests/apple/objc_probe.c) for macOS (both slices, then our universal file
+// out/test/apple/objc_probe) and iOS (out/test/apple/objc_probe_ios): release flags, the same
+// stubs and link flags as the runtime. Writes each thin slice's path into slices[0..2] (macOS
+// x86_64, macOS arm64, iOS arm64). Returns 0, or 1 after appending the problem.
+static i32 apple_objc_probe_build(const toolchain* tc, char** slices, sbuf* problems) {
+    static apple_imports imports;
+    if (apple_imports_read(tc, &imports) != 0) { sb_put(problems, "apple_imports.txt (line above); "); return 1; }
+    char* dir = cat2(tc->root, "\\out\\test\\apple");
+    struct { const char* const* flags; i32 platform; const char* arch; } targets[3] = {
+        { FLAGS_MACOS_X64, APPLE_MACOS, "x86_64" }, { FLAGS_MACOS_ARM64, APPLE_MACOS, "arm64" }, { FLAGS_IOS_ARM64, APPLE_IOS, "ios-arm64" },
+    };
+    const u8* data[2] = { 0, 0 };
+    i64 lengths[2] = { 0, 0 };
+    for (i32 t = 0; t < 3; t++) {
+        char* stubs[APPLE_MAX_LIBRARIES];
+        i32 stub_count = apple_stubs(tc, &imports, targets[t].platform, stubs, APPLE_MAX_LIBRARIES);
+        if (stub_count < 0) { sb_put(problems, "the stubs failed; "); return 1; }
+        slices[t] = cat3(dir, "\\", cat2(targets[t].arch, "\\objc_probe"));
+        make_dirs(path_dir(slices[t]));
+        const char* items[128];
+        arg_list a = { items, 0 };
+        args_add(&a, tc->clang);
+        args_add_all(&a, FLAGS_COMMON);
+        args_add_all(&a, targets[t].flags);
+        args_add_all(&a, FLAGS_APPLE_RELEASE);
+        args_add(&a, cat2("-I", slashes_forward(tc->root)));
+        args_add(&a, slashes_forward(cat2(tc->root, "\\tests\\apple\\objc_probe.c")));
+        args_add(&a, "-o");
+        args_add(&a, slashes_forward(slices[t]));   // identifier "objc_probe" (ld64.lld cuts at the last '/')
+        args_add_all(&a, LINK_APPLE_EXE);
+        for (i32 i = 0; i < stub_count; i++) args_add(&a, stubs[i]);
+        check_banned(&a);
+        if (run_process(a.items, a.count, 0, 0) != 0) { sb_put(problems, cat3("the probe does not build for ", targets[t].arch, " (lines above); ")); return 1; }
+        apple_slice_rules rules = { t == 0 ? APPLE_CPU_X86_64 : APPLE_CPU_ARM64, targets[t].platform, "objc_probe" };
+        apple_slice_info info;
+        i64 len = 0;
+        u8* bytes = read_file(slices[t], &len);
+        if (!bytes) { sb_put(problems, "cannot read the probe; "); return 1; }
+        sbuf slice_problems = sb_make(4096);
+        apple_macho_problems(bytes, len, &rules, &imports, &info, &slice_problems);
+        if (slice_problems.len) sb_put(problems, cat3("objc_probe ", targets[t].arch, cat2(": ", slice_problems.buf)));
+        if (t < 2) { data[t] = bytes; lengths[t] = len; }
+    }
+    i64 fat_len = 0;
+    u8* fat = apple_fat_write(data, lengths, 2, &fat_len);
+    write_if_changed(cat2(dir, "\\objc_probe"), fat, fat_len);
+    i64 ios_len = 0;
+    u8* ios = read_file(slices[2], &ios_len);
+    if (ios) write_if_changed(cat2(dir, "\\objc_probe_ios"), ios, ios_len);
+    return problems->len ? 1 : 0;
+}
 
 // The fixture copy of `data` with one change, for apple_build's planted cases.
 static u8* apple_fixture_copy(const u8* data, i64 len) {
@@ -5621,7 +6211,7 @@ static i32 host_check_apple_build(const toolchain* tc) {
             sb_put(&problems, cat3("games/", runs[r].game, cat3(runs[r].ios ? " ios " : " macos ", runs[r].config, " does not build (lines above); ")));
     }
     if (problems.len) {
-        sbuf fail = sb_make(problems.len + 256);
+        sbuf fail = sb_make(2 * problems.len + 256);
         sb_put(&fail, "\"ok\":0,\"detail\":"); sb_put_json(&fail, problems.buf);
         host_check_line("apple_build", fail.buf);
         return 1;
@@ -5629,6 +6219,11 @@ static i32 host_check_apple_build(const toolchain* tc) {
     static apple_imports imports;
     if (apple_imports_read(tc, &imports) != 0) { host_check_line("apple_build", "\"ok\":0,\"detail\":\"apple_imports.txt (line above)\""); return 1; }
     i32 slices_checked = 0, objdump_checked = 0, signed_pages = 0, bundles = 0;
+    i32 fpu_checked = 0, fpu_callback_checked = 0;
+    char* fixture_callback_arm64 = 0;    // a release slice's disassembly of apple_audio_on_render (task 3-44)
+    char* fixture_callback_x86_64 = 0;
+    char* fixture_fpu_arm64 = 0;   // a slice's disassembly of APPLE_FPU_SYMBOLS, for the FPU fixtures (task 3-42)
+    char* fixture_fpu_x86_64 = 0;
     i64 hello_universal = 0, hello_ios = 0, hello_arm64 = 0, hello_x86_64 = 0;
     u8* fixture_slice = 0;   // hello's macOS release arm64 slice
     i64 fixture_slice_len = 0;
@@ -5675,6 +6270,37 @@ static i32 host_check_apple_build(const toolchain* tc) {
             i32 lines = 0;
             for (const char* c = text; *c; c++) lines += *c == '\n';
             if (lines != info.imports) sb_put(&problems, cat3("llvm-nm -u ", slashes_forward(thin), ": a different import count than the reader's; "));
+            for (i32 k = 0; APPLE_RUNNER_ONLY[k]; k++)   // task 3-42: the test runner's process calls never in a runtime
+                if (apple_nm_has(text, APPLE_RUNNER_ONLY[k])) sb_put(&problems, cat3(slashes_forward(thin), ": imports the test-runner-only ", cat2(APPLE_RUNNER_ONLY[k], "; ")));
+            // Task 3-45: the iOS runtime enters through UIKit, pumps the run loop and logs through NSLog; macOS does none of it.
+            if (runs[r].ios && (!apple_nm_has(text, "_UIApplicationMain") || !apple_nm_has(text, "_CFRunLoopRunInMode") || !apple_nm_has(text, "_NSLog")))
+                sb_put(&problems, cat3(slashes_forward(thin), ": the iOS runtime does not import UIApplicationMain, CFRunLoopRunInMode and NSLog (ios_main.c)", "; "));
+            if (!runs[r].ios && (apple_nm_has(text, "_UIApplicationMain") || apple_nm_has(text, "_NSLog")))
+                sb_put(&problems, cat3(slashes_forward(thin), ": a macOS runtime imports UIKit's UIApplicationMain or NSLog", "; "));
+            // Task 3-42: the FPU mode at the main thread's start and in the thread trampoline.
+            {
+                static char disassembly[1 << 20];
+                const char* dis[5] = { llvm_tool(tc, "llvm-objdump"), "-d", "--no-show-raw-insn", cat2("--disassemble-symbols=", APPLE_FPU_SYMBOLS), thin };
+                b32 x86_64 = cputypes[s] == APPLE_CPU_X86_64;
+                if (run_process(dis, 5, disassembly, (i32)sizeof disassembly) != 0) sb_put(&problems, cat3("llvm-objdump -d failed on ", slashes_forward(thin), "; "));
+                else {
+                    sbuf fpu = sb_make(1024);
+                    if (apple_fpu_problems(disassembly, x86_64, &fpu) == 0) fpu_checked++;
+                    else sb_put(&problems, cat3(slashes_forward(thin), ": ", fpu.buf));
+                    char** keep = x86_64 ? &fixture_fpu_x86_64 : &fixture_fpu_arm64;
+                    if (!*keep) { i32 m = cstr_len(disassembly); *keep = (char*)push(m + 1); bmf_memcpy(*keep, disassembly, m + 1); }
+                }
+                // Task 3-44: the CoreAudio render callback saves, sets and restores the FPU mode.
+                const char* dis_callback[5] = { llvm_tool(tc, "llvm-objdump"), "-d", "--no-show-raw-insn", cat2("--disassemble-symbols=", APPLE_FPU_CALLBACK_SYMBOLS), thin };
+                if (run_process(dis_callback, 5, disassembly, (i32)sizeof disassembly) != 0) sb_put(&problems, cat3("llvm-objdump -d failed on ", slashes_forward(thin), "; "));
+                else {
+                    sbuf fpu = sb_make(1024);
+                    if (apple_fpu_callback_problems(disassembly, x86_64, &fpu) == 0) fpu_callback_checked++;
+                    else sb_put(&problems, cat3(slashes_forward(thin), ": ", fpu.buf));
+                    char** keep = x86_64 ? &fixture_callback_x86_64 : &fixture_callback_arm64;
+                    if (!*keep && r == 0) { i32 m = cstr_len(disassembly); *keep = (char*)push(m + 1); bmf_memcpy(*keep, disassembly, m + 1); }
+                }
+            }
             if (ok) objdump_checked++;
             if (r == 0 && s == 1) { fixture_slice = thin_data; fixture_slice_len = thin_len; hello_arm64 = thin_len; }
             if (r == 0 && s == 0) hello_x86_64 = thin_len;
@@ -5694,6 +6320,9 @@ static i32 host_check_apple_build(const toolchain* tc) {
         if (!plist || !contains(plist, "<key>CFBundleExecutable</key>\n\t<string>game</string>") || !contains(plist, cat3("<string>", apple_bundle_id(runs[r].game), "</string>")) ||
             !contains(plist, runs[r].ios ? "<key>MinimumOSVersion</key>\n\t<string>14.0</string>" : "<key>LSMinimumSystemVersion</key>\n\t<string>11.0</string>"))
             sb_put(&problems, cat3(slashes_forward(app), ": Info.plist lacks the executable, the bundle id or the minimum OS", "; "));
+        if (runs[r].ios && (!plist || !contains(plist, "<key>UISupportedInterfaceOrientations</key>") || !contains(plist, "<key>UILaunchScreen</key>") ||
+                            !contains(plist, "<string>iPhoneOS</string>") || !contains(plist, "<string>ExtendedGamepad</string>")))
+            sb_put(&problems, cat3(slashes_forward(app), ": the iOS Info.plist lacks the orientations, the launch screen, iPhoneOS or the gamepad profile (tasks 3-45, 3-45a)", "; "));
         char* pak_source = cat3(tc->root, "\\out\\gen\\", cat2(runs[r].game, "\\game.pak"));
         char* pak_target = cat2(runs[r].ios ? app : cat2(contents, "\\Resources"), "\\game.pak");
         i64 source_len = 0, target_len = 0;
@@ -5774,7 +6403,122 @@ static i32 host_check_apple_build(const toolchain* tc) {
         if (code == 0 || !contains(output, "undefined symbol: strlen")) sb_put(&problems, "fixture stray_symbol: the link did not fail naming strlen; ");
         else fixtures++;
     }
-    sbuf result = sb_make(2048);
+    // The unit-test runner (task 3-42): both slices built, read by the Mach-O reader, universal.
+    i64 runner_bytes = 0;
+    const char* runner = apple_test_runner(tc, &runner_bytes, &problems);
+    // Task 3-42 fixtures, each must be caught. The FPU rule on the slices' own disassembly with
+    // the writes turned into reads (msr FPCR -> mrs, ldmxcsr -> stmxcsr).
+    for (i32 k = 0; k < 2; k++) {
+        const char* source = k == 0 ? fixture_fpu_arm64 : fixture_fpu_x86_64;
+        if (!source) { sb_put(&problems, "no disassembly for the FPU fixtures; "); continue; }
+        i32 m = cstr_len(source);
+        char* copy = (char*)push(m + 1);
+        bmf_memcpy(copy, source, m + 1);
+        for (i32 i = 0; i + 7 <= m; i++) {
+            if (k == 0 && (starts_with(copy + i, "msr\tFPCR") || starts_with(copy + i, "msr\tfpcr"))) { copy[i] = 'm'; copy[i + 1] = 'r'; copy[i + 2] = 's'; }
+            if (k == 1 && starts_with(copy + i, "ldmxcsr")) { copy[i] = 's'; copy[i + 1] = 't'; }
+        }
+        sbuf found = sb_make(1024);
+        if (apple_fpu_problems(copy, k == 1, &found) >= 1 && contains(found.buf, "apple_thread_main")) fixtures++;
+        else sb_put(&problems, cat3("fixture fpu_", k == 0 ? "arm64" : "x86_64", cat3(" not caught (", found.buf, "); ")));
+    }
+    // Task 3-44: the callback with its restore removed (the last FPCR / MXCSR write turned into a
+    // read) must be caught on both architectures.
+    for (i32 k = 0; k < 2; k++) {
+        const char* source = k == 0 ? fixture_callback_arm64 : fixture_callback_x86_64;
+        if (!source) { sb_put(&problems, "no disassembly for the FPU callback fixtures; "); continue; }
+        i32 m = cstr_len(source);
+        char* copy = (char*)push(m + 1);
+        bmf_memcpy(copy, source, m + 1);
+        i32 last = -1;
+        for (i32 i = 0; i + 7 <= m; i++)
+            if ((k == 0 && (starts_with(copy + i, "msr\tFPCR") || starts_with(copy + i, "msr\tfpcr"))) || (k == 1 && starts_with(copy + i, "ldmxcsr"))) last = i;
+        if (last >= 0 && k == 0) { copy[last] = 'm'; copy[last + 1] = 'r'; copy[last + 2] = 's'; }
+        if (last >= 0 && k == 1) { copy[last] = 's'; copy[last + 1] = 't'; }
+        sbuf found = sb_make(1024);
+        if (last >= 0 && apple_fpu_callback_problems(copy, k == 1, &found) >= 1 && contains(found.buf, "without restoring")) fixtures++;
+        else sb_put(&problems, cat3("fixture fpu_callback_", k == 0 ? "arm64" : "x86_64", cat3(" not caught (", found.buf, "); ")));
+    }
+    // The frame limit: APPLE_FRAME_LIMIT in apple_core.c equals the flag, and a 40 000-byte frame
+    // fails both a compile (-Werror) and an LTO link (-fatal_warnings).
+    {
+        i64 core_len = 0;
+        char* core = (char*)read_file(cat2(tc->root, "\\src\\platform\\apple\\apple_core.c"), &core_len);
+        const char* flag_value = &APPLE_FRAME_LIMIT_FLAG[20];   // after "-Wframe-larger-than="
+        i64 limit = 0;
+        for (const char* p = flag_value; *p >= '0' && *p <= '9'; p++) limit = limit * 10 + (*p - '0');
+        sbuf wanted = sb_make(64);
+        sb_put(&wanted, "APPLE_FRAME_LIMIT = "); sb_put_i64(&wanted, limit / 1024); sb_put(&wanted, " * 1024,");
+        if (!core || limit % 1024 != 0 || !contains(core, wanted.buf)) sb_put(&problems, cat3("apple_core.c's APPLE_FRAME_LIMIT is not ", APPLE_FRAME_LIMIT_FLAG, "'s value; "));
+        char* dir = cat2(tc->root, "\\out\\gen\\apple\\fixture");
+        make_dirs(dir);
+        char* source = cat2(dir, "\\big_frame.c");
+        const char* text = "// Generated by build.c (host check apple_build, task 3-42): a frame over the Apple limit.\n"
+                           "extern void big_frame_use(volatile char* p);\nvoid big_frame_use(volatile char* p) { p[0] = 1; }\n"
+                           "int bmf_apple_main(int argc, char** argv);\nint bmf_apple_main(int argc, char** argv) { volatile char big[40000]; big_frame_use(big); (void)argv; return big[argc]; }\n";
+        if (!write_file(source, text, cstr_len(text))) fail_json("write_failed", slashes_forward(source));
+        char* stubs[APPLE_MAX_LIBRARIES];
+        i32 stub_count = apple_stubs(tc, &imports, APPLE_MACOS, stubs, APPLE_MAX_LIBRARIES);
+        for (i32 lto = 0; lto < 2; lto++) {
+            const char* items[64];
+            arg_list a = { items, 0 };
+            args_add(&a, tc->clang);
+            args_add_all(&a, FLAGS_COMMON);
+            args_add_all(&a, FLAGS_MACOS_ARM64);
+            args_add(&a, lto ? "-O2" : "-O0");
+            if (lto) { args_add(&a, "-flto"); args_add(&a, "-Wno-error"); args_add_all(&a, LINK_APPLE_EXE); }   // -Wno-error: the compile passes; the LTO link must refuse
+            else { args_add(&a, "-c"); args_add(&a, "-Wno-unused-command-line-argument"); }   // -fuse-ld is unused by -c
+            args_add(&a, source);
+            args_add(&a, "-o");
+            args_add(&a, slashes_forward(cat2(dir, lto ? "\\big_frame" : "\\big_frame.o")));
+            if (lto) for (i32 i = 0; i < stub_count; i++) args_add(&a, stubs[i]);
+            static char output[16384];
+            i32 code = run_process(a.items, a.count, output, (i32)sizeof output);
+            if (code != 0 && contains(output, "stack frame size") && contains(output, "exceeds limit (32768)")) fixtures++;
+            else sb_put(&problems, cat3("fixture big_frame_", lto ? "lto_link" : "compile", ": a 40000-byte frame was not refused; "));
+        }
+    }
+    // The test runner imports the runner-only calls (the detector works on a real binary).
+    if (runner) {
+        static char nm_text[1 << 18];
+        const char* nm[3] = { llvm_tool(tc, "llvm-nm"), "-u", slashes_forward(cat2(tc->root, "\\out\\test\\macos-debug\\arm64\\test")) };
+        if (run_process(nm, 3, nm_text, (i32)sizeof nm_text) == 0 && apple_nm_has(nm_text, "_fork") && apple_nm_has(nm_text, "_execve")) fixtures++;
+        else sb_put(&problems, "fixture runner_only: the test runner's _fork/_execve imports were not seen; ");
+    }
+    // The Objective-C bridge (task 3-41): tests/apple/objc_probe.c for the three slices (checked by
+    // the reader like the runtime), then every call shape's compiled path in each slice
+    // (apple_shape_problems), and x86_64 imports objc_msgSend_stret. Fixtures: each slice's text
+    // checked against the other architecture's rule must fail (the checker tells them apart).
+    i32 shapes_checked = 0, probe_slices = 0;
+    {
+        char* probe[3] = { 0, 0, 0 };
+        static char indirect[3][1 << 16];
+        static char disassembly[3][1 << 18];
+        if (apple_objc_probe_build(tc, probe, &problems) == 0) {
+            sbuf symbols = sb_make(4096);
+            sb_put(&symbols, "--disassemble-symbols=");
+            for (i32 s = 0; s < APPLE_SHAPE_COUNT; s++) { if (s) sb_put_char(&symbols, ','); sb_put(&symbols, "_probe_shape_"); sb_put(&symbols, APPLE_OBJC_SHAPES[s].name); }
+            for (i32 t = 0; t < 3; t++) {
+                const char* list[4] = { llvm_tool(tc, "llvm-objdump"), "--macho", "--indirect-symbols", probe[t] };
+                const char* dis[5] = { llvm_tool(tc, "llvm-objdump"), "-d", "--no-show-raw-insn", symbols.buf, probe[t] };
+                if (run_process(list, 4, indirect[t], (i32)sizeof indirect[t]) != 0 || run_process(dis, 5, disassembly[t], (i32)sizeof disassembly[t]) != 0) {
+                    sb_put(&problems, cat3("llvm-objdump failed on ", slashes_forward(probe[t]), "; "));
+                    continue;
+                }
+                probe_slices++;
+                if (apple_shape_problems(disassembly[t], indirect[t], t == 0, &problems) == 0) shapes_checked += APPLE_SHAPE_COUNT;
+                if ((t == 0) != (contains(indirect[t], "_objc_msgSend_stret") != 0)) sb_put(&problems, cat3("objc_probe ", slashes_forward(probe[t]), t == 0 ? ": x86_64 does not import objc_msgSend_stret; " : ": arm64 imports objc_msgSend_stret; "));
+            }
+            if (probe_slices == 3) {
+                for (i32 t = 0; t < 2; t++) {   // x86_64's text under arm64's rule, arm64's under x86_64's
+                    sbuf found = sb_make(4096);
+                    if (apple_shape_problems(disassembly[t], indirect[t], t == 1, &found) >= 2 && contains(found.buf, "probe_shape_rect")) fixtures++;
+                    else sb_put(&problems, cat3("fixture shape_rule_", t == 0 ? "x86_64_as_arm64" : "arm64_as_x86_64", cat3(" not caught (", found.buf, "); ")));
+                }
+            }
+        }
+    }
+    sbuf result = sb_make(2 * problems.len + 2048);   // the detail is JSON-escaped
     sb_put(&result, problems.len ? "\"ok\":0" : "\"ok\":1");
     sb_put(&result, ",\"bundles\":"); sb_put_i64(&result, bundles);
     sb_put(&result, ",\"slices_checked\":"); sb_put_i64(&result, slices_checked);
@@ -5784,6 +6528,11 @@ static i32 host_check_apple_build(const toolchain* tc) {
     sb_put(&result, ",\"hello_release_arm64_bytes\":"); sb_put_i64(&result, hello_arm64);
     sb_put(&result, ",\"hello_release_x86_64_bytes\":"); sb_put_i64(&result, hello_x86_64);
     sb_put(&result, ",\"hello_release_ios_bytes\":"); sb_put_i64(&result, hello_ios);
+    sb_put(&result, ",\"test_runner_universal_bytes\":"); sb_put_i64(&result, runner ? runner_bytes : 0);
+    sb_put(&result, ",\"fpu_checked\":"); sb_put_i64(&result, fpu_checked);
+    sb_put(&result, ",\"fpu_callback_checked\":"); sb_put_i64(&result, fpu_callback_checked);
+    sb_put(&result, ",\"objc_probe_slices\":"); sb_put_i64(&result, probe_slices);
+    sb_put(&result, ",\"objc_shapes_checked\":"); sb_put_i64(&result, shapes_checked);
     sb_put(&result, ",\"fixtures\":"); sb_put_i64(&result, fixtures);
     if (problems.len) { sb_put(&result, ",\"detail\":"); sb_put_json(&result, problems.buf); }
     host_check_line("apple_build", result.buf);
@@ -5799,10 +6548,10 @@ static i32 host_check_build_inputs(const toolchain* tc) {
         host_check_line("build_inputs", "\"ok\":0,\"detail\":\"shaders_web.h or the Vulkan shader headers could not be written\"");
         return 1;
     }
-    apple_shader_ids(tc);
+    apple_shaders(tc);
     static const char* const headers[6] = { "\\out\\gen\\shaders_d3d11.h", "\\out\\gen\\test_shaders_d3d11.h", "\\out\\gen\\shaders_web.h",
                                             "\\out\\gen\\shaders_vulkan.h", "\\out\\gen\\test_shaders_vulkan.h",
-                                            "\\out\\gen\\shaders_ids.h" };   // the Apple runtimes' ids-only header (task 3-40)
+                                            "\\out\\gen\\shaders_metal.h" };   // the Apple runtimes' Metal header (task 3-43)
     char* hello = cat2(tc->root, "\\games\\hello");
     char* gen = cat2(tc->root, "\\out\\gen\\build_inputs");
     struct { const char* name; binary_kind kind; b32 release; binary_target target; u32 expected; } cases[] = {   // expected: bit i = headers[i]
@@ -5822,7 +6571,7 @@ static i32 host_check_build_inputs(const toolchain* tc) {
         { "android runner",     BIN_RUNTIME_EXE, 0, TARGET_ANDROID_ARM64, 8u },        // shaders_vulkan.h (task 3-31)
         { "android libbmf.so",  BIN_ANDROID_ACTIVITY, 1, TARGET_ANDROID_ARM64, 8u },
         { "android test runner", BIN_TESTS,      0, TARGET_ANDROID_ARM64, 0x18u },   // task 3-32: shaders_vulkan.h, test_shaders_vulkan.h
-        { "macos arm64 exe",    BIN_RUNTIME_EXE, 1, TARGET_MACOS_ARM64, 0x20u },     // task 3-40: shaders_ids.h only (no backend until 3-43)
+        { "macos arm64 exe",    BIN_RUNTIME_EXE, 1, TARGET_MACOS_ARM64, 0x20u },     // task 3-43: shaders_metal.h
         { "macos x86_64 exe",   BIN_RUNTIME_EXE, 0, TARGET_MACOS_X64, 0x20u },
         { "ios arm64 exe",      BIN_RUNTIME_EXE, 1, TARGET_IOS_ARM64, 0x20u },
     };
@@ -5854,6 +6603,88 @@ static i32 host_check_build_inputs(const toolchain* tc) {
     sb_put(&result, ",\"binaries\":"); sb_put_i64(&result, case_count);
     if (problems.len) { sb_put(&result, ",\"detail\":"); sb_put_json(&result, problems.buf); }
     host_check_line("build_inputs", result.buf);
+    return problems.len ? 1 : 0;
+}
+
+// Host check `build_stale` (task 3-91): build.exe's own staleness rule (build_exe_newer_input). The
+// dependency-file parser on a fixture (drive colon, continuations, escaped blanks, "$$"); then
+// files in out/test/build_stale/ with set write times: inputs older than the fake build.exe are
+// fresh, one newer input (a name with a blank, listed after a continuation) is named, a listed
+// file that is gone is named, and without a dependency file build.c alone decides. Last, the real
+// build.d (written by bootstrap.bat) lists build.c and the files it includes.
+static i32 host_check_build_stale(const toolchain* tc) {
+    sbuf problems = sb_make(8192);
+    const char* fixture = "C:\\x\\build.exe: C:\\x\\build.c C:\\x\\src/bmf.h \\\r\n  C:\\x\\a\\ b$$.h \\\n  rel/c\\#.h\n";
+    static const char* const expected_names[4] = { "C:\\x\\build.c", "C:\\x\\src/bmf.h", "C:\\x\\a b$.h", "rel/c#.h" };
+    char* names[8];
+    i32 name_count = depfile_inputs(fixture, names, 8);
+    b32 parsed = name_count == 4;
+    for (i32 i = 0; i < name_count && parsed; i++) parsed = cstr_eq(names[i], expected_names[i]);
+    if (!parsed) sb_put(&problems, "the dependency-file fixture does not parse into its 4 names; ");
+
+    char* dir = cat2(tc->root, "\\out\\test\\build_stale");
+    delete_tree(dir);
+    make_dirs(dir);
+    char* exe = cat2(dir, "\\build.exe");
+    char* source = cat2(dir, "\\build.c");
+    char* header = cat2(dir, "\\dep one.h");
+    char* depfile = cat2(dir, "\\build.d");
+    sbuf deps = sb_make(4096);
+    sb_put(&deps, exe); sb_put(&deps, ": "); sb_put(&deps, source); sb_put(&deps, " \\\r\n  ");
+    for (const char* p = header; *p; p++) { if (*p == ' ') sb_put_char(&deps, '\\'); sb_put_char(&deps, *p); }
+    sb_put(&deps, "\r\n");
+    const u64 base_time = 133800000000000000ull;   // 2025-01: fixed, so the clock does not matter
+    struct { const char* path; const char* text; } files[4] = { { exe, "exe" }, { source, "c" }, { header, "h" }, { depfile, deps.buf } };
+    for (i32 i = 0; i < 4; i++) write_file(files[i].path, files[i].text, cstr_len(files[i].text));
+    // Write times: build.exe at base_time, every other file 10 s before it unless set otherwise.
+    u64 times[3] = { base_time, base_time - 100000000ull, base_time - 100000000ull };   // exe, build.c, dep one.h
+    struct { const char* name; i64 header_offset; i64 source_offset; b32 drop_depfile; b32 drop_header; const char* expected; } cases[] = {
+        { "all inputs older",            0,           0,          0, 0, 0 },
+        { "the header 20 s newer",       200000000,   0,          0, 0, header },
+        { "build.c newer, header newest", 300000000,  200000000,  0, 0, header },
+        { "the header gone",             0,           0,          0, 1, header },
+        { "no build.d, build.c older",   200000000,   0,          1, 0, 0 },
+        { "no build.d, build.c newer",   0,           200000000,  1, 0, source },
+    };
+    i32 case_count = (i32)(sizeof cases / sizeof cases[0]);
+    for (i32 c = 0; c < case_count; c++) {
+        write_file(depfile, deps.buf, deps.len);
+        write_file(header, "h", 1);
+        u64 set[3] = { times[0], times[1] + (u64)cases[c].source_offset, times[2] + (u64)cases[c].header_offset };
+        const char* paths[3] = { exe, source, header };
+        for (i32 f = 0; f < 3; f++) {
+            HANDLE h = CreateFileW(wide(paths[f]), (u32)WIN32_GENERIC_WRITE, WIN32_FILE_SHARE_READ, 0, WIN32_OPEN_EXISTING, 0, 0);
+            FILETIME t = { (u32)set[f], (u32)(set[f] >> 32) };
+            if (h == WIN32_INVALID_HANDLE_VALUE || !SetFileTime(h, 0, 0, &t)) { sb_put(&problems, "cannot set a write time; "); }
+            if (h != WIN32_INVALID_HANDLE_VALUE) CloseHandle(h);
+        }
+        if (cases[c].drop_depfile) DeleteFileW(wide(depfile));
+        if (cases[c].drop_header) DeleteFileW(wide(header));
+        const char* got = build_exe_newer_input(dir, exe, depfile);
+        if (got == cases[c].expected || (got && cases[c].expected && cstr_eq(got, cases[c].expected))) continue;
+        sb_put(&problems, cases[c].name); sb_put(&problems, ": got "); sb_put(&problems, got ? slashes_forward(got) : "(fresh)");
+        sb_put(&problems, ", expected "); sb_put(&problems, cases[c].expected ? slashes_forward(cases[c].expected) : "(fresh)"); sb_put(&problems, "; ");
+    }
+
+    // The real dependency file: bootstrap.bat writes it next to build.exe.
+    i64 real_len = 0;
+    char* real = (char*)read_file(cat2(tc->root, "\\build.d"), &real_len);
+    char* real_names[256];
+    i32 real_count = real ? depfile_inputs(real, real_names, 256) : 0;
+    b32 lists_source = 0, lists_header = 0;
+    for (i32 i = 0; i < real_count; i++) {
+        char* name = slashes_forward(real_names[i]);
+        lists_source |= cstr_ends_with(name, "/build.c");
+        lists_header |= cstr_ends_with(name, "/src/bmf.h");
+    }
+    if (!real) sb_put(&problems, "no build.d next to build.exe: run bootstrap.bat (it writes build.d with clang -MMD); ");
+    else if (!lists_source || !lists_header) sb_put(&problems, "build.d does not list build.c and src/bmf.h; ");
+    sbuf result = sb_make(problems.len + 256);
+    sb_put(&result, problems.len ? "\"ok\":0" : "\"ok\":1");
+    sb_put(&result, ",\"cases\":"); sb_put_i64(&result, case_count);
+    sb_put(&result, ",\"build_d_inputs\":"); sb_put_i64(&result, real_count);
+    if (problems.len) { sb_put(&result, ",\"detail\":"); sb_put_json(&result, problems.buf); }
+    host_check_line("build_stale", result.buf);
     return problems.len ? 1 : 0;
 }
 
@@ -6970,7 +7801,9 @@ static char* web_check_value(const char* out, const char* path) {
 // focus (which must release the held key, so the second press counts), a mouse click and a touch
 // tap, each spawn's point compared with the protocol's own `pointer ... screen` at the same place
 // (both go through the same input code, so equal points mean the DOM to canvas mapping and the
-// resize are right), at device pixel ratio 1 (Edge and Chrome) and 2 (Edge).
+// resize are right), at device pixel ratio 1 (Edge and Chrome) and 2 (Edge). Task B-21a: two `web motion`
+// lines (pointermove with movementX/Y) wait as (9, -2) counts for the next tick (`capture` prints
+// them), and `web capture` shows the page not asked for a lock (hello never asks).
 static i32 host_check_web_input(const toolchain* tc) {
     const char* serve_exe = serve_tool(tc);
     if (!serve_exe) {
@@ -6983,7 +7816,8 @@ static i32 host_check_web_input(const toolchain* tc) {
         "web pointer down 100 50\nstep 1\nget previous_position[8]\nweb pointer up 100 50\nstep 1\n"
         "pointer 0 100 50 down screen\nstep 1\nget previous_position[9]\npointer 0 100 50 up screen\nstep 1\n"
         "web pointer down 30 120 touch 5\nstep 1\nget previous_position[10]\nweb pointer up 30 120 touch 5\nstep 1\n"
-        "pointer 1 30 120 down screen\nstep 1\nget previous_position[11]\npointer 1 30 120 up screen\nstep 1\nget spawns\n";
+        "pointer 1 30 120 down screen\nstep 1\nget previous_position[11]\npointer 1 30 120 up screen\nstep 1\nget spawns\n"
+        "web motion 7 -3\nweb motion 2 1\ncapture\nweb capture\nstep 1\n";   // task B-21a: movementX/Y reach the input; hello never asks for the capture
     char* dir = cat2(tc->root, "\\out\\test\\serve");
     make_dirs(dir);
     char* script_path = cat2(dir, "\\web_input.txt");
@@ -7005,7 +7839,12 @@ static i32 host_check_web_input(const toolchain* tc) {
         char* mouse_protocol = web_check_value(out, "previous_position[9]");
         char* touch_dom = web_check_value(out, "previous_position[10]");
         char* touch_protocol = web_check_value(out, "previous_position[11]");
-        b32 ok = code == 0 && size_ok && cstr_eq(web_check_value(out, "jumps"), "2") && cstr_eq(web_check_value(out, "spawns"), "4") &&
+        b32 motion_ok = 0, capture_ok = 0;
+        for (const char* p = out; *p; p++) {
+            motion_ok |= starts_with(p, "\"requested\":0,\"motion\":[9,-2]}");
+            capture_ok |= starts_with(p, "{\"ok\":1,\"wanted\":false,\"held\":false,");
+        }
+        b32 ok = code == 0 && size_ok && motion_ok && capture_ok && cstr_eq(web_check_value(out, "jumps"), "2") && cstr_eq(web_check_value(out, "spawns"), "4") &&
                  mouse_dom[0] && cstr_eq(mouse_dom, mouse_protocol) && touch_dom[0] && cstr_eq(touch_dom, touch_protocol) && !cstr_eq(mouse_dom, touch_dom);
         if (!ok) {
             failed = 1;
@@ -7035,6 +7874,9 @@ static const webgpu_scene WEBGPU_SCENES[] = {
     { "sprites10k", "tests\\bench\\sprites10k", { "--seed", "0", "--size", "320x180" }, "step 2" },
     { "clip", "games\\_clip", { "--seed", "0", "--size", "320x180" }, "step 2" },   // scissor rectangles (task 2-02): shapes, text, a sprite
     { "text", "games\\_text", { "--seed", "0", "--size", "320x180" }, "step 2" },   // MSDF text with a baked TTF (tasks 2-20, 2-21)
+    // texgen stop gradients (the sky, the glow), arcs and ellipses (the flow ring, the ball) in a run (task B-04)
+    { "infinitebounce", "games\\infinitebounce", { "--seed", "0", "--size", "320x180" }, "step 2\npress confirm 1\nstep 2\npress confirm 1\nstep 240" },
+    { "target", "games\\_target", { "--seed", "0", "--size", "320x180" }, "step 2" },   // render targets (task B-01): a whole-scene crossfade, a turned map
 };
 
 static i32 host_check_webgpu(const toolchain* tc) {
@@ -7801,6 +8643,217 @@ static i32 gate_report(char* output, char** tests, i32 queued, i32 code, const c
 // 2.3 s), so 9P access does not dominate and the files are not copied. One line per replay,
 // `golden.<game>.<replay>.linux`, then `{"linux_goldens":N,...}`. Without WSL or the distro it
 // passes with "skipped" (D-04: loud). `filter` selects like the native goldens.
+// `build apple-check` (task 3-42): everything the owner runs on a Mac with one command (O-9; nothing
+// here runs a Mach-O). Builds the macOS unit-test runner (out/test/macos-debug/test) and the macOS
+// release --agent bundle of every scene with golden replays (games/*, tests/bench/*), then writes
+// out/test/apple_check/run.sh. On the Mac, from a copy of the framework folder (out/ included):
+// `sh out/test/apple_check/run.sh`. It runs the unit tests and verifies every replay (`--replay F
+// --verify --no-gpu`, the D-18 gate) natively, then again under `arch -x86_64` (Rosetta, or an
+// Intel Mac's own slice) when that runs; one `@@ <name> <exit code>` line per replay (the .linux
+// gate's format, names golden.<g>.<replay>.macos_native / .macos_x86_64), the runner's summary
+// lines, then (task 3-43) every game's golden shots rendered on Metal against the d3d11 goldens
+// (`test --golden-macos`), and a last line `apple_check replays passed P failed F, unit tests
+// native exit E1 x86_64 exit E2, Metal shots exit E3`.
+static i32 command_apple_check(const toolchain* tc) {
+    sbuf problems = sb_make(4096);
+    i64 runner_bytes = 0;
+    const char* runner = apple_test_runner(tc, &runner_bytes, &problems);
+    const char* parents[2] = { "\\games", "\\tests\\bench" };
+    sbuf script = sb_make(64 * 1024);
+    sb_put(&script, "#!/bin/sh\n# Generated by build.c (`build apple-check`, task 3-42): run on a Mac from the framework folder:\n"
+                    "#   sh out/test/apple_check/run.sh\n# Unit tests and every golden replay, natively and under arch -x86_64.\n"
+                    "cd \"$(dirname \"$0\")/../../..\" || exit 2\npassed=0\nfailed=0\n"
+                    "v() {\n    out=$($1 \"$3\" --replay \"$4\" --verify --no-gpu 2>&1)\n    code=$?\n    echo \"@@ $2 $code\"\n"
+                    "    if [ $code -eq 0 ]; then passed=$((passed + 1)); else failed=$((failed + 1)); printf '%s\\n' \"$out\" | tail -n 12; fi\n}\n"
+                    "u() {\n    $1 out/test/macos-debug/test > \"out/test/apple_check/unit_$2.txt\" 2>&1\n    code=$?\n"
+                    "    grep '\"ok\":0' \"out/test/apple_check/unit_$2.txt\"\n    tail -n 1 \"out/test/apple_check/unit_$2.txt\"\n    return $code\n}\n"
+                    "native=env\nx86=\"arch -x86_64\"\n$x86 /usr/bin/true 2>/dev/null || x86=\"\"\n"
+                    "u $native native; unit_native=$?\nunit_x86=skipped\nif [ -n \"$x86\" ]; then u \"$x86\" x86_64; unit_x86=$?; fi\n");
+    i32 scenes = 0, replays = 0, build_failed = 0;
+    for (i32 p = 0; p < 2; p++) {
+        char* parent = cat2(tc->root, parents[p]);
+        char* names[64];
+        i32 count = list_subdirs(parent, names, 64);
+        for (i32 g = 0; g < count; g++) {
+            char* dir = cat3(parent, "\\", names[g]);
+            char* items[64];
+            path_list list = { items, 0, 64 };
+            static const char* const bmfr[] = { ".bmfr", 0 };
+            if (!dir_exists(cat2(dir, "\\tests")) || !file_exists(cat2(dir, "\\game.c"))) continue;
+            list_files(&list, cat2(dir, "\\tests"), bmfr);
+            sort_paths(&list);
+            if (list.count == 0) continue;
+            scenes++;
+            if (command_apple(tc, 0, "release", dir, 1) != 0) { build_failed++; sb_put(&problems, cat3(names[g], ": the macOS release --agent build failed (line above)", "; ")); continue; }
+            char* exe = cat3("out/", names[g], cat3("/macos-release-agent/", names[g], ".app/Contents/MacOS/game"));
+            char* relative_dir = cat2(p == 0 ? "games/" : "tests/bench/", names[g]);
+            for (i32 a = 0; a < 2; a++) {
+                if (a == 1) sb_put(&script, "if [ -n \"$x86\" ]; then\n");
+                for (i32 r = 0; r < list.count; r++) {
+                    sb_put(&script, a == 0 ? "v $native " : "    v \"$x86\" ");
+                    sh_quote(&script, golden_gate_name(names[g], list.items[r], a == 0 ? ".macos_native" : ".macos_x86_64"));
+                    sb_put(&script, " "); sh_quote(&script, exe);
+                    sb_put(&script, " "); sh_quote(&script, cat3(relative_dir, "/tests/", path_name(list.items[r]))); sb_put(&script, "\n");
+                    if (a == 0) replays++;
+                }
+                if (a == 1) sb_put(&script, "fi\n");
+            }
+        }
+    }
+    // Task 3-43: every game's golden shots rendered on Metal by its bundle, at the parity tolerance
+    // against the d3d11 goldens (`test --golden-macos`, golden.c; the actual and diff images of a
+    // failure land in out/test/golden/).
+    sb_put(&script, "out/test/macos-debug/test --golden-macos > out/test/apple_check/shots.txt 2>&1\nshots=$?\n"
+                    "grep '\"ok\":0' out/test/apple_check/shots.txt\ntail -n 1 out/test/apple_check/shots.txt\n");
+    sb_put(&script, "echo \"apple_check replays passed $passed failed $failed, unit tests native exit $unit_native x86_64 exit $unit_x86, Metal shots exit $shots\"\n"
+                    "[ $failed -eq 0 ] && [ \"$unit_native\" = 0 ] && { [ \"$unit_x86\" = 0 ] || [ \"$unit_x86\" = skipped ]; } && [ $shots -eq 0 ]\n");
+    char* dir = cat2(tc->root, "\\out\\test\\apple_check");
+    make_dirs(dir);
+    if (!write_file(cat2(dir, "\\run.sh"), script.buf, script.len)) fail_json("write_failed", slashes_forward(dir));
+    sbuf b = sb_make(4096);
+    sb_put(&b, "{\"apple_check\":"); sb_put(&b, problems.len ? "\"fail\"" : "\"ok\"");
+    sb_put(&b, ",\"scenes\":"); sb_put_i64(&b, scenes);
+    sb_put(&b, ",\"replays\":"); sb_put_i64(&b, replays);
+    sb_put(&b, ",\"build_failed\":"); sb_put_i64(&b, build_failed);
+    sb_put(&b, ",\"test_runner_bytes\":"); sb_put_i64(&b, runner ? runner_bytes : 0);
+    sb_put(&b, ",\"script\":"); sb_put_json(&b, slashes_forward(cat2(dir, "\\run.sh")));
+    sb_put(&b, ",\"on_the_mac\":\"sh out/test/apple_check/run.sh\"");
+    if (problems.len) { sb_put(&b, ",\"detail\":"); sb_put_json(&b, problems.buf); }
+    sb_put(&b, "}");
+    out_line(b.buf);
+    return problems.len ? 1 : 0;
+}
+
+// `build ios-check` (task 3-45): the owner's command for an iPhone (O-9; nothing here runs a
+// Mach-O or signs for a device). Builds the iOS release --agent bundle of every scene with golden
+// replays, copies its replays into the bundle (`<g>.app/replays/`) and writes
+// out/test/ios_check/run.sh. On the Mac, from a copy of the framework folder (out/ included), with
+// an iPhone connected and trusted: `DEVICE=<udid> IDENTITY="Apple Development: ..." PROFILE=<a
+// development .mobileprovision whose App ID covers the bundle ids, e.g. a wildcard>
+// [BUNDLE_PREFIX=<reverse domain>] sh out/test/ios_check/run.sh`. Per scene it copies the bundle,
+// sets the bundle id (org.bmf.<g>, or <BUNDLE_PREFIX>.<g>), embeds the profile, signs with the
+// identity and the profile's entitlements (application-identifier set to the team and the bundle
+// id), installs it (`xcrun devicectl device install app`), then starts it once per bundled replay
+// (`xcrun devicectl device process launch --console --terminate-existing <id> --replay
+// replays/<file> --verify --no-gpu`: the app verifies the replay, prints the verdict and exits; the
+// line also reaches the device log through NSLog) and prints the .linux gate's `@@ <name> <0|1>`
+// lines (golden.<g>.<replay>.ios) and one summary line.
+// Task 3-45a: it also builds the macOS test runner (out/test/macos-debug/test, whose `--ios-bridge`
+// mode is the device control bridge: tools/test/ios_bridge.c) and writes
+// out/test/ios_check/control.sh: `DEVICE=<udid> sh out/test/ios_check/control.sh <g> [game flags]`
+// starts the installed <g> (signed by run.sh) with `--control socket` through `xcrun devicectl
+// device process launch --terminate-existing` and relays the shell's stdin and stdout to it over
+// usbmuxd (shots copied back with devicectl); `LOCAL=1 sh out/test/ios_check/control.sh <g>` runs
+// the macOS release --agent bundle of `build apple-check` with `--control socket` instead and
+// connects to it on 127.0.0.1 (the bridge's check without a phone).
+static i32 command_ios_check(const toolchain* tc) {
+    sbuf problems = sb_make(4096);
+    i64 runner_bytes = 0;
+    const char* runner = apple_test_runner(tc, &runner_bytes, &problems);   // the bridge (task 3-45a)
+    const char* parents[2] = { "\\games", "\\tests\\bench" };
+    sbuf script = sb_make(64 * 1024);
+    sb_put(&script, "#!/bin/sh\n# Generated by build.c (`build ios-check`, task 3-45): run on a Mac with an iPhone connected, from the framework folder:\n"
+                    "#   DEVICE=<udid> IDENTITY=\"Apple Development: <name> (<team>)\" PROFILE=<file>.mobileprovision [BUNDLE_PREFIX=<reverse domain>] sh out/test/ios_check/run.sh\n"
+                    "# Signs every scene's iOS bundle with your identity and profile, installs it and verifies every bundled golden replay on the phone.\n"
+                    "cd \"$(dirname \"$0\")/../../..\" || exit 2\n"
+                    ": \"${DEVICE:?set DEVICE (xcrun devicectl list devices)}\" \"${IDENTITY:?set IDENTITY (security find-identity -v -p codesigning)}\" \"${PROFILE:?set PROFILE (a development .mobileprovision)}\"\n"
+                    "work=out/test/ios_check/signed\nrm -rf \"$work\" && mkdir -p \"$work\" || exit 2\n"
+                    "security cms -D -i \"$PROFILE\" > \"$work/profile.plist\" || exit 2\n"
+                    "team=$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' \"$work/profile.plist\") || exit 2\n"
+                    "passed=0\nfailed=0\ninstall_failed=0\n"
+                    "s() {\n    app=\"$work/$1.app\"\n    rm -rf \"$app\" && cp -R \"$2\" \"$app\" || return 1\n"
+                    "    id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"$app/Info.plist\")\n"
+                    "    if [ -n \"$BUNDLE_PREFIX\" ]; then id=\"$BUNDLE_PREFIX.${id#org.bmf.}\"; /usr/libexec/PlistBuddy -c \"Set :CFBundleIdentifier $id\" \"$app/Info.plist\"; fi\n"
+                    "    cp \"$PROFILE\" \"$app/embedded.mobileprovision\"\n"
+                    "    /usr/libexec/PlistBuddy -x -c 'Print :Entitlements' \"$work/profile.plist\" > \"$work/$1.entitlements.plist\"\n"
+                    "    /usr/libexec/PlistBuddy -c \"Set :application-identifier $team.$id\" \"$work/$1.entitlements.plist\"\n"
+                    "    codesign --force --sign \"$IDENTITY\" --entitlements \"$work/$1.entitlements.plist\" --generate-entitlement-der --timestamp=none \"$app\" > \"$work/$1.sign.txt\" 2>&1 || { tail -n 5 \"$work/$1.sign.txt\"; return 1; }\n"
+                    "    xcrun devicectl device install app --device \"$DEVICE\" \"$app\" > \"$work/$1.install.txt\" 2>&1 || { tail -n 5 \"$work/$1.install.txt\"; return 1; }\n"
+                    "    echo \"installed $id\"\n}\n"
+                    "v() {\n    out=$(xcrun devicectl device process launch --device \"$DEVICE\" --console --terminate-existing \"$2\" --replay \"$3\" --verify --no-gpu 2>&1)\n"
+                    "    if printf '%s\\n' \"$out\" | grep -q '\"verify\":\"ok\"'; then code=0; else code=1; fi\n    echo \"@@ $1 $code\"\n"
+                    "    if [ $code -eq 0 ]; then passed=$((passed + 1)); else failed=$((failed + 1)); printf '%s\\n' \"$out\" | tail -n 12; fi\n}\n"
+                    "bid() { /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"$work/$1.app/Info.plist\"; }\n");
+    i32 scenes = 0, replays = 0, build_failed = 0;
+    for (i32 p = 0; p < 2; p++) {
+        char* parent = cat2(tc->root, parents[p]);
+        char* names[64];
+        i32 count = list_subdirs(parent, names, 64);
+        for (i32 g = 0; g < count; g++) {
+            char* dir = cat3(parent, "\\", names[g]);
+            char* items[64];
+            path_list list = { items, 0, 64 };
+            static const char* const bmfr[] = { ".bmfr", 0 };
+            if (!dir_exists(cat2(dir, "\\tests")) || !file_exists(cat2(dir, "\\game.c"))) continue;
+            list_files(&list, cat2(dir, "\\tests"), bmfr);
+            sort_paths(&list);
+            if (list.count == 0) continue;
+            scenes++;
+            if (command_apple(tc, 1, "release", dir, 1) != 0) { build_failed++; sb_put(&problems, cat3(names[g], ": the iOS release --agent build failed (line above)", "; ")); continue; }
+            char* app = cat3(tc->root, "\\out\\", cat3(names[g], "\\ios-arm64-release-agent\\", cat2(names[g], ".app")));
+            make_dirs(cat2(app, "\\replays"));
+            for (i32 r = 0; r < list.count; r++) {
+                i64 len = 0;
+                u8* data = read_file(list.items[r], &len);
+                char* target = cat3(app, "\\replays\\", path_name(list.items[r]));
+                if (data) write_if_changed(target, data, len);
+                if (!data || !file_exists(target)) sb_put(&problems, cat3("could not copy ", slashes_forward(list.items[r]), " into the bundle; "));
+            }
+            sb_put(&script, "if s "); sh_quote(&script, names[g]); sb_put(&script, " ");
+            sh_quote(&script, cat3("out/", names[g], cat3("/ios-arm64-release-agent/", names[g], ".app"))); sb_put(&script, "; then\n    id=$(bid ");
+            sh_quote(&script, names[g]); sb_put(&script, ")\n");
+            for (i32 r = 0; r < list.count; r++) {
+                sb_put(&script, "    v ");
+                sh_quote(&script, golden_gate_name(names[g], list.items[r], ".ios"));
+                sb_put(&script, " \"$id\" ");
+                sh_quote(&script, cat2("replays/", path_name(list.items[r]))); sb_put(&script, "\n");
+                replays++;
+            }
+            sb_put(&script, "else\n    install_failed=$((install_failed + 1)); failed=$((failed + ");
+            sb_put_i64(&script, list.count); sb_put(&script, "))\n    echo \"@@ "); sb_put(&script, names[g]); sb_put(&script, " not signed or installed\"\nfi\n");
+        }
+    }
+    sb_put(&script, "echo \"ios_check replays passed $passed failed $failed, bundles not installed $install_failed\"\n[ $failed -eq 0 ] && [ $install_failed -eq 0 ]\n");
+    char* dir = cat2(tc->root, "\\out\\test\\ios_check");
+    make_dirs(dir);
+    if (!write_file(cat2(dir, "\\run.sh"), script.buf, script.len)) fail_json("write_failed", slashes_forward(dir));
+    // Task 3-45a: the control session (see the comment above this function).
+    static const char control[] =
+        "#!/bin/sh\n# Generated by build.c (`build ios-check`, task 3-45a): an agent session with a game on the iPhone, on the Mac from the framework folder\n"
+        "# (after out/test/ios_check/run.sh signed and installed the bundles):\n"
+        "#   DEVICE=<udid> sh out/test/ios_check/control.sh <game> [game flags]\n"
+        "# Starts the app with --control socket and relays this shell's stdin and stdout to it over usbmuxd (out/test/macos-debug/test --ios-bridge);\n"
+        "# `shot PATH` files are copied back to PATH here. LOCAL=1: the macOS release --agent bundle of `build apple-check` on this Mac instead (127.0.0.1).\n"
+        "cd \"$(dirname \"$0\")/../../..\" || exit 2\n"
+        "game=\"${1:?usage: DEVICE=<udid> sh out/test/ios_check/control.sh <game> [game flags]}\"\nshift\n"
+        "if [ -n \"$LOCAL\" ]; then\n"
+        "    exe=\"out/$game/macos-release-agent/$game.app/Contents/MacOS/game\"\n"
+        "    [ -x \"$exe\" ] || { echo \"{\\\"bridge\\\":\\\"error\\\",\\\"error\\\":\\\"not_built\\\",\\\"detail\\\":\\\"$exe is missing: run build apple-check on the PC and copy out/ again\\\"}\" >&2; exit 3; }\n"
+        "    \"$exe\" --control socket \"$@\" > out/test/ios_check/control_local.txt 2>&1 < /dev/null &\n"
+        "    exec out/test/macos-debug/test --ios-bridge \"$game\" --local\nfi\n"
+        ": \"${DEVICE:?set DEVICE (xcrun devicectl list devices)}\"\n"
+        "app=\"out/test/ios_check/signed/$game.app\"\n"
+        "[ -d \"$app\" ] || { echo \"{\\\"bridge\\\":\\\"error\\\",\\\"error\\\":\\\"not_installed\\\",\\\"detail\\\":\\\"$app is missing: run out/test/ios_check/run.sh first\\\"}\" >&2; exit 3; }\n"
+        "id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"$app/Info.plist\") || exit 3\n"
+        "xcrun devicectl device process launch --device \"$DEVICE\" --terminate-existing \"$id\" --control socket \"$@\" > out/test/ios_check/control_launch.txt 2>&1 < /dev/null ||\n"
+        "    { tail -n 5 out/test/ios_check/control_launch.txt >&2; exit 3; }\n"
+        "exec out/test/macos-debug/test --ios-bridge \"$game\" --device \"$DEVICE\" --bundle-id \"$id\"\n";
+    if (!write_file(cat2(dir, "\\control.sh"), control, (i64)sizeof control - 1)) fail_json("write_failed", slashes_forward(dir));
+    sbuf b = sb_make(4096);
+    sb_put(&b, "{\"ios_check\":"); sb_put(&b, problems.len ? "\"fail\"" : "\"ok\"");
+    sb_put(&b, ",\"scenes\":"); sb_put_i64(&b, scenes);
+    sb_put(&b, ",\"replays\":"); sb_put_i64(&b, replays);
+    sb_put(&b, ",\"build_failed\":"); sb_put_i64(&b, build_failed);
+    sb_put(&b, ",\"test_runner_bytes\":"); sb_put_i64(&b, runner ? runner_bytes : 0);
+    sb_put(&b, ",\"script\":"); sb_put_json(&b, slashes_forward(cat2(dir, "\\run.sh")));
+    sb_put(&b, ",\"control\":"); sb_put_json(&b, slashes_forward(cat2(dir, "\\control.sh")));
+    sb_put(&b, ",\"on_the_mac\":\"DEVICE=<udid> IDENTITY=<identity> PROFILE=<profile> sh out/test/ios_check/run.sh; DEVICE=<udid> sh out/test/ios_check/control.sh <game>\"");
+    if (problems.len) { sb_put(&b, ",\"detail\":"); sb_put_json(&b, problems.buf); }
+    sb_put(&b, "}");
+    out_line(b.buf);
+    return problems.len ? 1 : 0;
+}
+
 static i32 golden_linux_gate(const toolchain* tc, const char* filter) {
     const char* parents[2] = { "\\games", "\\tests\\bench" };
     i64 started = elapsed_ms();
@@ -8285,6 +9338,8 @@ static i32 linux_perf_gate(const toolchain* tc, const char* filter) {
 //   phase; none of these runs the other host checks;
 // - `host.<name>` (task 3-21, the 3-02 friction entry): only the host check <name> (HOST_CHECKS
 //   below), no unit tests, goldens or perf; the test runner is not even built;
+//   `host.<name>.<text>` (task 3-91): the same with a filter for that check; only `linux_unit`
+//   takes one (the Linux unit tests whose name contains <text>; others refuse it);
 // - any other filter: the host checks and the unit tests it matches.
 // --update-golden never runs the perf phase.
 typedef struct test_phases {
@@ -8295,10 +9350,11 @@ typedef struct test_phases {
     b32 unit;                  // the unit-test runner (everything but host.<name>)
     const char* host_only;     // host.<name>: the one host check to run ("" = all of them when host is set)
     const char* unit_filter;   // the unit runner's filter ("" = every unit test)
+    const char* host_filter;   // host.<name>.<text>: <text> ("" = none)
 } test_phases;
 
 static test_phases test_phases_for(const char* filter, b32 update_golden) {
-    test_phases p = { 1, 1, !update_golden, 1, 1, "", "" };
+    test_phases p = { 1, 1, !update_golden, 1, 1, "", "", "" };
     if (!filter || !filter[0]) return p;
     p.unit_filter = filter;
     if (cstr_eq(filter, "unit") || starts_with(filter, "unit.")) {
@@ -8308,7 +9364,9 @@ static test_phases test_phases_for(const char* filter, b32 update_golden) {
     }
     if (starts_with(filter, "host.")) {
         p.golden = 0; p.perf = 0; p.api = 0; p.unit = 0;
-        p.host_only = filter + 5;
+        char* name = cat2(filter + 5, "");
+        for (char* c = name; *c; c++) if (*c == '.') { *c = 0; p.host_filter = c + 1; break; }
+        p.host_only = name;
         p.unit_filter = "";
         return p;
     }
@@ -8339,6 +9397,7 @@ typedef struct host_check_entry { const char* name; host_check_fn run; } host_ch
 static const host_check_entry HOST_CHECKS[] = {
     { "test_filter", host_check_test_filter },
     { "build_inputs", host_check_build_inputs },
+    { "build_stale", host_check_build_stale },
     { "shader", host_check_shader },
     { "api", host_check_api },
     { "wasm", host_check_wasm },
@@ -8358,6 +9417,7 @@ static const host_check_entry HOST_CHECKS[] = {
     { "linux_help", host_check_linux_help },
     { "linux_unit", host_check_linux_unit },
     { "linux_reload", host_check_linux_reload },
+    { "dll_copy", host_check_dll_copy },
     { "linux_protocol", host_check_linux_protocol },
     { "linux_control_socket", host_check_linux_control_socket },
     { "android_build", host_check_android_build },
@@ -8378,24 +9438,25 @@ static i32 host_check_find(const char* name) {
 // Since 3-21 also `host.<name>` (one host check, nothing else) and the HOST_CHECKS table itself:
 // unique names, and every `host.<name>` case names a check that exists.
 static i32 host_check_test_filter(const toolchain* tc) {
-    static const struct { const char* filter; b32 update; b32 host, golden, perf, api, unit; const char* host_only; const char* unit_filter; } cases[] = {
-        { 0,                    0, 1, 1, 1, 1, 1, "",       "" },
-        { "",                   0, 1, 1, 1, 1, 1, "",       "" },
-        { "unit",               0, 0, 0, 0, 0, 1, "",       "" },
-        { "unit.physics.broad", 0, 0, 0, 0, 0, 1, "",       "physics.broad" },
-        { "unit.draw2d",        1, 0, 0, 0, 0, 1, "",       "draw2d" },
-        { "units",              0, 1, 0, 0, 1, 1, "",       "units" },
-        { "physics",            0, 1, 0, 0, 1, 1, "",       "physics" },
-        { "golden.hello",       0, 0, 1, 0, 0, 1, "",       "golden.hello" },
-        { "lint",               0, 0, 1, 0, 1, 1, "",       "lint" },
-        { "perf.sprites10k",    0, 0, 0, 1, 0, 1, "",       "perf.sprites10k" },
-        { 0,                    1, 1, 1, 0, 1, 1, "",       "" },
-        { "golden.hello",       1, 0, 1, 0, 0, 1, "",       "golden.hello" },
-        { "host.wgsl",          0, 1, 0, 0, 0, 0, "wgsl",   "" },
-        { "host.api",           0, 1, 0, 0, 0, 0, "api",    "" },
-        { "host.linux_elf",     0, 1, 0, 0, 0, 0, "linux_elf", "" },
-        { "host.linux_unit",    0, 1, 0, 0, 0, 0, "linux_unit", "" },
-        { "hosts",              0, 1, 0, 0, 1, 1, "",       "hosts" },
+    static const struct { const char* filter; b32 update; b32 host, golden, perf, api, unit; const char* host_only; const char* unit_filter; const char* host_filter; } cases[] = {
+        { 0,                    0, 1, 1, 1, 1, 1, "",       "",              "" },
+        { "",                   0, 1, 1, 1, 1, 1, "",       "",              "" },
+        { "unit",               0, 0, 0, 0, 0, 1, "",       "",              "" },
+        { "unit.physics.broad", 0, 0, 0, 0, 0, 1, "",       "physics.broad", "" },
+        { "unit.draw2d",        1, 0, 0, 0, 0, 1, "",       "draw2d",        "" },
+        { "units",              0, 1, 0, 0, 1, 1, "",       "units",         "" },
+        { "physics",            0, 1, 0, 0, 1, 1, "",       "physics",       "" },
+        { "golden.hello",       0, 0, 1, 0, 0, 1, "",       "golden.hello",  "" },
+        { "lint",               0, 0, 1, 0, 1, 1, "",       "lint",          "" },
+        { "perf.sprites10k",    0, 0, 0, 1, 0, 1, "",       "perf.sprites10k", "" },
+        { 0,                    1, 1, 1, 0, 1, 1, "",       "",              "" },
+        { "golden.hello",       1, 0, 1, 0, 0, 1, "",       "golden.hello",  "" },
+        { "host.wgsl",          0, 1, 0, 0, 0, 0, "wgsl",   "",              "" },
+        { "host.api",           0, 1, 0, 0, 0, 0, "api",    "",              "" },
+        { "host.linux_elf",     0, 1, 0, 0, 0, 0, "linux_elf", "",           "" },
+        { "host.linux_unit",    0, 1, 0, 0, 0, 0, "linux_unit", "",          "" },
+        { "host.linux_unit.platform.audio", 0, 1, 0, 0, 0, 0, "linux_unit", "", "platform.audio" },   // task 3-91
+        { "hosts",              0, 1, 0, 0, 1, 1, "",       "hosts",         "" },
     };
     i32 case_count = (i32)(sizeof cases / sizeof cases[0]);
     i32 failed = 0;
@@ -8403,7 +9464,7 @@ static i32 host_check_test_filter(const toolchain* tc) {
         test_phases p = test_phases_for(cases[i].filter, cases[i].update);
         b32 known = !cases[i].host_only[0] || host_check_find(cases[i].host_only) >= 0;
         if (known && p.host == cases[i].host && p.golden == cases[i].golden && p.perf == cases[i].perf && p.api == cases[i].api && p.unit == cases[i].unit &&
-            cstr_eq(p.host_only, cases[i].host_only) && cstr_eq(p.unit_filter, cases[i].unit_filter)) continue;
+            cstr_eq(p.host_only, cases[i].host_only) && cstr_eq(p.unit_filter, cases[i].unit_filter) && cstr_eq(p.host_filter, cases[i].host_filter)) continue;
         failed++;
         sbuf b = sb_make(512);
         sb_put(&b, "\"ok\":0,\"filter\":"); sb_put_json(&b, cases[i].filter ? cases[i].filter : "(none)");
@@ -8413,6 +9474,7 @@ static i32 host_check_test_filter(const toolchain* tc) {
         sb_put(&b, ",\"unit\":"); sb_put_i64(&b, p.unit); sb_put(&b, ",\"host_only\":"); sb_put_json(&b, p.host_only);
         if (!known) sb_put(&b, ",\"detail\":\"no host check of that name\"");
         sb_put(&b, ",\"unit_filter\":"); sb_put_json(&b, p.unit_filter);
+        sb_put(&b, ",\"host_filter\":"); sb_put_json(&b, p.host_filter);
         host_check_line("test_filter", b.buf);
     }
     for (i32 i = 0; i < HOST_CHECK_COUNT; i++) {
@@ -8430,7 +9492,7 @@ static i32 host_check_test_filter(const toolchain* tc) {
     return failed ? 1 : 0;
 }
 
-static i32 command_test(const toolchain* tc, const char* filter, const char* update_golden) {
+static i32 command_test(const toolchain* tc, const char* filter, const char* update_golden, b32 build_only) {
     if (!file_exists(cat2(tc->root, "\\tools\\test\\test_main.c"))) fail_json("no_test_runner", "tools/test/test_main.c does not exist yet (task 1A-08)");
     test_phases phases = test_phases_for(filter, update_golden != 0);
     if (phases.host_only[0] && host_check_find(phases.host_only) < 0) {
@@ -8438,6 +9500,13 @@ static i32 command_test(const toolchain* tc, const char* filter, const char* upd
         for (i32 i = 0; i < HOST_CHECK_COUNT; i++) { if (i) sb_put(&names, " "); sb_put(&names, HOST_CHECKS[i].name); }
         fail_json("unknown_host_check", cat3(phases.host_only, " is not a host check; the names: ", names.buf));
     }
+    // host.linux_unit.<text> and --build-only (task 3-91): the Linux runner only.
+    if (phases.host_filter[0] && !cstr_eq(phases.host_only, "linux_unit"))
+        fail_json("host_check_takes_no_filter", cat3("host.", phases.host_only, " takes no .<text>: only host.linux_unit.<text> does (the Linux unit tests whose name contains <text>)"));
+    if (build_only && !cstr_eq(phases.host_only, "linux_unit"))
+        fail_json("build_only_needs_linux_unit", "--build-only goes with host.linux_unit[.<text>]: it builds and checks the linux64 test runner and prints the command that runs it");
+    linux_unit_filter = phases.host_filter;
+    linux_unit_build_only = build_only;
     char* out_dir = cat2(tc->root, "\\out\\test\\win64-debug");
     const char* shaders = shaders_step(tc, "test");
     if (!shaders) return 1;
@@ -8569,6 +9638,7 @@ void build_entry(void) {
 
     char* argv[64];
     i32 argc = parse_args(argv, 64);
+    build_exe_check_fresh(argv, argc);   // task 3-91: re-bootstraps first when build.c or an include changed
     if (argc < 2) usage();
     const char* command = argv[1];
 
@@ -8577,7 +9647,7 @@ void build_entry(void) {
         GetModuleFileNameW(0, exe, 2048);
         ExitProcess((u32)command_clean(path_dir(narrow(exe))));
     }
-    if (!cstr_eq(command, "win64") && !cstr_eq(command, "wasm") && !cstr_eq(command, "linux64") && !cstr_eq(command, "linux-arm64") && !cstr_eq(command, "android") && !cstr_eq(command, "android-control") && !cstr_eq(command, "macos") && !cstr_eq(command, "ios") && !cstr_eq(command, "serve") && !cstr_eq(command, "test") && !cstr_eq(command, "shaders") && !cstr_eq(command, "api") && !cstr_eq(command, "bake")) usage();
+    if (!cstr_eq(command, "win64") && !cstr_eq(command, "wasm") && !cstr_eq(command, "linux64") && !cstr_eq(command, "linux-arm64") && !cstr_eq(command, "android") && !cstr_eq(command, "android-control") && !cstr_eq(command, "macos") && !cstr_eq(command, "ios") && !cstr_eq(command, "apple-check") && !cstr_eq(command, "ios-check") && !cstr_eq(command, "serve") && !cstr_eq(command, "test") && !cstr_eq(command, "shaders") && !cstr_eq(command, "api") && !cstr_eq(command, "bake")) usage();
     toolchain tc = find_toolchain();
     i32 code = 1;
     if (cstr_eq(command, "win64")) {
@@ -8596,6 +9666,12 @@ void build_entry(void) {
         b32 agent = argc == 5 && cstr_eq(argv[4], "--agent");
         if (argc != 4 && !agent) usage();
         code = command_android(&tc, argv[2], argv[3], agent);
+    } else if (cstr_eq(command, "apple-check")) {   // task 3-42: the owner's one command on a Mac
+        if (argc != 2) usage();
+        code = command_apple_check(&tc);
+    } else if (cstr_eq(command, "ios-check")) {   // task 3-45: the owner's command for an iPhone
+        if (argc != 2) usage();
+        code = command_ios_check(&tc);
     } else if (cstr_eq(command, "macos") || cstr_eq(command, "ios")) {   // task 3-40: Mach-O executables and .app bundles
         b32 agent = argc == 5 && cstr_eq(argv[4], "--agent");
         if (argc != 4 && !agent) usage();
@@ -8636,12 +9712,14 @@ void build_entry(void) {
     } else if (cstr_eq(command, "test")) {
         const char* filter = 0;
         const char* update_golden = 0;
+        b32 build_only = 0;
         for (i32 i = 2; i < argc; i++) {
             if (cstr_eq(argv[i], "--update-golden") && i + 1 < argc) update_golden = argv[++i];
+            else if (cstr_eq(argv[i], "--build-only")) build_only = 1;   // task 3-91: host.linux_unit only
             else if (!filter) filter = argv[i];
             else usage();
         }
-        code = command_test(&tc, filter, update_golden);
+        code = command_test(&tc, filter, update_golden, build_only);
     } else {
         usage();
     }

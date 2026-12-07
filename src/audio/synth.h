@@ -11,7 +11,9 @@
 //   pitch (start frequency, slide, delta slide, one jump, vibrato; restarted every `repeat`)
 //   -> oscillator (square with duty and duty sweep, saw, sine, triangle, or pitched noise)
 //   -> low-pass (resonant state-variable filter, cutoff sweep) -> high-pass (one pole, sweep)
-//   -> envelope (attack, decay to the sustain level, sustain, release) * gain -> clamp -> i16.
+//   -> band-pass (a second state-variable filter, unity peak, sweep; task B-05)
+//   -> envelope (attack, decay to the sustain level, sustain, release; each stage straight or
+//      exponential by its curve, task B-05) * gain -> clamp -> i16.
 //
 // Determinism: only exact bmf math (bmf_sinf, bmf_exp2f) and basic f32/f64 operations, so the
 // same desc bakes the same samples on every run and every target. Main thread (arenas).

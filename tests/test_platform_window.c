@@ -155,6 +155,9 @@ static i32 platform_collect_events(bmf_event* out, i32 capacity) {
     bmf_event event;
     while (bmf_platform_event_pop(&event)) {
         if (event.type == BMF_EVENT_RESIZED || event.type == BMF_EVENT_FOCUS_GAINED) continue;
+        // TrackMouseEvent (task B-07) posts WM_MOUSELEAVE by itself when the real cursor is not
+        // over the window: leaves are checked on their own (test_platform_window_messages).
+        if (event.type == BMF_EVENT_MOUSE_LEAVE) continue;
         if (count < capacity) out[count++] = event;
     }
     return count;
@@ -219,6 +222,18 @@ static void test_platform_window_messages(bmf_test* t) {
     }
     bmf_check(t, count > 1 && !events[0].key.repeat && events[1].key.repeat, __FILE__, __LINE__, "repeat flag");
     bmf_check(t, count > 6 && events[6].position.y == 40.0f, __FILE__, __LINE__, "mouse y");
+
+    // WM_MOUSELEAVE (armed by TrackMouseEvent on a move): one MOUSE_LEAVE and nothing else.
+    platform_drain_events();
+    PostMessageW(hwnd, WIN32_WM_MOUSELEAVE, 0, 0);
+    bmf_platform_poll_events();
+    i32 leaves = 0, others = 0;
+    bmf_event popped;
+    while (bmf_platform_event_pop(&popped)) {
+        if (popped.type == BMF_EVENT_MOUSE_LEAVE) leaves++;
+        else if (popped.type != BMF_EVENT_RESIZED && popped.type != BMF_EVENT_FOCUS_GAINED) others++;
+    }
+    bmf_check(t, leaves == 1 && others == 0, __FILE__, __LINE__, "WM_MOUSELEAVE is one MOUSE_LEAVE");
 
     // DPI change: the scale follows wParam, the window takes the suggested rectangle.
     RECT window_rect;
@@ -416,6 +431,7 @@ static i32 x11_test_collect(bmf_event* out, i32 capacity) {
         if (event.type == BMF_EVENT_RESIZED || event.type == BMF_EVENT_FOCUS_GAINED) continue;
         if (event.type == BMF_EVENT_MOUSE_MOVE && !(event.position.x == 30.0f && event.position.y == 40.0f)) continue;
         if (event.type == BMF_EVENT_MOUSE_DELTA) continue;
+        if (event.type == BMF_EVENT_MOUSE_LEAVE) continue;   // real pointer crossings; leaves are checked on their own (task B-07)
         if (count < capacity) out[count++] = event;
     }
     return count;
@@ -443,6 +459,32 @@ static void x11_test_send_key(u32 keycode, b32 down) {
     event.key.keycode = keycode;
     event.key.same_screen = 1;
     linux_x11.api.XSendEvent(linux_x11.display, linux_x11.window, 0, down ? X11_KEY_PRESS_MASK : X11_KEY_RELEASE_MASK, &event);
+}
+
+// EnterNotify or LeaveNotify at (x, y) with crossing `mode` (task B-07).
+static void x11_test_send_crossing(b32 enter, i32 mode, i32 x, i32 y) {
+    x11_event event;
+    bmf_memset(&event, 0, sizeof event);
+    event.crossing.type = enter ? X11_ENTER_NOTIFY : X11_LEAVE_NOTIFY;
+    event.crossing.window = linux_x11.window;
+    event.crossing.root = linux_x11.root;
+    event.crossing.x = x;
+    event.crossing.y = y;
+    event.crossing.mode = mode;
+    event.crossing.same_screen = 1;
+    linux_x11.api.XSendEvent(linux_x11.display, linux_x11.window, 0, enter ? X11_ENTER_WINDOW_MASK : X11_LEAVE_WINDOW_MASK, &event);
+}
+
+// Counts the MOUSE_LEAVE events and the MOUSE_MOVEs to (30, 40) the sent requests caused.
+static void x11_test_count_crossings(i32* leaves, i32* enters) {
+    linux_x11.api.XSync(linux_x11.display, 0);
+    bmf_platform_poll_events();
+    *leaves = *enters = 0;
+    bmf_event event;
+    while (bmf_platform_event_pop(&event)) {
+        if (event.type == BMF_EVENT_MOUSE_LEAVE) (*leaves)++;
+        if (event.type == BMF_EVENT_MOUSE_MOVE && event.position.x == 30.0f && event.position.y == 40.0f) (*enters)++;
+    }
 }
 
 static i32 x11_test_event_value(const bmf_event* e) {
@@ -633,6 +675,17 @@ static void test_platform_window_x11(bmf_test* t) {
     };
     x11_test_check(t, "mouse", events, count, mouse, (i32)(sizeof mouse / sizeof mouse[0]));
     bmf_check(t, count > 1 && events[1].position.y == 40.0f, __FILE__, __LINE__, "mouse y");
+    // Crossings (task B-07): a normal leave is MOUSE_LEAVE, a normal enter a move to its
+    // position; grab crossings (a held button, the window menu) are neither.
+    i32 leaves, enters;
+    x11_test_send_crossing(0, X11_NOTIFY_GRAB, 30, 40);
+    x11_test_send_crossing(1, X11_NOTIFY_UNGRAB, 30, 40);
+    x11_test_count_crossings(&leaves, &enters);
+    bmf_check(t, leaves == 0 && enters == 0, __FILE__, __LINE__, "grab crossings are ignored");
+    x11_test_send_crossing(0, X11_NOTIFY_NORMAL, 30, 40);
+    x11_test_send_crossing(1, X11_NOTIFY_NORMAL, 30, 40);
+    x11_test_count_crossings(&leaves, &enters);
+    bmf_check(t, leaves == 1 && enters == 1, __FILE__, __LINE__, "LeaveNotify is MOUSE_LEAVE, EnterNotify a move");
     b32 raw_ok = 0;
     if (xtest && focused && linux_x11.xi_opcode) {
         x.XTestFakeRelativeMotionEvent(linux_x11.display, 5, 7, 0);
@@ -641,6 +694,34 @@ static void test_platform_window_x11(bmf_test* t) {
         bmf_event event;
         while (bmf_platform_event_pop(&event)) if (event.type == BMF_EVENT_MOUSE_DELTA && event.delta.x == 5.0f && event.delta.y == 7.0f) raw_ok = 1;
         bmf_check(t, raw_ok, __FILE__, __LINE__, "XI2 raw motion (5, 7) as one MOUSE_DELTA");
+    }
+
+    // Mouse capture (task B-21a): with the focus, a grab confined to the window with the hidden
+    // cursor (MOUSE_CAPTURED, or MOUSE_RELEASED when the server refuses: noted), a release on request
+    // (MOUSE_RELEASED), and a capture held into the focus loss below ends silently (FOCUS_LOST only).
+    const char* capture_outcome = "not tried (no focus)";
+    if (focused) {
+        platform_drain_events();
+        bmf_platform_mouse_capture(1);
+        linux_x11.api.XSync(linux_x11.display, 0);
+        bmf_event event;
+        i32 captured_events = 0, released_events = 0;
+        while (bmf_platform_event_pop(&event)) { captured_events += event.type == BMF_EVENT_MOUSE_CAPTURED; released_events += event.type == BMF_EVENT_MOUSE_RELEASED; }
+        bmf_check(t, captured_events + released_events == 1 && (captured_events == 1) == linux_window.captured, __FILE__, __LINE__, "one answer to the capture request");
+        if (captured_events == 1) {
+            bmf_platform_mouse_capture(0);
+            released_events = 0;
+            while (bmf_platform_event_pop(&event)) released_events += event.type == BMF_EVENT_MOUSE_RELEASED;
+            bmf_check(t, released_events == 1 && !linux_window.captured, __FILE__, __LINE__, "released on request");
+            bmf_platform_mouse_capture(1);
+            while (bmf_platform_event_pop(&event)) {}
+            bmf_check(t, linux_window.captured, __FILE__, __LINE__, "captured again before the focus loss");
+            capture_outcome = "grabbed";
+        } else {
+            capture_outcome = "refused by the server";
+        }
+        bmf_platform_mouse_show_cursor(0);
+        bmf_platform_mouse_show_cursor(1);
     }
 
     // Focus loss (the focus moves to the root window): Up and the left button are released
@@ -661,6 +742,7 @@ static void test_platform_window_x11(bmf_test* t) {
         { BMF_EVENT_KEY_UP, BMF_KEY_UP }, { BMF_EVENT_MOUSE_BUTTON_UP, BMF_MOUSE_BUTTON_LEFT }, { BMF_EVENT_FOCUS_LOST, 0 },
     };
     x11_test_check(t, "focus loss", events, count, focus, (i32)(sizeof focus / sizeof focus[0]));
+    bmf_check(t, !linux_window.captured, __FILE__, __LINE__, "no capture after the focus loss");
     if (keys_by_xtest) x.XTestFakeKeyEvent(linux_x11.display, up, 0, 0);
     if (spare_count == 2) {
         x.XChangeKeyboardMapping(linux_x11.display, spare[0], 1, &none_sym, 1);
@@ -712,7 +794,7 @@ static void test_platform_window_x11(bmf_test* t) {
     linux_x11.api.XSync(linux_x11.display, 0);
     bmf_check_eq_i64(t, linux_x11.protocol_errors - errors_before, 0, __FILE__, __LINE__, "no X protocol error");
     char note[256];
-    bmf_fmt_buf(note, (i32)sizeof note, "poll %li ns, mapped at open %s, keys by %s, repeat %s (%i), focus %s, raw motion %s, fullscreen %ix%i, dpi scale %f, XI2.%i, input method %s",
+    bmf_fmt_buf(note, (i32)sizeof note, "capture %s, poll %li ns, mapped at open %s, keys by %s, repeat %s (%i), focus %s, raw motion %s, fullscreen %ix%i, dpi scale %f, XI2.%i, input method %s", capture_outcome,
                 pump_ns, mapped_at_open ? "yes" : "later", keys_by_xtest ? "XTest" : "XSendEvent", server_repeat ? "by the server" : "sent", repeats, focused ? "given" : "never given", raw_ok ? "checked" : "not checked",
                 full.width, full.height, (f64)size.dpi_scale, linux_x11.xi_minor, linux_x11.ic ? "yes" : "no");
     bmf_test_note(t, note);
@@ -821,14 +903,15 @@ static void test_platform_wayland_events(bmf_test* t) {
     wayland_pointer_frame(0, 0);
     wayland_pointer_button(0, 0, 14, 1006, 0x115, 1);
     wayland_pointer_button(0, 0, 15, 1007, WAYLAND_BTN_LEFT, 0);
-    wayland_pointer_leave(0, 0, 16, surface);
+    wayland_pointer_leave(0, 0, 16, surface);   // MOUSE_LEAVE (task B-07)
     wayland_pointer_enter(0, 0, 17, other, 0, 0);
+    wayland_pointer_leave(0, 0, 18, other);     // another surface: nothing
     static const wayland_test_expect pointer[] = {
         { BMF_EVENT_MOUSE_MOVE, 25, 25.0f, 40.0f }, { BMF_EVENT_MOUSE_MOVE, 60, 60.0f, 80.0f },
         { BMF_EVENT_MOUSE_BUTTON_DOWN, BMF_MOUSE_BUTTON_LEFT, 0, 0 },
         { BMF_EVENT_MOUSE_BUTTON_DOWN, BMF_MOUSE_BUTTON_X1, 0, 0 }, { BMF_EVENT_MOUSE_BUTTON_UP, BMF_MOUSE_BUTTON_X1, 0, 0 },
         { BMF_EVENT_MOUSE_WHEEL, 1, 0.0f, 1.0f }, { BMF_EVENT_MOUSE_WHEEL, 15, 1.5f, 0.0f },
-        { BMF_EVENT_MOUSE_BUTTON_UP, BMF_MOUSE_BUTTON_LEFT, 0, 0 },
+        { BMF_EVENT_MOUSE_BUTTON_UP, BMF_MOUSE_BUTTON_LEFT, 0, 0 }, { BMF_EVENT_MOUSE_LEAVE, 0, 0, 0 },
     };
     wayland_test_check(t, "pointer", pointer, (i32)(sizeof pointer / sizeof pointer[0]));
 
@@ -964,6 +1047,8 @@ static void test_platform_wayland_tables(bmf_test* t) {
     struct { const wayland_interface* interface; i32 listener_count; } listeners[] = {
         { &WL_REGISTRY, 2 }, { &WL_SURFACE, 4 }, { &WL_SEAT, 2 }, { &WL_POINTER, 11 }, { &WL_KEYBOARD, 6 }, { &WL_TOUCH, 7 },
         { &WL_OUTPUT, 6 }, { &XDG_WM_BASE, 1 }, { &XDG_SURFACE, 1 }, { &XDG_TOPLEVEL, 4 }, { &ZXDG_TOPLEVEL_DECORATION_V1, 1 },
+        { &ZWP_RELATIVE_POINTER_V1, (i32)(sizeof WAYLAND_RELATIVE_POINTER_LISTENER / sizeof WAYLAND_RELATIVE_POINTER_LISTENER[0]) },
+        { &ZWP_LOCKED_POINTER_V1, (i32)(sizeof WAYLAND_LOCKED_POINTER_LISTENER / sizeof WAYLAND_LOCKED_POINTER_LISTENER[0]) },
     };
     for (i32 i = 0; i < (i32)(sizeof listeners / sizeof listeners[0]); i++)
         bmf_check_eq_i64(t, listeners[i].listener_count, listeners[i].interface->event_count, __FILE__, __LINE__, listeners[i].interface->name);
@@ -991,6 +1076,13 @@ static void test_platform_wayland_tables(bmf_test* t) {
         { &ZXDG_DECORATION_MANAGER_V1, ZXDG_DECORATION_MANAGER_V1_DESTROY, "destroy" },
         { &ZXDG_DECORATION_MANAGER_V1, ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION, "get_toplevel_decoration" },
         { &ZXDG_TOPLEVEL_DECORATION_V1, ZXDG_TOPLEVEL_DECORATION_V1_DESTROY, "destroy" }, { &ZXDG_TOPLEVEL_DECORATION_V1, ZXDG_TOPLEVEL_DECORATION_V1_SET_MODE, "set_mode" },
+        { &WL_POINTER, WL_POINTER_SET_CURSOR, "set_cursor" },
+        { &ZWP_RELATIVE_POINTER_MANAGER_V1, ZWP_RELATIVE_POINTER_MANAGER_V1_DESTROY, "destroy" },
+        { &ZWP_RELATIVE_POINTER_MANAGER_V1, ZWP_RELATIVE_POINTER_MANAGER_V1_GET_RELATIVE_POINTER, "get_relative_pointer" },
+        { &ZWP_RELATIVE_POINTER_V1, ZWP_RELATIVE_POINTER_V1_DESTROY, "destroy" },
+        { &ZWP_POINTER_CONSTRAINTS_V1, ZWP_POINTER_CONSTRAINTS_V1_DESTROY, "destroy" },
+        { &ZWP_POINTER_CONSTRAINTS_V1, ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER, "lock_pointer" },
+        { &ZWP_LOCKED_POINTER_V1, ZWP_LOCKED_POINTER_V1_DESTROY, "destroy" },
     };
     for (i32 i = 0; i < (i32)(sizeof opcodes / sizeof opcodes[0]); i++) {
         char text[128];
@@ -1076,11 +1168,37 @@ static void test_platform_window_wayland(bmf_test* t) {
     wayland_send_simple(linux_wayland.toplevel, XDG_TOPLEVEL_UNSET_MAXIMIZED, 0);
     bmf_check(t, wayland_test_until_size(320 * scale, 200 * scale, 0, 5000), __FILE__, __LINE__, "unmaximized: back to 320x200");
 
+    // Mouse capture (task B-21a): relative-pointer and pointer-constraints when the compositor has
+    // them (noted). Unfocused, or without the lock protocol, a request is refused at once; with the
+    // focus a lock is asked for (it waits for the pointer over the surface) and a release withdraws it.
+    platform_drain_events();
+    bmf_platform_mouse_capture(1);
+    bmf_event capture_event;
+    i32 refused = 0, granted = 0;
+    for (i64 start = bmf_platform_time_ns(); bmf_platform_time_ns() - start < 300000000ll && !refused && !granted; bmf_platform_sleep_ns(2000000)) {
+        bmf_platform_poll_events();
+        while (bmf_platform_event_pop(&capture_event)) { refused += capture_event.type == BMF_EVENT_MOUSE_RELEASED; granted += capture_event.type == BMF_EVENT_MOUSE_CAPTURED; }
+    }
+    b32 lock_possible = linux_window.focused && linux_wayland.constraints && linux_wayland.pointer;
+    if (!lock_possible) bmf_check(t, refused == 1 && !granted && !linux_wayland.locked_pointer, __FILE__, __LINE__, "no focus or no lock protocol: refused at once");
+    else bmf_check(t, refused == 0 && (granted == 1 || linux_wayland.locked_pointer), __FILE__, __LINE__, "a lock asked for (granted or waiting for the pointer)");
+    bmf_platform_mouse_capture(0);
+    bmf_platform_poll_events();
+    i32 released = 0;
+    while (bmf_platform_event_pop(&capture_event)) released += capture_event.type == BMF_EVENT_MOUSE_RELEASED;
+    bmf_check(t, !linux_wayland.locked_pointer && !linux_window.captured && released == (lock_possible ? 1 : 0), __FILE__, __LINE__, "released: the lock withdrawn");
+    bmf_platform_mouse_show_cursor(0);
+    bmf_platform_mouse_show_cursor(1);
+    char capture_note[200];
+    bmf_fmt_buf(capture_note, (i32)sizeof capture_note, "relative pointer %s, pointer constraints %s, focused %s, capture %s",
+                linux_wayland.relative_manager ? "offered" : "not offered", linux_wayland.constraints ? "offered" : "not offered",
+                linux_window.focused ? "yes" : "no", !lock_possible ? "refused" : granted ? "locked" : "waiting for the pointer");
+
     // No protocol error before or at the close (the close ends with a round trip).
     bmf_check(t, linux_wayland.error == 0, __FILE__, __LINE__, "no protocol error while open");
-    char note[320];
-    bmf_fmt_buf(note, (i32)sizeof note, "poll %li ns, scale %i, fullscreen %ix%i, maximized %ix%i, decorations %s, seat:%s%s%s, outputs %i, xkb %s",
-                pump_ns, scale, full.width, full.height, max.width, max.height, linux_wayland.decoration ? "server" : "none",
+    char note[520];
+    bmf_fmt_buf(note, (i32)sizeof note, "%s; poll %li ns, scale %i, fullscreen %ix%i, maximized %ix%i, decorations %s, seat:%s%s%s, outputs %i, xkb %s",
+                capture_note, pump_ns, scale, full.width, full.height, max.width, max.height, linux_wayland.decoration ? "server" : "none",
                 linux_wayland.pointer ? " pointer" : "", linux_wayland.keyboard ? " keyboard" : "", linux_wayland.touch ? " touch" : "",
                 linux_wayland_output_count(), linux_wayland_lib.xkb_complete ? "yes" : "no");
     bmf_platform_window_close();
@@ -1318,10 +1436,13 @@ static void test_platform_wayland_xml(bmf_test* t) {
         "/usr/share/wayland/wayland.xml",
         "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml",
         "/usr/share/wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml",
+        "/usr/share/wayland-protocols/unstable/relative-pointer/relative-pointer-unstable-v1.xml",          // task B-21a
+        "/usr/share/wayland-protocols/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml",
     };
+    enum { XML_FILES = (i32)(sizeof files / sizeof files[0]) };
     bmf_memset(&check, 0, sizeof check);
     i32 found = 0;
-    for (i32 f = 0; f < 3; f++) {
+    for (i32 f = 0; f < XML_FILES; f++) {
         bmf_file_map map;
         if (bmf_platform_file_map(files[f], &map) != BMF_OK) continue;
         found++;
@@ -1332,7 +1453,7 @@ static void test_platform_wayland_xml(bmf_test* t) {
     if (found == 0) {
         bmf_fmt_buf(note, (i32)sizeof note, "protocol XML not installed (O-7: libwayland-dev, wayland-protocols): only the fragment compared");
     } else {
-        bmf_fmt_buf(note, (i32)sizeof note, "%i of 3 XML files: %i interfaces, %i messages compared", found, check.interfaces, check.messages);
+        bmf_fmt_buf(note, (i32)sizeof note, "%i of %i XML files: %i interfaces, %i messages compared", found, (i32)XML_FILES, check.interfaces, check.messages);
         bmf_check(t, check.problem_count == 0, __FILE__, __LINE__, check.problems[0] ? check.problems : "tables match the XML");
     }
     bmf_test_note(t, note);
@@ -1641,6 +1762,100 @@ static void test_platform_evdev_gamepads(bmf_test* t) {
     linux_gamepad_poll(6000000000ll);
     bmf_check(t, after_half == scans + 1 && linux_gamepad.scans == scans + 2, __FILE__, __LINE__, "rescan at most once a second");
     linux_gamepad_close_all();
+    platform_drain_events();
+}
+#endif
+
+#if BMF_OS_WINDOWS
+// The pending events' types as a string of letters: C MOUSE_CAPTURED, R MOUSE_RELEASED,
+// L FOCUS_LOST, G FOCUS_GAINED (other events left out).
+static void platform_capture_events(char* out, i32 capacity) {
+    i32 n = 0;
+    bmf_event event;
+    while (bmf_platform_event_pop(&event)) {
+        char c = event.type == BMF_EVENT_MOUSE_CAPTURED ? 'C' : event.type == BMF_EVENT_MOUSE_RELEASED ? 'R'
+               : event.type == BMF_EVENT_FOCUS_LOST ? 'L' : event.type == BMF_EVENT_FOCUS_GAINED ? 'G' : 0;
+        if (c && n < capacity - 1) out[n++] = c;
+    }
+    out[n] = 0;
+}
+
+// platform.window_capture (task B-21a): a window without the focus refuses a capture
+// (MOUSE_RELEASED); the cursor hides over the client area (WM_SETCURSOR) during a capture and
+// after show_cursor(0). With the keyboard focus (a shown window brought to the front; skipped
+// loudly when Windows refuses, e.g. a locked console): the capture clips the cursor to one pixel
+// in the client area's middle (MOUSE_CAPTURED), WM_KILLFOCUS ends it with FOCUS_LOST and no
+// MOUSE_RELEASED, a release on request puts the cursor back where it was (MOUSE_RELEASED).
+static void test_platform_window_capture(bmf_test* t) {
+    platform_drain_events();
+    bmf_window_desc desc = { "bmf capture test", 320, 200, 1, BMF_WINDOW_SYSTEM_DEFAULT };
+    bmf_check(t, bmf_platform_window_open(&desc), __FILE__, __LINE__, "open hidden window");
+    HWND hwnd = (HWND)bmf_platform_window_native();
+    bmf_platform_poll_events();
+    platform_drain_events();
+    char events[32];
+
+    bmf_platform_mouse_capture(1);
+    platform_capture_events(events, (i32)sizeof events);
+    bmf_check(t, bmf_cstr_eq(events, "R") && !win32_window.captured, __FILE__, __LINE__, "a hidden window refuses the capture");
+    bmf_platform_mouse_capture(0);
+    platform_capture_events(events, (i32)sizeof events);
+    bmf_check(t, bmf_cstr_eq(events, ""), __FILE__, __LINE__, "releasing nothing sends nothing");
+
+    // The cursor over the client area: WM_SETCURSOR with HTCLIENT hides it (returns 1) only when asked.
+    LRESULT shown = SendMessageW(hwnd, WIN32_WM_SETCURSOR, (WPARAM)hwnd, WIN32_HTCLIENT | (WIN32_WM_MOUSEMOVE << 16));
+    bmf_platform_mouse_show_cursor(0);
+    LRESULT hidden = SendMessageW(hwnd, WIN32_WM_SETCURSOR, (WPARAM)hwnd, WIN32_HTCLIENT | (WIN32_WM_MOUSEMOVE << 16));
+    LRESULT border = SendMessageW(hwnd, WIN32_WM_SETCURSOR, (WPARAM)hwnd, 2 | (WIN32_WM_MOUSEMOVE << 16));   // HTCAPTION: the system's
+    bmf_platform_mouse_show_cursor(1);
+    bmf_check(t, hidden == 1 && border != 1 && win32_window.cursor_hidden == 0, __FILE__, __LINE__, "show_cursor(0) hides it over the client area only");
+    (void)shown;
+
+    // With the focus: shown and brought to the front.
+    ShowWindow(hwnd, 5);   // SW_SHOW
+    SetForegroundWindow(hwnd);
+    for (i32 i = 0; i < 20 && GetFocus() != hwnd; i++) { bmf_platform_poll_events(); bmf_platform_sleep_ns(10000000); }
+    bmf_platform_poll_events();
+    platform_drain_events();
+    if (GetFocus() != hwnd) {
+        bmf_test_note(t, "focused part skipped: Windows did not give the test window the keyboard focus (locked console or another foreground app)");
+    } else {
+        POINT before;
+        GetCursorPos(&before);
+        bmf_platform_mouse_capture(1);
+        platform_capture_events(events, (i32)sizeof events);
+        RECT clip, client;
+        GetClipCursor(&clip);
+        GetClientRect(hwnd, &client);
+        POINT middle = { (client.right - client.left) / 2, (client.bottom - client.top) / 2 };
+        ClientToScreen(hwnd, &middle);
+        bmf_check(t, bmf_cstr_eq(events, "C") && win32_window.captured, __FILE__, __LINE__, "captured with the focus");
+        bmf_check(t, clip.left == middle.x && clip.top == middle.y && clip.right == middle.x + 1 && clip.bottom == middle.y + 1, __FILE__, __LINE__, "clipped to the middle pixel");
+        hidden = SendMessageW(hwnd, WIN32_WM_SETCURSOR, (WPARAM)hwnd, WIN32_HTCLIENT | (WIN32_WM_MOUSEMOVE << 16));
+        bmf_check(t, hidden == 1, __FILE__, __LINE__, "no cursor during the capture");
+        bmf_platform_mouse_capture(1);
+        platform_capture_events(events, (i32)sizeof events);
+        bmf_check(t, bmf_cstr_eq(events, ""), __FILE__, __LINE__, "a second request while captured: nothing");
+        SendMessageW(hwnd, WIN32_WM_KILLFOCUS, 0, 0);
+        platform_capture_events(events, (i32)sizeof events);
+        GetClipCursor(&clip);
+        bmf_check(t, bmf_cstr_eq(events, "L") && !win32_window.captured && (clip.right - clip.left) > 1, __FILE__, __LINE__, "focus loss: released, FOCUS_LOST only");
+        SetForegroundWindow(hwnd);
+        SendMessageW(hwnd, WIN32_WM_SETFOCUS, 0, 0);
+        for (i32 i = 0; i < 20 && GetFocus() != hwnd; i++) { bmf_platform_poll_events(); bmf_platform_sleep_ns(10000000); }
+        platform_drain_events();
+        SetCursorPos(before.x + 3, before.y + 2);   // where the second capture finds it
+        GetCursorPos(&before);
+        bmf_platform_mouse_capture(1);
+        bmf_platform_mouse_capture(0);
+        platform_capture_events(events, (i32)sizeof events);
+        POINT after;
+        GetCursorPos(&after);
+        GetClipCursor(&clip);
+        bmf_check(t, bmf_cstr_eq(events, "CR") && !win32_window.captured && (clip.right - clip.left) > 1, __FILE__, __LINE__, "captured, then released on request");
+        bmf_check(t, after.x == before.x && after.y == before.y, __FILE__, __LINE__, "the cursor is back where the capture found it");
+    }
+    bmf_platform_window_close();
     platform_drain_events();
 }
 #endif

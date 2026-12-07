@@ -176,6 +176,9 @@ enum {
     WIN32_WM_XBUTTONDOWN = 0x020B,
     WIN32_WM_XBUTTONUP = 0x020C,
     WIN32_WM_MOUSEHWHEEL = 0x020E,
+    WIN32_WM_MOUSELEAVE = 0x02A3,
+    WIN32_TME_LEAVE = 0x00000002,                  // TRACKMOUSEEVENT dwFlags
+    WIN32_HTCLIENT = 1,                            // WM_SETCURSOR LOWORD(lParam): the client area
     WIN32_WM_ENTERSIZEMOVE = 0x0231,
     WIN32_WM_EXITSIZEMOVE = 0x0232,
     WIN32_WM_POINTERUPDATE = 0x0245,
@@ -555,6 +558,13 @@ typedef struct WNDCLASSEXW {                       // WNDCLASSEXW
     HICON        hIconSm;
 } WNDCLASSEXW;
 
+typedef struct TRACKMOUSEEVENT {                   // TRACKMOUSEEVENT
+    u32 cbSize;
+    u32 dwFlags;
+    HWND hwndTrack;
+    u32 dwHoverTime;
+} TRACKMOUSEEVENT;
+
 typedef struct MSG {                               // MSG
     HWND   hwnd;
     u32    message;
@@ -894,6 +904,7 @@ BMF_STATIC_ASSERT(sizeof(WIN32_FIND_DATAW) == 592 && sizeof(WIN32_FILE_ATTRIBUTE
 BMF_STATIC_ASSERT(sizeof(EXCEPTION_RECORD) == 152 && sizeof(EXCEPTION_POINTERS) == 16, "kernel32 struct layout");
 BMF_STATIC_ASSERT(sizeof(WNDCLASSEXW) == 80 && sizeof(MSG) == 48 && sizeof(MONITORINFO) == 40 && sizeof(WINDOWPLACEMENT) == 44, "user32 struct layout");
 BMF_STATIC_ASSERT(sizeof(RAWINPUTDEVICE) == 16 && sizeof(RAWINPUTHEADER) == 24 && sizeof(RAWMOUSE) == 24 && sizeof(RAWKEYBOARD) == 16, "user32 struct layout");
+BMF_STATIC_ASSERT(sizeof(TRACKMOUSEEVENT) == 24, "user32 struct layout");
 BMF_STATIC_ASSERT(sizeof(RAWINPUT) == 48 && sizeof(POINTER_INFO) == 96 && sizeof(POINTER_PEN_INFO) == 120, "user32 struct layout");
 BMF_STATIC_ASSERT(sizeof(XINPUT_GAMEPAD) == 12 && sizeof(XINPUT_STATE) == 16 && sizeof(XINPUT_VIBRATION) == 4, "xinput struct layout");
 BMF_STATIC_ASSERT(sizeof(WAVEFORMATEX) == 18 && sizeof(WAVEFORMATEXTENSIBLE) == 40 && sizeof(PROPERTYKEY) == 20, "WASAPI struct layout");
@@ -923,6 +934,8 @@ WIN32_IMPORT u32    GetFileType(HANDLE h);                                      
 WIN32_IMPORT u32    GetFileAttributesW(const WCHAR* name);                                      // GetFileAttributesW
 WIN32_IMPORT i32    GetFileAttributesExW(const WCHAR* name, i32 info_level, void* info);        // GetFileAttributesExW
 WIN32_IMPORT i32    SetFileAttributesW(const WCHAR* name, u32 attributes);                      // SetFileAttributesW
+WIN32_IMPORT i32    SetFileTime(HANDLE h, const FILETIME* created, const FILETIME* accessed,
+                                const FILETIME* written);                                       // SetFileTime (build.c's build_stale check, task 3-91)
 WIN32_IMPORT i32    CreateDirectoryW(const WCHAR* name, SECURITY_ATTRIBUTES* sa);               // CreateDirectoryW
 WIN32_IMPORT i32    RemoveDirectoryW(const WCHAR* name);                                        // RemoveDirectoryW
 WIN32_IMPORT i32    DeleteFileW(const WCHAR* name);                                             // DeleteFileW
@@ -993,6 +1006,8 @@ WIN32_IMPORT HANDLE CreateEventW(SECURITY_ATTRIBUTES* sa, i32 manual_reset, i32 
                                  const WCHAR* name);                                            // CreateEventW
 WIN32_IMPORT i32    SetEvent(HANDLE event);                                                     // SetEvent
 WIN32_IMPORT i32    ResetEvent(HANDLE event);                                                   // ResetEvent
+WIN32_IMPORT HANDLE CreateMutexW(SECURITY_ATTRIBUTES* sa, i32 initial_owner, const WCHAR* name); // CreateMutexW (build.c: one re-bootstrap at a time, task 3-91)
+WIN32_IMPORT i32    ReleaseMutex(HANDLE mutex);                                                 // ReleaseMutex
 // DLLs
 WIN32_IMPORT HMODULE LoadLibraryW(const WCHAR* name);                                           // LoadLibraryW
 WIN32_IMPORT HMODULE LoadLibraryExW(const WCHAR* name, HANDLE reserved, u32 flags);             // LoadLibraryExW
@@ -1045,8 +1060,13 @@ WIN32_IMPORT HCURSOR SetCursor(HCURSOR cursor);                                 
 WIN32_IMPORT i32    ShowCursor(i32 show);                                                       // ShowCursor
 WIN32_IMPORT i32    ClipCursor(const RECT* rect);                                               // ClipCursor
 WIN32_IMPORT i32    GetCursorPos(POINT* point);                                                 // GetCursorPos
+WIN32_IMPORT i32    SetCursorPos(i32 x, i32 y);                                                 // SetCursorPos
+WIN32_IMPORT HWND   GetFocus(void);                                                             // GetFocus
+WIN32_IMPORT i32    GetClipCursor(RECT* rect);                                                  // GetClipCursor
+WIN32_IMPORT i32    SetForegroundWindow(HWND hwnd);                                             // SetForegroundWindow
 WIN32_IMPORT HWND   SetCapture(HWND hwnd);                                                      // SetCapture
 WIN32_IMPORT i32    ReleaseCapture(void);                                                       // ReleaseCapture
+WIN32_IMPORT i32    TrackMouseEvent(TRACKMOUSEEVENT* track);                                    // TrackMouseEvent
 WIN32_IMPORT u32    MapVirtualKeyW(u32 code, u32 map_type);                                     // MapVirtualKeyW
 WIN32_IMPORT i32    RegisterRawInputDevices(const RAWINPUTDEVICE* devices, u32 count, u32 size); // RegisterRawInputDevices
 WIN32_IMPORT u32    GetRawInputData(HRAWINPUT raw, u32 command, void* data, u32* size, u32 header_size);  // GetRawInputData

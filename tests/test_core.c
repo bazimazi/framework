@@ -33,6 +33,7 @@ static struct {
     i32 bound_frames;          // what that bmf_sfx_bind returned
     u32 play_sound;            // tick plays this id when not 0
     f32 play_pitch;            // not 0: with bmf_sfx_play_ex at this pitch on the music bus
+    f32 play_delay;            // not 0: with bmf_sfx_play_delayed (pitch 1, sfx bus) after this many seconds (task B-05)
 } core_test_sound;
 
 // Save and date checks (1B-51); not reset by core_test_start.
@@ -73,7 +74,8 @@ static void core_test_tick(bmf_ctx* cx, void* state, const bmf_input* in) {
     s->tick_calls++;
     // Odd ids: volume 0.75, pan 0.5 (right); even ids: volume 0.5, pan -0.5.
     for (i32 i = 0; i < s->sfx_per_tick; i++) bmf_sfx_play(cx, (u32)i, i % 2 ? 0.75f : 0.5f, i % 2 ? 0.5f : -0.5f);
-    if (core_test_sound.play_sound && core_test_sound.play_pitch != 0.0f) bmf_sfx_play_ex(cx, core_test_sound.play_sound, 1.0f, 0.0f, core_test_sound.play_pitch, BMF_SFX_BUS_MUSIC);
+    if (core_test_sound.play_sound && core_test_sound.play_delay != 0.0f) bmf_sfx_play_delayed(cx, core_test_sound.play_sound, 1.0f, 0.0f, 1.0f, BMF_SFX_BUS_SFX, core_test_sound.play_delay);
+    else if (core_test_sound.play_sound && core_test_sound.play_pitch != 0.0f) bmf_sfx_play_ex(cx, core_test_sound.play_sound, 1.0f, 0.0f, core_test_sound.play_pitch, BMF_SFX_BUS_MUSIC);
     else if (core_test_sound.play_sound) bmf_sfx_play(cx, core_test_sound.play_sound, 1.0f, 0.0f);
 }
 
@@ -269,10 +271,11 @@ static void test_core_parse_args(bmf_test* t) {
     simd[2] = "auto";
     bmf_check(t, core_test_parse(3, simd, &o, error) == BMF_OK && !o.simd_baseline, __FILE__, __LINE__, "--simd auto");
     // --gpu NAME (task 3-10): every backend name; --no-gpu is --gpu null; a repeated choice takes the last.
-    struct { const char* name; bmf_core_gpu gpu; } backends[4] = {
+    struct { const char* name; bmf_core_gpu gpu; } backends[5] = {
         { "null", BMF_CORE_GPU_NULL }, { "d3d11", BMF_CORE_GPU_D3D11 }, { "vulkan", BMF_CORE_GPU_VULKAN }, { "webgpu", BMF_CORE_GPU_WEBGPU },
+        { "metal", BMF_CORE_GPU_METAL },   // task 3-43
     };
-    for (i32 b = 0; b < 4; b++) {
+    for (i32 b = 0; b < 5; b++) {
         const char* gpu[] = { "game.exe", "--gpu", backends[b].name };
         char what[64];
         bmf_fmt_buf(what, (i32)sizeof what, "--gpu %s", backends[b].name);
@@ -307,8 +310,8 @@ static void test_core_parse_args(bmf_test* t) {
         { 2, { "game.exe", "--bogus" }, "unknown argument \"--bogus\" (flags: --headless --control [socket] --gpu NAME --window NAME --no-gpu --hardware-gpu --replay FILE --verify --profile "
                                         "--seed N --tick-rate N --scale X --size WxH --jobs N --save FILE --utc-day YYYYMMDD --simd MODE --help; --help describes them)" },
         { 3, { "game.exe", "--simd", "avx2" }, "--simd \"avx2\": expected baseline or auto" },
-        { 3, { "game.exe", "--gpu", "metal" }, "--gpu \"metal\": expected d3d11, vulkan, webgpu or null" },
-        { 3, { "game.exe", "--gpu", "" }, "--gpu \"\": expected d3d11, vulkan, webgpu or null" },
+        { 3, { "game.exe", "--gpu", "opengl" }, "--gpu \"opengl\": expected d3d11, vulkan, metal, webgpu or null" },
+        { 3, { "game.exe", "--gpu", "" }, "--gpu \"\": expected d3d11, vulkan, metal, webgpu or null" },
         { 2, { "game.exe", "--gpu" }, "--gpu needs a value" },
         { 3, { "game.exe", "--window", "xcb" }, BMF_OS_LINUX ? "--window \"xcb\": expected x11, wayland or auto" : "--window \"xcb\": only auto here" },
         { 2, { "game.exe", "--window" }, "--window needs a value" },
@@ -595,6 +598,38 @@ static void test_core_sfx_play_ex(bmf_test* t) {
     core_test_sound.play_pitch = 0.0f;
 }
 
+// bmf_sfx_play_delayed (task B-05): the play carries round(delay x 48000) frames to the mixer,
+// pitch 1 on the sfx bus, counted as played when called.
+static void test_core_sfx_play_delayed(bmf_test* t) {
+    bmf_game_desc game = core_test_game();
+    bmf_core_options options = core_test_options();
+    core_test_sound.bind_sound = 900;
+    core_test_sound.play_sound = 900;
+    core_test_sound.play_delay = 0.0123f;   // 590.4 frames
+    core_test_start(t, &game, &options);
+    bmf_core_audio_open(1);
+    bmf_mixer* mixer = bmf_core_audio_mixer();
+    i64 played_before = bmf_core_get_stats().sfx_played;
+    bmf_core_step(1);
+    bmf_check_eq_i64(t, bmf_core_get_stats().sfx_played - played_before, 1, __FILE__, __LINE__, "counted when called");
+    i64 plays = 0;
+    for (i32 waited = 0; waited < 500 && plays == 0; waited += 5) {
+        plays = bmf_atomic_load_i64(&mixer->stats.plays);
+        if (plays == 0) bmf_platform_sleep_ns(5000000);
+    }
+    bmf_core_audio_close();
+    i32 at = mixer->commands[0].type == BMF_MIXER_COMMAND_PLAY ? 0 : 1;
+    const bmf_mixer_play_desc* play = &mixer->commands[at].play;
+    bmf_check(t, mixer->commands[at].type == BMF_MIXER_COMMAND_PLAY && play->delay_frames == 590 && play->pitch == 1.0f && play->bus == BMF_MIXER_BUS_SFX,
+              __FILE__, __LINE__, "the play: 590 frames of delay, pitch 1, sfx bus");
+    bmf_core_stop();
+    bmf_mixer_sound none = { 0, 0, 0, 0, 0 };
+    bmf_core_sound_set(900, none);
+    core_test_sound.bind_sound = 0;
+    core_test_sound.play_sound = 0;
+    core_test_sound.play_delay = 0.0f;
+}
+
 // An id that holds an asset sound asserts (expected crash).
 static void test_core_sfx_bind_asset_id(bmf_test* t) {
     static i16 samples[480];
@@ -787,3 +822,53 @@ static void test_core_sfx_in_draw(bmf_test* t) {
     core_test_log.sfx_in_draw = 1;
     bmf_core_draw(0.0f);
 }
+
+#if BMF_OS_WINDOWS
+// core.mouse_capture (task B-21a), with a real window and the null GPU: bmf_mouse_capture reaches
+// the platform once per change, bmf_mouse_show_cursor too (also one asked for before the window
+// opened); a capture the input drops (here the protocol's FOCUS_LOST, the platform still holding
+// it) is let go at the platform by the next event pump; a request while a replay plays is ignored.
+// The focused part needs the keyboard focus (skipped loudly when Windows refuses it).
+static void test_core_mouse_capture(bmf_test* t) {
+    bmf_game_desc game = core_test_game();
+    bmf_core_options options = core_test_options();
+    options.gpu = BMF_CORE_GPU_NULL;
+    core_test_start(t, &game, &options);
+    bmf_mouse_show_cursor(0);   // before the window: applied when it opens
+    char error[BMF_CORE_ERROR_MAX];
+    bmf_check_eq_i64(t, bmf_core_display_open(error, (i32)sizeof error), BMF_OK, __FILE__, __LINE__, error);
+    bmf_check(t, core.window_open && win32_window.cursor_hidden, __FILE__, __LINE__, "a window, its cursor hidden as asked before it opened");
+    bmf_mouse_show_cursor(1);
+    bmf_check(t, !win32_window.cursor_hidden, __FILE__, __LINE__, "shown again");
+    HWND hwnd = (HWND)bmf_platform_window_native();
+    ShowWindow(hwnd, 5);
+    SetForegroundWindow(hwnd);
+    for (i32 i = 0; i < 20 && GetFocus() != hwnd; i++) { core_pump_events(); bmf_platform_sleep_ns(10000000); }
+    core_pump_events();
+    if (GetFocus() != hwnd) {
+        bmf_test_note(t, "focused part skipped: Windows did not give the window the keyboard focus");
+    } else {
+        bmf_mouse_capture(1);
+        core_pump_events();   // MOUSE_CAPTURED reaches the input
+        bmf_check(t, win32_window.captured && core.platform_capture && (bmf_input_aux_flags() & BMF_INPUT_AUX_CAPTURED), __FILE__, __LINE__, "captured at the platform and in the input");
+        bmf_event lost;
+        bmf_memset(&lost, 0, sizeof lost);
+        lost.type = BMF_EVENT_FOCUS_LOST;
+        bmf_input_event(&lost);   // as the protocol's `focus off`: the window itself keeps the focus
+        bmf_check(t, win32_window.captured, __FILE__, __LINE__, "the platform still holds it until the pump");
+        core_pump_events();
+        bmf_check(t, !win32_window.captured && !core.platform_capture, __FILE__, __LINE__, "the pump let it go at the platform");
+        bmf_event gained = lost;
+        gained.type = BMF_EVENT_FOCUS_GAINED;
+        bmf_input_event(&gained);
+        bmf_mouse_capture(1);
+        core_pump_events();
+        bmf_mouse_capture(0);
+        core_pump_events();
+        bmf_check(t, !win32_window.captured && !core.platform_capture && !(bmf_input_aux_flags() & BMF_INPUT_AUX_CAPTURED), __FILE__, __LINE__, "captured, then released on request");
+    }
+    bmf_core_display_close();
+    bmf_check(t, !core.platform_capture, __FILE__, __LINE__, "closed: nothing held");
+    bmf_core_stop();
+}
+#endif

@@ -34,18 +34,20 @@ enum {
 // The GPU backend a run asks for (--gpu NAME, task 3-10).
 typedef enum bmf_core_gpu {
     BMF_CORE_GPU_DEFAULT = 0,  // the platform's: D3D11 on Windows (null when it cannot start), WebGPU on
-                               // the web, Vulkan on Linux (task 3-27; null when it cannot start)
+                               // the web, Vulkan on Linux (task 3-27; null when it cannot start), Metal on
+                               // macOS and iOS (task 3-43; null when it cannot start)
     BMF_CORE_GPU_NULL = 1,     // --gpu null, --no-gpu (D-38)
     BMF_CORE_GPU_D3D11 = 2,    // --gpu d3d11
     BMF_CORE_GPU_VULKAN = 3,   // --gpu vulkan (win64 debug and --agent builds, A-15; every Linux build, 3-27)
     BMF_CORE_GPU_WEBGPU = 4,   // --gpu webgpu
+    BMF_CORE_GPU_METAL = 5,    // --gpu metal (macOS and iOS, task 3-43)
 } bmf_core_gpu;
 
 // Command-line options (SPEC §11.1). Zero is the default for every field except time_scale.
 typedef struct bmf_core_options {
     b32 headless;              // --headless: no window; WARP (or null) offscreen target; ticks as fast as possible
     b32 control;               // --control: control protocol on stdin/stdout (src/debug/protocol.h); starts paused
-    b32 control_socket;        // --control socket (task 3-35): the protocol on the abstract Unix socket @bmf.<game> (Linux, Android)
+    b32 control_socket;        // --control socket (tasks 3-35, 3-45a): the protocol on the abstract Unix socket @bmf.<game> (Linux, Android) or a loopback TCP port (macOS, iOS)
     bmf_core_gpu gpu;          // --gpu NAME (task 3-10) or --no-gpu (= --gpu null); an explicit backend
                                // that cannot start stops the run (gpu_backend_unavailable)
     const char* replay_path;   // --replay FILE (task 1A-33), or 0
@@ -343,6 +345,8 @@ void bmf_core_print_error(const char* code, const char* detail);
 //   {"event":"reload","state":"kept"|"reset","tick":T,"ms":M}      (M: from seeing the change to done)
 //   {"event":"reload","state":"rejected","detail":MESSAGE}        (the old game keeps running)
 // A copy that cannot be loaded yet (the linker still writing) is retried at the next change.
+// Windows: a copy name that cannot be written (another debug run of the folder, a scanner) falls
+// back to that copy's spare names, game_2.dll, game_4.dll, ... / game_3.dll, ... (task 3-91).
 const bmf_game_desc* bmf_core_dll_open(char* error, i32 error_capacity);
 
 // Reloads game.dll now, as a detected change would (protocol `reload`), and prints the same

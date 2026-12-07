@@ -6,9 +6,12 @@
 //   test.exe --golden [filter] [--update-golden NAME]   game goldens and the lint (golden.c)
 //   test.exe --perf [filter]  perf budgets of games and bench scenes, benchmark history (perf.c)
 //   test --golden-linux [filter]   (the linux64 runner, in WSL) golden shots on lavapipe vs d3d11 (golden.c, 3-29)
+//   test --golden-macos [filter]   (the macOS runner, on a Mac) golden shots on Metal vs d3d11 (golden.c, 3-43)
 //   test.exe --run-one NAME   run exactly one test in this process (used for expected-crash tests)
 //   test --control-client NAME   (Linux, Android) relay stdin and stdout through the abstract socket @NAME
 //                             (`--control socket`'s client; host check linux_control_socket, task 3-35)
+//   test --ios-bridge GAME [--device UDID] [--bundle-id ID] [--local]   (macOS) the iOS device control
+//                             bridge: stdin and stdout to a run's `--control socket` over usbmuxd (task 3-45a; ios_bridge.c)
 //   test.exe --audio-soak SECONDS   play silence on the default audio device and count underruns
 //                             (task 1B-22; test_audio_soak_main in tests/test_platform_audio.c)
 //   test.exe --music-track SECONDS PATH   write the codec's fixture track as a stereo 48 kHz WAV
@@ -107,7 +110,7 @@ typedef struct {
 } bmf_test_entry;
 
 // ---------------------------------------------------------------- child processes on Linux (task 3-22b)
-#if BMF_OS_LINUX || BMF_OS_ANDROID   // the Linux core (processes, files) is Android's too (task 3-32)
+#if BMF_OS_LINUX || BMF_OS_ANDROID || BMF_OS_MACOS   // the Linux core (processes, files) is Android's too (task 3-32); the split is macOS's too (3-42)
 // Splits `text` into words at spaces and tabs; double quotes group (and are dropped), as the flags
 // strings the tests pass ("--replay \"path\" --verify"). Writes the words NUL-terminated into
 // bytes[0..capacity) and pointers into words[0..word_capacity). Returns the word count.
@@ -127,7 +130,9 @@ static i32 test_linux_split(const char* text, char* bytes, i32 capacity, const c
     }
     return count;
 }
+#endif
 
+#if BMF_OS_LINUX || BMF_OS_ANDROID
 // Runs argv[0] (a path; argv ends with 0) as a child process with the runner's environment:
 // stdin from stdin_text[0..stdin_length) (then closed), stdout and stderr into out[0..capacity)
 // (NUL-terminated). The child is a raw fork (clone with SIGCHLD) that only calls dup3 and execve.
@@ -172,6 +177,56 @@ static u32 test_linux_spawn(const char* const* argv, const char* stdin_text, i32
 }
 #endif
 
+#if BMF_OS_MACOS
+// ---------------------------------------------------------------- child processes on macOS (task 3-42)
+// libSystem's process calls (apple_imports.txt marks them test-runner only; apple_build refuses
+// them in a runtime): fork, then in the child only dup2, execve and _exit (async-signal-safe: the
+// runner may have threads), the parent writes all of stdin, reads the output and waits.
+extern i32 fork(void);
+extern i32 execve(const char* path, const char* const* argv, const char* const* envp);
+extern i32 pipe(i32 fds[2]);
+extern i32 dup2(i32 from, i32 to);
+extern i32 waitpid(i32 pid, i32* status, i32 options);
+
+// test_linux_spawn's contract: argv[0] is a path; stdin from stdin_text, stdout and stderr into
+// out[0..capacity) (NUL-terminated, the rest read and dropped). Returns the exit status (0..255),
+// 256 + the signal when a signal ended the child, 0xFFFFFFFF when it did not start.
+static u32 test_apple_spawn(const char* const* argv, const char* stdin_text, i32 stdin_length, char* out, i32 capacity) {
+    i32 in_pipe[2] = { -1, -1 }, out_pipe[2] = { -1, -1 };
+    out[0] = 0;
+    if (pipe(in_pipe) != 0) return 0xFFFFFFFFu;
+    if (pipe(out_pipe) != 0) { close(in_pipe[0]); close(in_pipe[1]); return 0xFFFFFFFFu; }
+    i32 pid = fork();
+    if (pid == 0) {
+        dup2(in_pipe[0], 0);
+        dup2(out_pipe[1], 1);
+        dup2(out_pipe[1], 2);
+        close(in_pipe[0]); close(in_pipe[1]); close(out_pipe[0]); close(out_pipe[1]);
+        execve(argv[0], argv, apple_core.environment);
+        _exit(127);
+    }
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    if (pid > 0) apple_write_all(in_pipe[1], stdin_text, stdin_length);
+    close(in_pipe[1]);   // end of stdin
+    i32 used = 0;
+    char sink[4096];
+    while (pid > 0) {
+        b32 full = used >= capacity - 1;
+        i64 got = read(out_pipe[0], full ? sink : out + used, full ? sizeof sink : (u64)(capacity - 1 - used));
+        if (got < 0 && *__error() == APPLE_EINTR) continue;
+        if (got <= 0) break;
+        if (!full) used += (i32)got;
+    }
+    out[used] = 0;
+    close(out_pipe[0]);
+    if (pid < 0) return 0xFFFFFFFFu;
+    i32 status = 0;
+    while (waitpid(pid, &status, 0) < 0 && *__error() == APPLE_EINTR) {}
+    return (status & 0x7F) == 0 ? (u32)((status >> 8) & 0xFF) : 256u + (u32)(status & 0x7F);
+}
+#endif
+#include "tools/test/ios_bridge.c"   // the iOS device control bridge (task 3-45a): pure parts in every runner, the bridge on macOS
 #include "src/base/base_inflate.c"   // tools-only decoders (task 1B-30), tested by the runner
 #include "tools/bake/png.c"
 #include "tools/bake/wav.c"
@@ -219,6 +274,17 @@ static u32 run_child(const char* name) {
 
 // A crash ends a Linux process with exit_group(128 + the signal) (linux_crash.c), or the kernel
 // kills it (256 + the signal from test_linux_spawn).
+static b32 run_child_crashed(u32 code) { return code >= 128 && code != 0xFFFFFFFFu; }
+#elif BMF_OS_MACOS   // task 3-42: the runner itself, as Linux's
+static u32 run_child(const char* name) {
+    static char output[64 * 1024];
+    const char* argv[4] = { bmf_apple_exe_path(), "--run-one", name, 0 };
+    u32 code = test_apple_spawn(argv, "", 0, output, (i32)sizeof output);
+    delete_crash_dump(output);
+    return code;
+}
+
+// A crash ends a macOS process with _exit(128 + the signal) (apple_core.c), or the kernel kills it.
 static b32 run_child_crashed(u32 code) { return code >= 128 && code != 0xFFFFFFFFu; }
 #else
 static b32 run_child_crashed(u32 code) { return code >= 0xC0000000u; }   // a Windows exception code
@@ -338,6 +404,8 @@ static i32 test_control_client_main(const char* name) {
 
 #if BMF_OS_LINUX || BMF_OS_ANDROID   // the Linux core (processes, files) is Android's too (task 3-32)
 void bmf_linux_entry(void) {   // called by _start (linux_core.c)
+#elif BMF_OS_MACOS
+void bmf_apple_entry(void) {   // called by bmf_apple_main, LC_MAIN's entry (apple_core.c; task 3-42)
 #else
 void bmf_win32_entry(void);
 void bmf_win32_entry(void) {
@@ -355,6 +423,9 @@ void bmf_win32_entry(void) {
     if (bmf_cstr_eq(first, "--game-child")) bmf_platform_exit(test_game_child_main(args.count, args.values));
 #if BMF_OS_LINUX || BMF_OS_ANDROID
     if (bmf_cstr_eq(first, "--control-client")) bmf_platform_exit(args.count == 3 ? test_control_client_main(second) : 2);
+#endif
+#if BMF_OS_MACOS
+    if (bmf_cstr_eq(first, "--ios-bridge")) bmf_platform_exit(test_ios_bridge_main(args.count, args.values));   // task 3-45a
 #endif
     if (bmf_cstr_eq(first, "--music-track")) {
         i32 seconds = 0;
@@ -390,6 +461,7 @@ void bmf_win32_entry(void) {
         if (bmf_cstr_eq(args.values[i], "--golden")) { golden_mode = 1; continue; }
         if (bmf_cstr_eq(args.values[i], "--perf")) { perf_mode = 1; continue; }
         if (bmf_cstr_eq(args.values[i], "--golden-linux")) { golden_linux_mode = 1; continue; }
+        if (bmf_cstr_eq(args.values[i], "--golden-macos")) { golden_linux_mode = 1; continue; }   // task 3-43: the same check with the macOS bundles on Metal (.macos)
         if (bmf_cstr_eq(args.values[i], "--reencode-goldens")) bmf_platform_exit(golden_reencode_main());   // 2-12: lossless, see golden.c
         if (positional_count < 2) positional[positional_count++] = args.values[i];
     }

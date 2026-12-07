@@ -320,7 +320,20 @@ bmf_handle bmf_pool_handle_of(const bmf_pool_slot* slots, i32 slot);
 // Domain rules: NaN and Inf MUST NOT reach the state block (D-37 rule 11). The functions follow
 // C99 Annex F for special inputs (NaN in gives NaN out, sin(Inf) is NaN, log(0) is -Inf, and so
 // on), so callers must keep inputs inside the documented domain.
-#define BMF_PI       3.14159265358979323846f
+//
+// Large worlds (f32 far from the origin): positions are f32 everywhere (state, physics, draw2d,
+// the GPU), and the step between neighboring f32 values grows with the magnitude: 0.001 at 10^4,
+// 0.0078 at 10^5, 0.0625 at 10^6 (1/16 px when the unit is a pixel), 1 at 10^7; above 2^24
+// (16 777 216) not every integer exists. A sum smaller than half a step is lost (at 10^6, a body
+// creeping 0.03 units per tick stops), and draw shapes snap and jitter. Keep every position below
+// about 10^5 units with origin rebasing per region (no wider types, D-37): keep an i32 region
+// counter in the state; when the focus (player or camera target) passes +-R from the origin
+// (R a power of two, e.g. 4096 units), subtract the same whole R from every position in the
+// state on that tick (bodies with bmf_phys_body_set_transform; the camera and particles in the
+// presentation block) and add 1 to the counter. It is deterministic like any tick code (the
+// subtraction is exact for positions within [R/2, 2R]); the true position is region * R + x,
+// computed in i32 or f64 where it is shown (distance, score), never fed back into the state.
+#define BMF_PI      3.14159265358979323846f
 #define BMF_TAU      6.28318530717958647692f
 #define BMF_HALF_PI  1.57079632679489661923f
 #define BMF_F32_MAX  3.40282346638528859812e+38f
@@ -1035,6 +1048,10 @@ i32 bmf_utf8_encode(u32 codepoint, u8* out);
 //   %li %lu %lx    the same for i64 / u64
 //   %f             a float (f32 or f64 argument, printed as f32): shortest round-trip text
 //   %.Nf           fixed N decimals (N = 0..9), exactly rounded half to even: "%.2f" of 0.125 -> "0.12"
+//   %a %la         exact hex float as C's %a (no precision): %a an f32 like %f ("0x1.99999ap-4" for
+//                  0.1f, "0x1p-149" for the smallest subnormal), %la an f64 ("0x1.999999999999ap-4";
+//                  subnormals "0x0.0000000000001p-1022"); "0x0p+0", "-0x0p+0", "nan", "inf", "-inf";
+//                  "%012a" pads with zeros after the "0x"
 //   %c             one byte (int argument)
 //   %s             const char* (0 prints "(null)")
 //   %S             bmf_str, by value
@@ -1126,11 +1143,8 @@ enum {
 static const f32 BMF_DRAW_WORLD_PIXELS_PER_METER = 64.0f;
 
 // ---------------------------------------------------------------- cameras
-// A fixed virtual canvas letterboxed into any view (e.g. a 640 x 360 UI): scale = min(view_w / 640,
-// view_h / 360) and offset = (view - 640 x 360 x scale) / 2, from in->view_width/height in tick
-// (hit tests) and from cx->view_size in draw, one function for both; draw with a SCREEN camera
-// whose pixels_per_unit is scale and position -offset / scale, and map pointer.screen with
-// bmf_camera_screen_to_world and that camera.
+// A fixed virtual canvas letterboxed into any view (e.g. a 640 x 360 UI): bmf_ui_canvas_fit and
+// its camera (API-ui.md), in tick from in->view_width/height and in draw from cx->view_size.
 
 typedef enum bmf_camera_space {
     BMF_CAMERA_WORLD = 0,    // y up, meters; `position` is the world point at the view center
@@ -1205,6 +1219,19 @@ void bmf_draw_ring(i32 layer, bmf_v2 center, f32 radius, f32 thickness, bmf_colo
 
 // Line from `a` to `b`, `thickness` wide, with round caps (a capsule).
 void bmf_draw_line(i32 layer, bmf_v2 a, bmf_v2 b, f32 thickness, bmf_color color);
+
+// Filled ellipse of half axes `radii` (x along `rotation`, radians CCW), and the elliptical ring:
+// the band of width `thickness` inside it (as bmf_draw_ring). The edge is antialiased from a
+// first-order distance (exact for circles, within a fraction of a pixel along thin rings).
+// Nothing is drawn unless both radii are > 0.
+void bmf_draw_ellipse(i32 layer, bmf_v2 center, bmf_v2 radii, f32 rotation, bmf_color color);
+void bmf_draw_ellipse_ring(i32 layer, bmf_v2 center, bmf_v2 radii, f32 rotation, f32 thickness, bmf_color color);
+
+// Arc stroke: the circle of `radius` around `center` from angle `start` to `end` (radians, CCW on
+// screen from +x; end < start runs clockwise; one full turn at most), `thickness` wide, centered
+// on the circle, with round caps (as bmf_draw_line's). Nothing is drawn unless radius and
+// thickness are > 0.
+void bmf_draw_arc(i32 layer, bmf_v2 center, f32 radius, f32 start, f32 end, f32 thickness, bmf_color color);
 
 // Filled triangle (any winding).
 void bmf_draw_triangle(i32 layer, bmf_v2 a, bmf_v2 b, bmf_v2 c, bmf_color color);
@@ -1319,12 +1346,16 @@ typedef enum bmf_action_type {
     BMF_ACTION_BUTTON = 0,    // digital: one bit of bmf_input.down/pressed/released
     BMF_ACTION_AXIS2 = 1,     // a vector in bmf_input.axis[]: length <= 1, +x right, +y up
     BMF_ACTION_POINTER = 2,   // the game reads bmf_input.pointer[] (without one, pointers stay 0); no bindings
+    // As AXIS2 (the same bindings and axis[] slots), but x and y are each clamped to -1..1 instead
+    // of the length to 1: A + W gives (-1, 1), not (-0.707, 0.707), and a stick's corner keeps its
+    // full x. For axes that must each reach +-1 alone (steering plus lift); also in the protocol's `axis`.
+    BMF_ACTION_AXIS2_SQUARE = 3,
     BMF_ACTION_TYPE_COUNT
 } bmf_action_type;
 
 enum {
     BMF_INPUT_MAX_BUTTONS = 64,             // BUTTON actions (bits of a u64)
-    BMF_INPUT_MAX_AXES = 8,                 // AXIS2 actions
+    BMF_INPUT_MAX_AXES = 8,                 // AXIS2 and AXIS2_SQUARE actions together
     BMF_INPUT_MAX_POINTER_ACTIONS = 1,
     BMF_INPUT_MAX_ACTIONS = BMF_INPUT_MAX_BUTTONS + BMF_INPUT_MAX_AXES + BMF_INPUT_MAX_POINTER_ACTIONS,
     BMF_INPUT_MAX_POINTERS = 4,             // bmf_input.pointer slots
@@ -1366,7 +1397,8 @@ static const f32 BMF_INPUT_TRIGGER_DOWN = 0.5f;
 //   { "move", BMF_ACTION_AXIS2,  { BMF_KEYS_WASD, BMF_PAD_LEFT_STICK } },
 //   { "aim",  BMF_ACTION_POINTER },
 // BUTTON actions get the bits 0, 1, 2, ... of bmf_input.down/pressed/released in table order
-// (counting BUTTON actions only); AXIS2 actions get bmf_input.axis[0], [1], ... the same way.
+// (counting BUTTON actions only); AXIS2 and AXIS2_SQUARE actions get bmf_input.axis[0], [1], ...
+// the same way (one count for both). Below, "AXIS2" includes AXIS2_SQUARE.
 typedef struct bmf_action {
     const char* name;                         // unique, 1..31 bytes of a-z A-Z 0-9 _ . - (a protocol token)
     bmf_action_type type;
@@ -1378,14 +1410,24 @@ typedef struct bmf_action {
 // (down 0). Touch and pen contacts take the lowest free slot (slot 0 too, while the mouse button
 // is up; mouse motion is ignored for slot 0 until that contact ends) and get ids 2, 3, ... in
 // contact order: id 1 is the mouse, ids >= 2 are touch or pen. More contacts than slots are ignored.
-// After the mouse leaves the window, slot 0 keeps id 1 and its last position (there is no leave
-// event). Hover changes: keep the last pointer.screen in the state and compare.
+// After the mouse leaves the view, slot 0 keeps id 1 and its last position, with HOVER cleared.
+// Hover-to-focus: act on a slot whose flags have both MOVED and HOVER.
+typedef enum bmf_pointer_flag {
+    // screen differs from this slot's previous tick, or the slot's id is new (a contact's first
+    // tick, the mouse taking slot 0 back). Resizing the view alone never sets it.
+    BMF_POINTER_FLAG_MOVED = 1,
+    // the mouse (id 1) is over the view: from its first move inside until the platform reports
+    // that it left (desktop windows, the web page's canvas) or, while a button holds it, it is
+    // outside the view. Never for touch, pen or the protocol's touch-like pointers.
+    BMF_POINTER_FLAG_HOVER = 2,
+} bmf_pointer_flag;
+
 typedef struct bmf_pointer {
     bmf_v2 world;      // position in the pointer camera's space (bmf_input_set_pointer_camera; default world, y up)
     bmf_v2 screen;     // logical pixels, y down, origin top-left
     u32 id;            // 0 = no pointer in this slot; stays the same while the contact lasts
     u8 down, pressed, released;
-    u8 reserved;       // 0, kept free for a later flag: games never name it
+    u8 flags;          // bmf_pointer_flag bits (recorded with the input; 0 in replays made before them)
 } bmf_pointer;
 BMF_STATIC_ASSERT(sizeof(bmf_pointer) == 24, "bmf_pointer has no implicit padding");
 
@@ -1474,8 +1516,9 @@ void bmf_draw_touch_button(i32 layer, bmf_v2 center, f32 radius, b32 down, bmf_c
 // is recorded. On desktops it does nothing (windows are resized by the player). O(1).
 void bmf_request_fullscreen(void);
 
-// Vibrates the phone for `ms` milliseconds (1..1000): in an Android app, and on the web where the
-// browser allows it (Android Chrome; not iPhone Safari). Presentation only: from tick (on an
+// Vibrates the phone for `ms` milliseconds (1..1000): in an Android app, on iPhone (a tap whose
+// strength stands for the length: UIImpactFeedbackGenerator's light, medium or heavy style), and
+// on the web where the browser allows it (Android Chrome; not iPhone Safari). Presentation only: from tick (on an
 // event) or draw; respect the player's haptics setting. On desktops it does nothing. O(1).
 void bmf_vibrate(i32 ms);
 
@@ -1505,6 +1548,321 @@ u16 bmf_input_binding(i32 action, i32 slot);
 
 // Restores every action's default bindings from the table. Allowed in tick. O(actions).
 void bmf_input_reset_bindings(void);
+
+// ================================================================================================
+// Mouse capture, focus and rebinding (SPEC §10)
+// ================================================================================================
+// For mouse-look and settings screens. With every tick's bmf_input the engine samples a second
+// record, which replays store too: the mouse's relative motion, whether the window has the focus
+// and holds the mouse capture, and the next key, mouse button or pad button pressed. Tick (and
+// present) read it through the functions below, passing the `in` they were given (a copy of the
+// bmf_input does not carry it). Replays recorded before it read no motion, focused, not captured,
+// nothing pressed.
+//
+// Mouse-look: when the player clicks into the game view, call bmf_mouse_capture(1) from tick; the
+// window hides the cursor and holds it, and later ticks see bmf_mouse_captured. Turn by
+// bmf_mouse_delta while captured, and keep a way to play without the capture (keys, a stick, the
+// cursor's position). The capture ends at focus loss, when the platform ends it (Escape in a
+// browser) and with bmf_mouse_capture(0): pause the game on the tick bmf_mouse_captured or
+// bmf_input_focused turns 0.
+// ---------------------------------------------------------------- the second per-tick record
+// The mouse's motion since the previous tick in counts (+x right, +y down), not stopped by the
+// screen's edge: raw and unaccelerated where the system gives it (Windows raw input, X11 raw
+// events, Wayland's unaccelerated relative motion), else the cursor's motion in pixels (a
+// browser's movementX/Y, macOS); about one count per pixel at default settings, so scale it by a
+// sensitivity setting. Reported while the window has the focus, captured or not (without the
+// capture a browser reports motion only over the canvas); (0, 0) while unfocused, on phones and
+// tablets and in replays older than it. Multiples of 1/256 (the recorded precision), the same on
+// every target. O(1). Allowed in tick.
+bmf_v2 bmf_mouse_delta(const bmf_input* in);
+
+// 1 while the window holds the mouse capture: the cursor is hidden and held (pointer[0] keeps its
+// position; its buttons still press). O(1). Allowed in tick.
+b32 bmf_mouse_captured(const bmf_input* in);
+
+// 0 while the window does not have the keyboard focus (the player switched away; keys and buttons
+// held then were released first), else 1, also in runs without a window. O(1). Allowed in tick.
+b32 bmf_input_focused(const bmf_input* in);
+
+// For "press the new key" rebinding: the next source pressed, as a binding value (a bmf_key, a
+// BMF_MOUSE_* button or wheel direction, a BMF_PAD_* button or trigger), 0 when none. One per tick:
+// presses wait in order, so two keys pressed in one frame come on two ticks. Every source counts,
+// Escape and the clicks on the screen too. Give it to bmf_input_bind. O(1). Allowed in tick.
+u16 bmf_input_pressed_binding(const bmf_input* in);
+
+// ---------------------------------------------------------------- requests (presentation only)
+// Asks the window to capture the mouse (1) or to let it go (0). Nothing in the state changes; the
+// answer comes back as bmf_mouse_captured on later ticks. Call it from tick on the click that
+// starts mouse-look (browsers need a user gesture: it is tried at once and again at the next
+// pointer or key event), or from draw. A request lasts until the capture ends (focus loss, Escape
+// in a browser, 0): request again to capture again. Ignored while unfocused and while a replay
+// plays. Runs without a window (--headless) grant it at once, so scripts drive it as players do;
+// phones and tablets never capture. O(1).
+void bmf_mouse_capture(b32 capture);
+
+// Shows (1, the default) or hides (0) the cursor while it is over the window, e.g. for a cursor of
+// the game's own drawn at pointer[0]. A capture hides it anyway. Presentation only, from tick or
+// draw. O(1).
+void bmf_mouse_show_cursor(b32 show);
+
+// A binding's source as text for a settings screen ("Space", "Left Shift", "Left Mouse", "Wheel
+// Up", "Pad A", "Pad LT", "WASD", "Left Stick"); keys by their US-layout legend (bmf_key positions);
+// direction bits are ignored; "" for 0, "?" for a value that is no source. Static text. O(1).
+// Allowed in tick.
+const char* bmf_binding_name(u16 binding);
+
+// ================================================================================================
+// UI helpers (SPEC §10, §12.2)
+// ================================================================================================
+// For menu screens (titles, settings, lists, dialogs) that work with keys, gamepads, the mouse and
+// touch at any view size; games/emberdeck and games/gyrewatch use them on every screen.
+//
+// The pattern: lay the screens out on a fixed canvas (e.g. 640 x 360) letterboxed into the view
+// (bmf_ui_canvas_fit). One layout function of the game fills a bmf_ui_layout from the state: the
+// widgets of the current screen or overlay as (rect, id, arg, flags, column) in canvas units. Tick
+// builds it for hit tests and navigation; present and draw build it again for drawing (with the
+// shown scroll), so what is drawn is what is hit. A bmf_ui_state in the state block keeps the focus
+// as (id, arg), so it survives rebuilds; zero is a valid start (no focus, nothing pressed). The
+// functions report what happened (a navigation, a pointer event) and the game acts on it: it
+// activates the widget, steps a value, plays a sound.
+//
+// Tick, in this order: build and bmf_ui_fix_focus; bmf_ui_pointer (act on its event); build and fix
+// again; bmf_ui_navigate(bmf_ui_nav_read(...)); the game's confirm action activates the focused
+// widget (bmf_ui_find), its back action closes an overlay or leaves the screen. Build and fix again
+// after anything that changes the state. Everything is integers and deterministic math over the
+// state and the bmf_input: every function of this section is allowed in tick and allocates nothing.
+// ---------------------------------------------------------------- the canvas
+// A fixed canvas fitted into a view: canvas point = (screen point - offset) / scale.
+typedef struct bmf_ui_canvas {
+    f32 scale;       // view logical pixels per canvas unit
+    bmf_v2 offset;   // the canvas's top-left corner in the view (logical pixels)
+} bmf_ui_canvas;
+
+// The largest scale at which a canvas of `size` fits into a view of `view` logical pixels, centered
+// (letterboxed). Tick passes (in->view_width, in->view_height), draw cx->view_size, so both agree;
+// scale 1 and offset 0 for an empty view. O(1).
+bmf_ui_canvas bmf_ui_canvas_fit(bmf_v2 size, bmf_v2 view);
+
+// A screen point (pointer.screen) in canvas units. O(1).
+bmf_v2 bmf_ui_canvas_point(bmf_ui_canvas canvas, bmf_v2 screen);
+
+// The SCREEN camera that draws canvas units into the view (push it on the UI's layers). O(1).
+bmf_camera bmf_ui_canvas_camera(bmf_ui_canvas canvas);
+
+// ---------------------------------------------------------------- widgets and the layout
+typedef enum bmf_ui_widget_flag {
+    BMF_UI_WIDGET_DISABLED = 1,    // skipped by navigation, hover and focus repair; a tap still reports it
+    BMF_UI_WIDGET_ADJUST = 2,      // left/right step its value (a slider, option chips, a count)
+    BMF_UI_WIDGET_AT_MIN = 4,      // ADJUST: the value cannot step left now
+    BMF_UI_WIDGET_AT_MAX = 8,      // ADJUST: the value cannot step right now
+    BMF_UI_WIDGET_DEFAULT = 16,    // bmf_ui_fix_focus prefers it when the focused widget is gone
+    BMF_UI_WIDGET_GAME = 0x10000,  // this bit and the ones above are the game's (e.g. a "locked" look)
+} bmf_ui_widget_flag;
+
+typedef struct bmf_ui_widget {
+    bmf_rect rect;   // canvas units: top-left corner and size
+    i32 id;          // the kind of widget, 1 and up (0 = none); (id, arg) is unique in a layout
+    i32 arg;         // which one: a list row, a card in a hand
+    u32 flags;       // bmf_ui_widget_flag bits
+    i32 column;      // navigation group (0 by default): wrap stays in it; see bmf_ui_navigate
+} bmf_ui_widget;
+
+// One screen's widgets, built from the state each time they are needed (a local of tick, present or
+// draw; never kept in the state: it points to the caller's array). Later widgets are on top.
+// The optional scroll list: rows of one height, a widget each (id list_id, arg = the row), drawn
+// clipped to list_view and scrolled by bmf_ui_state.scroll; a row is hit only inside the view.
+typedef struct bmf_ui_layout {
+    bmf_ui_widget* widgets;   // the caller's array of `capacity` widgets
+    i32 capacity, count;
+    i32 dropped;              // bmf_ui_add calls refused because the array was full (size it so this stays 0)
+    i32 column;               // the column bmf_ui_add gives the next widgets (0 after begin)
+    b32 wrap;                 // up from a column's top goes to its bottom, down from its bottom to its top
+    i32 list_id;              // the list rows' widget id; 0 = no list (bmf_ui_set_list)
+    i32 list_rows;
+    bmf_rect list_view;       // the visible, clipped part of the list
+    f32 list_row_height;      // from one row's top to the next one's
+    f32 list_pad;             // space above the first row and below the last
+} bmf_ui_layout;
+
+// Starts an empty layout over `widgets` (capacity >= 1): no widgets, no list, column 0, no wrap.
+// O(1).
+void bmf_ui_layout_begin(bmf_ui_layout* layout, bmf_ui_widget* widgets, i32 capacity);
+
+// Appends a widget in layout->column. Returns its index, or -1 when the array is full (counted in
+// `dropped`). O(1).
+i32 bmf_ui_add(bmf_ui_layout* layout, bmf_rect rect, i32 id, i32 arg, u32 flags);
+
+// Declares the layout's scroll list: rows `id` (arg 0 .. rows - 1) in `view`, `row_height` apart,
+// `pad` above the first and below the last (content height = row_height * rows + 2 * pad). Add the
+// rows with bmf_ui_add at y = bmf_ui_list_row_top. O(1).
+void bmf_ui_set_list(bmf_ui_layout* layout, i32 id, bmf_rect view, f32 row_height, f32 pad, i32 rows);
+
+// The canvas y of row `row`'s top at scroll `scroll` (the state's in tick, the shown one in draw):
+// view.y + pad + row_height * row - scroll. O(1).
+f32 bmf_ui_list_row_top(const bmf_ui_layout* layout, i32 row, f32 scroll);
+
+// The index of widget (id, arg), or -1. O(widgets).
+i32 bmf_ui_find(const bmf_ui_layout* layout, i32 id, i32 arg);
+
+// The index of the topmost widget containing canvas point `point` (disabled ones too; list rows only
+// inside the list view), or -1. O(widgets).
+i32 bmf_ui_hit(const bmf_ui_layout* layout, bmf_v2 point);
+
+// ---------------------------------------------------------------- the state: focus and overlays
+// Lives in the game's state block (plain integers, no pointers); give the fields scripts check
+// (focus_id, focus_arg, scroll) field table entries. Fixed layout. Zero is a valid start.
+typedef struct bmf_ui_state {
+    i32 focus_id, focus_arg;               // the focused widget; id 0 = none
+    i32 saved_focus_id, saved_focus_arg;   // the screen's focus while an overlay is open
+    i32 scroll;                            // the list's scroll in canvas units, 0 .. bmf_ui_scroll_max
+    i32 nav_dir, nav_hold_ticks;           // bmf_ui_nav_read: the held direction, and for how long
+    i32 press_active;                      // a pointer press is in progress
+    i32 press_id, press_arg;               // the widget it began on (id 0: none)
+    i32 press_was_focused;                 // that widget had the focus when it began
+    i32 press_in_list;                     // it began inside the list view (a drag scrolls the list)
+    i32 press_scroll;                      // the scroll when it began
+    i32 dragging;                          // it moved more than BMF_UI_DRAG_DISTANCE
+    u32 press_pointer;                     // its bmf_pointer.id
+    bmf_v2 press_pos, drag_pos;            // canvas points: where it began, where it is
+} bmf_ui_state;
+
+// Moves the focus. O(1).
+void bmf_ui_set_focus(bmf_ui_state* ui, i32 id, i32 arg);
+
+// 1 when `widget` has the focus. O(1).
+static inline b32 bmf_ui_focused(const bmf_ui_state* ui, const bmf_ui_widget* widget) {
+    return widget->id == ui->focus_id && widget->arg == ui->focus_arg;
+}
+
+// Keeps the focus on an enabled widget of the layout: when (focus_id, focus_arg) is gone or
+// disabled it moves to the enabled widget with the same id and the nearest arg (a played card's
+// neighbour), else to the first enabled DEFAULT widget, else to the first enabled widget; with no
+// enabled widget it stays. Returns 1 when it moved. O(widgets).
+b32 bmf_ui_fix_focus(bmf_ui_state* ui, const bmf_ui_layout* layout);
+
+// Ends the pointer press in progress (press_active and dragging 0), e.g. when the screen changes.
+// O(1).
+void bmf_ui_cancel_press(bmf_ui_state* ui);
+
+// An overlay (a pause menu, a dialog) opens over the screen: saves the focus, ends the press and
+// focuses the overlay's (focus_id, focus_arg). bmf_ui_overlay_close restores the saved focus and
+// ends the press. One level: for a second overlay over the first (a confirmation over the pause
+// menu) only move the focus (bmf_ui_set_focus), so closing returns to the screen's focus. O(1).
+void bmf_ui_overlay_open(bmf_ui_state* ui, i32 focus_id, i32 focus_arg);
+void bmf_ui_overlay_close(bmf_ui_state* ui);
+
+// ---------------------------------------------------------------- keys and gamepads
+typedef enum bmf_ui_direction {
+    BMF_UI_DIRECTION_NONE = 0, BMF_UI_DIRECTION_UP = 1, BMF_UI_DIRECTION_DOWN = 2,
+    BMF_UI_DIRECTION_LEFT = 3, BMF_UI_DIRECTION_RIGHT = 4,
+} bmf_ui_direction;
+
+// The game's navigation actions: BUTTON bits (of bmf_input.down) and an AXIS2 index (-1: none).
+typedef struct bmf_ui_nav_actions { i32 up, down, left, right, stick; } bmf_ui_nav_actions;
+
+// Hold-to-repeat in seconds, counted in whole ticks of the game's rate (60 and 120 Hz agree).
+static const f32 BMF_UI_REPEAT_DELAY = 0.30f;
+static const f32 BMF_UI_REPEAT_PERIOD = 0.09f;
+
+// This tick's navigation direction from the buttons (up, down, left, right: the first one held
+// wins) or else the stick (pushed past half way: its larger component). A direction comes on the
+// tick it is pressed (a new button press or a new direction; nav_hold_ticks is 0 then) and, while
+// held, again after BMF_UI_REPEAT_DELAY and then every BMF_UI_REPEAT_PERIOD, in ticks of
+// `tick_rate` (cx->tick_rate; at least one). Call it every tick, also when nothing is held. O(1).
+bmf_ui_direction bmf_ui_nav_read(bmf_ui_state* ui, const bmf_input* in, const bmf_ui_nav_actions* actions, i32 tick_rate);
+
+typedef enum bmf_ui_nav_kind {
+    BMF_UI_NAV_NONE = 0,     // nothing happened
+    BMF_UI_NAV_MOVED = 1,    // the focus moved to widget `index` (play a sound)
+    BMF_UI_NAV_ADJUST = 2,   // the focused ADJUST widget `index` steps by `step` (-1 left, +1 right)
+} bmf_ui_nav_kind;
+
+typedef struct bmf_ui_nav { bmf_ui_nav_kind kind; i32 index, step; } bmf_ui_nav;
+
+// Moves the focus in direction `dir` to the nearest enabled widget that way (the distance along it
+// plus twice the distance across, center to center); with layout->wrap, up past the top of the
+// focused widget's column goes to the bottom of that column and down past its bottom to its top.
+// Left and right on an ADJUST widget step it instead, except on a fresh press (not a repeat) while
+// it is AT_MIN (left) or AT_MAX (right) and a widget of another column lies that way: then the
+// focus moves there, so a column of sliders never traps the arrows. A focus moved onto a list row
+// scrolls it into view (bmf_ui_scroll_to). Nothing while a pointer press is active. O(widgets).
+bmf_ui_nav bmf_ui_navigate(bmf_ui_state* ui, const bmf_ui_layout* layout, bmf_ui_direction dir);
+
+// ---------------------------------------------------------------- pointers (mouse and touch)
+// Canvas units a press moves before it is a drag (a drag never taps).
+static const f32 BMF_UI_DRAG_DISTANCE = 6.0f;
+
+typedef enum bmf_ui_pointer_kind {
+    BMF_UI_POINTER_NONE = 0,
+    BMF_UI_POINTER_HOVER = 1,      // the mouse moved onto enabled widget `index`: it has the focus now
+    BMF_UI_POINTER_DRAG = 2,       // a dragging press is held at `position` (every tick); one that
+                                   // began in the list view has scrolled the list
+    BMF_UI_POINTER_TAP = 3,        // released without a drag over the widget `index` it began on:
+                                   // activate it (a disabled one too: play a "denied" sound)
+    BMF_UI_POINTER_DRAG_END = 4,   // a dragging press was released at `position` (press_id and
+                                   // press_arg say what was dragged, e.g. a card to play)
+    BMF_UI_POINTER_RELEASE = 5,    // released anywhere else: nothing to do
+} bmf_ui_pointer_kind;
+
+typedef struct bmf_ui_pointer_event {
+    bmf_ui_pointer_kind kind;
+    i32 index;          // HOVER, TAP: the widget
+    bmf_v2 position;    // the pointer in canvas units
+    b32 instant;        // TAP: a mouse click, or a touch on the widget that had the focus (a first
+                        // touch on a card or a row only focuses it)
+} bmf_ui_pointer_event;
+
+// Follows the pointers of `in` (mapped through `canvas`) for one tick and reports what happened.
+// One press at a time: the first contact that went down, followed by its id until it is released or
+// gone. Without a press, the mouse moving (flags MOVED and HOVER) onto an enabled widget focuses
+// it. A press records press_*; held past BMF_UI_DRAG_DISTANCE it drags, and a drag begun in the
+// list view scrolls the list (clamped). Build the layout again after a release. O(widgets).
+bmf_ui_pointer_event bmf_ui_pointer(bmf_ui_state* ui, const bmf_ui_layout* layout, const bmf_input* in, bmf_ui_canvas canvas);
+
+// ---------------------------------------------------------------- the scroll list
+// The list's largest scroll: content height - view height, rounded up; 0 without a list or when
+// everything fits. O(1).
+i32 bmf_ui_scroll_max(const bmf_ui_layout* layout);
+
+// Scrolls the list just enough that row `row` (from its top to the next row's top plus the padding
+// of both ends) is in view, then clamps to 0 .. bmf_ui_scroll_max. O(1).
+void bmf_ui_scroll_to(bmf_ui_state* ui, const bmf_ui_layout* layout, i32 row);
+
+// Page keys: moves the focus `pages` pages (a page = the rows the view shows, less one) from row
+// `from_row` (clamped to the rows), scrolls the list by as much and then to the focused row.
+// Returns the new row. O(1).
+i32 bmf_ui_scroll_page(bmf_ui_state* ui, const bmf_ui_layout* layout, i32 from_row, i32 pages);
+
+// The mouse wheel: scrolls the list three rows per notch (+ down, - up), clamped; the focus stays.
+// O(1).
+void bmf_ui_scroll_wheel(bmf_ui_state* ui, const bmf_ui_layout* layout, i32 notches);
+
+// A scroll bar's thumb beside the list view at scroll `scroll`: (top y, length), the length being
+// the view's share of the content but at least `min_length`; (0, 0) when the list cannot scroll.
+// O(1).
+bmf_v2 bmf_ui_scroll_thumb(const bmf_ui_layout* layout, f32 scroll, f32 min_length);
+
+// ---------------------------------------------------------------- values, animation, text
+// A slider's value under pointer x, its track running from x0 (min) to x1 (max): the nearest step,
+// clamped to min .. max. O(1).
+i32 bmf_ui_slider_value(f32 x, f32 x0, f32 x1, i32 min, i32 max);
+
+// Option chips of equal width from x0 to x1, one per value min .. max: the value of the chip under
+// x (clamped). O(1).
+i32 bmf_ui_option_value(f32 x, f32 x0, f32 x1, i32 min, i32 max);
+
+// For the presentation block (the present callback, dt = cx->dt): moves a shown rectangle (the
+// focus cursor) toward `target`, exponentially at BMF_UI_PRESENT_RATE per second; it jumps there
+// when `snap` (the screen changed) or when nothing is shown yet (shown.w <= 0). O(1).
+static const f32 BMF_UI_PRESENT_RATE = 18.0f;
+bmf_rect bmf_ui_present_rect(bmf_rect shown, bmf_rect target, b32 snap, f32 dt);
+
+// The same for the list's shown scroll toward the state's `scroll`; within 0.05 it lands. O(1).
+f32 bmf_ui_present_scroll(f32 shown, i32 scroll, b32 snap, f32 dt);
+
+// The largest stroke-font size up to `size` at which `text` fits in `width` (a button's label).
+// O(text.len).
+f32 bmf_ui_text_fit(f32 size, f32 width, bmf_str text);
 
 // ================================================================================================
 // Profiling and logging (SPEC §11.3)
@@ -1586,7 +1944,7 @@ void bmf_log_va(bmf_log_level level, const char* fmt, __builtin_va_list args);
 // message of `level` without storing it. Any thread. O(1).
 void bmf_log_count(bmf_log_level level);
 
-// Logs one message: bmf_fmt rules (%i %li %u %lu %x %lx %f %s %S, widths) into the log ring (256
+// Logs one message: bmf_fmt rules (%i %li %u %lu %x %lx %f %a %s %S, widths) into the log ring (256
 // messages of up to 255 bytes; the oldest is dropped and counted when it is full), stamped with
 // the tick; the protocol's `log` drains them, and in --control mode each is also written to stderr
 // as {"event":"log",...} (main thread only). Any thread. Allowed in tick: messages are not state.
@@ -2230,6 +2588,11 @@ typedef enum bmf_sfx_bus {
 // pitch variation: take it from an RNG of its own in the state, not the gameplay one. O(1).
 void bmf_sfx_play_ex(bmf_ctx* cx, u32 sound, f32 volume, f32 pan, f32 pitch, bmf_sfx_bus bus);
 
+// bmf_sfx_play_ex starting `delay` seconds (0..2) after the play would (an arpeggio's later notes,
+// an echo), exact to the audio frame and independent of the tick rate; no queue in the state.
+// Same rules; counted when called. O(1).
+void bmf_sfx_play_delayed(bmf_ctx* cx, u32 sound, f32 volume, f32 pan, f32 pitch, bmf_sfx_bus bus, f32 delay);
+
 // Volume 0..1 of a bus (e.g. from the game's settings), ramped over a few milliseconds and applied
 // to sounds already playing too. Presentation only: call it from init, tick or draw; it is kept
 // for the whole run (and for a stream opened later), but snapshots, replays and loads do not bring
@@ -2243,7 +2606,7 @@ void bmf_sfx_set_bus_volume(bmf_sfx_bus bus, f32 volume);
 // A sprite is an image drawn by id: a texture asset of the game's pak (assets.h,
 // BMF_ASSET_TEX_<NAME>), or a texture the game generates in init (section "Generated textures", ids from
 // BMF_TEX_GEN_ID_BASE). Both live in atlas pages with a 1-pixel extruded edge, so bilinear
-// filtering never pulls in a neighbour.
+// filtering never pulls in a neighbour. A render target set this frame is one too (below).
 
 // Draws `sprite` as a textured quad from the draw callback: `center`, full `size` and `rotation`
 // (radians, CCW) in the layer's camera space, as bmf_draw_rect; the image's top row is at the
@@ -2252,9 +2615,27 @@ void bmf_sfx_set_bus_volume(bmf_sfx_bus bus, f32 volume);
 // is not call order: use layers. An id that is no sprite asserts. O(1).
 void bmf_draw_sprite(i32 layer, u32 sprite, bmf_v2 center, bmf_v2 size, f32 rotation, bmf_color tint);
 
-// The sprite's size in pixels (its image), e.g. for its aspect ratio; (0, 0) when `sprite` is
-// no sprite. O(1).
+// The sprite's size in pixels (its image), e.g. for its aspect ratio; a render target set this
+// frame: its `size`; (0, 0) when `sprite` is no sprite. O(1).
 bmf_v2 bmf_sprite_size(u32 sprite);
+
+// Render targets: bmf_draw_target sends a range of layers into an image of its own instead of
+// the view, drawn before the view; bmf_draw_sprite with the target's id then draws that picture
+// on another layer (premultiplied: tint alpha fades it as one picture, e.g. a crossfade of a
+// whole scene). Redrawn in every frame that sets it; nothing is kept between frames.
+enum {
+    BMF_DRAW_TARGET_ID_BASE = 0x00030000,   // target sprite ids: BASE .. BASE + BMF_DRAW_MAX_TARGETS - 1
+    BMF_DRAW_MAX_TARGETS = 4,
+    BMF_DRAW_TARGET_MAX_SIZE = 4096,        // pixels per side
+};
+
+// From draw, before anything is drawn or a camera pushed on those layers, once per target per
+// frame: layers first..last draw into `target`, cleared to `clear` (0 = transparent), not into the
+// view. `size` (logical pixels, as cx->view_size; the image is size x the DPI scale pixels, at most
+// BMF_DRAW_TARGET_MAX_SIZE) is those layers' view: cameras and clips are relative to the target.
+// Ranges of targets must not overlap; their layers cannot draw a target, and a target is a sprite
+// only in a frame that set it (both assert). Costs a render pass. O(shapes drawn so far).
+void bmf_draw_target(u32 target, i32 first_layer, i32 last_layer, bmf_v2 size, bmf_color clear);
 
 // ================================================================================================
 // Procedural sounds (SPEC §14.2)
@@ -2268,7 +2649,7 @@ bmf_v2 bmf_sprite_size(u32 sprite);
 //   bmf_sfx_bind(cx, GAME_SOUND_COIN, &coin);       // in init; GAME_SOUND_COIN >= BMF_ASSET_COUNT
 //   bmf_sfx_play(cx, GAME_SOUND_COIN, 1.0f, 0.0f);   // in tick
 // Each output frame: pitch (frequency, slide, jump, vibrato; restarted every `repeat`) ->
-// oscillator (4x oversampled) -> resonant low-pass -> high-pass -> envelope * gain -> clamp.
+// oscillator (4x oversampled) -> resonant low-pass -> high-pass -> band-pass -> envelope * gain -> clamp.
 // Baking is deterministic (the same desc gives the same samples on every target), but sound is
 // presentation: none of it is in the state.
 
@@ -2316,6 +2697,19 @@ typedef struct bmf_sfx_desc {
     // vibrato, filters and the oscillator phase do not (no click at the restart). 0 = off; else 0.01..5.
     f32 repeat;
     u32 seed;                // noise sequence (any value)
+    // Envelope curves (task B-05): 0 = a straight stage (as before). Else the stage bends
+    // exponentially by `curve` halvings: at fraction u of its length it has made
+    // (1 - 2^(-curve u)) / (1 - 2^(-curve)) of its change, so curve > 0 changes fast first (a
+    // struck or plucked decay: release_curve 13.3 is an exponential ramp down to 0.0001, -80 dB)
+    // and curve < 0 changes late (a swell). It still ends exactly at its target. -20..20 each.
+    f32 attack_curve;
+    f32 decay_curve;
+    f32 release_curve;
+    // Band-pass (task B-05), after the high-pass: a resonant band around `bandpass` Hz (0 = off),
+    // swept like the other cutoffs, unity gain at its center (as WebAudio's "bandpass").
+    f32 bandpass;            // Hz (0 = off), 0..20000
+    f32 bandpass_sweep;      // octaves per second, -50..50
+    f32 bandpass_q;          // 0 means 1; else 1..20: center / band width (higher is narrower)
 } bmf_sfx_desc;
 
 typedef enum bmf_sfx_preset_id {
@@ -2416,6 +2810,12 @@ typedef enum bmf_tex_gradient_kind {
     BMF_TEX_GRADIENT_KIND_COUNT = 2,
 } bmf_tex_gradient_kind;
 
+// A color at `position` (0 at `from`, 1 at the gradient's end) of a multi-stop gradient.
+typedef struct bmf_tex_gradient_stop {
+    f32 position;          // 0..1, not below the previous stop's (equal positions: a hard edge)
+    bmf_color color;
+} bmf_tex_gradient_stop;
+
 typedef struct bmf_tex_gradient_desc {
     bmf_tex_gradient_kind kind;
     bmf_v2 from, to;       // pixels (0,0 = the image's top-left corner); from != to
@@ -2424,7 +2824,13 @@ typedef struct bmf_tex_gradient_desc {
                            // end) is lerp(from_color, to_color, 1 - (1 - t)^falloff): above 1 it
                            // leaves from_color sooner (a radial glow with a small bright core and a
                            // long soft tail, e.g. 1.5), below 1 later (a wide core with a sharp edge)
+    // Multi-stop (task B-04): with stop_count >= 2 the color at t (after falloff) is the lerp of
+    // the two stops around it (the first stop's color before it, the last's after it) and
+    // from_color/to_color are not used; 0 = the two colors above. The stops are read during the call.
+    const bmf_tex_gradient_stop* stops;
+    i32 stop_count;        // 0, or 2..BMF_TEX_GRADIENT_MAX_STOPS
 } bmf_tex_gradient_desc;
+enum { BMF_TEX_GRADIENT_MAX_STOPS = 32 };
 
 // Paints the gradient over the whole image (sampled at pixel centers), composited over the
 // pixels. O(width * height).

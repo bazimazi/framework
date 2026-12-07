@@ -14,19 +14,45 @@
 # libSystem (task 3-40): exit, stdio, memory, time, the main-thread test, errno; dyld_stub_binder
 # is what ld64.lld's lazy binding stubs call (every macOS 11 / iOS 14 executable imports it).
 /usr/lib/libSystem.B.dylib macos,ios __exit _write _read _mmap _munmap _mprotect ___error _mach_absolute_time _mach_timebase_info _mach_wait_until _gettimeofday _pthread_main_np dyld_stub_binder
-# libobjc (task 3-41: apple_objc.h).
-/usr/lib/libobjc.A.dylib macos,ios
-# Frameworks: macOS keeps them under Versions/<letter>, iOS flat.
+# libSystem (task 3-42): files (stat with 64-bit inodes: x86_64's $INODE64 names), folders (getattrlistbulk), the
+# stack limit, signals, threads with their own stacks, the futex fallback (pthread mutex and condition
+# variable) and os_sync_wait_on_address (macOS 14.4 and iOS 17.4; referenced weak, 0 on older systems).
+/usr/lib/libSystem.B.dylib macos,ios _open _close _rename _unlink _mkdir _getpid _fstat$INODE64@x86_64 _stat$INODE64@x86_64 _fstat@arm64 _stat@arm64 _getattrlistbulk _getrlimit _sigaction _sigaltstack
+/usr/lib/libSystem.B.dylib macos,ios _pthread_create _pthread_join _pthread_attr_init _pthread_attr_setstack _pthread_attr_destroy _pthread_setname_np _pthread_self _pthread_mutex_init _pthread_mutex_lock _pthread_mutex_unlock _pthread_cond_init _pthread_cond_wait _pthread_cond_broadcast _os_sync_wait_on_address _os_sync_wake_by_address_any _os_sync_wake_by_address_all
+# libSystem (task 3-44): timed waits for the audio thread: os_sync_wait_on_address_with_timeout (weak, with the other
+# os_sync calls) and its condition-variable fallback pthread_cond_timedwait_relative_np.
+/usr/lib/libSystem.B.dylib macos,ios _os_sync_wait_on_address_with_timeout _pthread_cond_timedwait_relative_np
+# libSystem (task 3-45a, apple_control.c): `--control socket` on a loopback TCP port: the listening socket, its one connection.
+/usr/lib/libSystem.B.dylib macos,ios _socket _setsockopt _bind _listen _accept _send _shutdown
+# Test runner only (tools/test/test_main.c, task 3-42): child processes for the expected-crash and protocol
+# tests. host check apple_build refuses them in every runtime binary (APPLE_RUNNER_ONLY in build.c).
+/usr/lib/libSystem.B.dylib macos,ios _fork _execve _pipe _dup _dup2 _waitpid _rmdir _ioctl
+# Test runner only (tools/test/ios_bridge.c, task 3-45a): the iOS control bridge connects to usbmuxd or 127.0.0.1 and waits on two descriptors.
+/usr/lib/libSystem.B.dylib macos,ios _connect _poll
+# libobjc (task 3-41: apple_objc.h): objc_msgSend_stret exists on x86_64 only.
+/usr/lib/libobjc.A.dylib macos,ios _objc_getClass _sel_registerName _objc_msgSend _objc_msgSend_stret@x86_64 _objc_allocateClassPair _objc_registerClassPair _class_addMethod _object_getClass _objc_autoreleasePoolPush _objc_autoreleasePoolPop
+# Frameworks: macOS keeps them under Versions/<letter>, iOS flat. Metal (task 3-43): MTLCreateSystemDefaultDevice, the
+# one C function of the Metal backend (everything else is Objective-C through apple_objc.h).
 /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation macos
 /System/Library/Frameworks/AppKit.framework/Versions/C/AppKit macos
 /System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore macos
-/System/Library/Frameworks/Metal.framework/Versions/A/Metal macos
-/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox macos
-/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio macos
+/System/Library/Frameworks/Metal.framework/Versions/A/Metal macos _MTLCreateSystemDefaultDevice
+# AudioToolbox and CoreAudio (task 3-44, apple_audio.c): the output AudioUnit's C functions (referenced weak: a missing one
+# is the null device, never a failed launch) and, on macOS, the default-output-device listener.
+/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox macos _AudioComponentFindNext _AudioComponentInstanceNew _AudioComponentInstanceDispose _AudioUnitInitialize _AudioUnitUninitialize _AudioUnitSetProperty _AudioUnitGetProperty _AudioOutputUnitStart _AudioOutputUnitStop
+/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio macos _AudioObjectAddPropertyListener _AudioObjectRemovePropertyListener
 /System/Library/Frameworks/GameController.framework/Versions/A/GameController macos
-/System/Library/Frameworks/Foundation.framework/Foundation ios
-/System/Library/Frameworks/UIKit.framework/UIKit ios
+# CoreGraphics (task B-21a, macos_window.c): the mouse capture keeps the cursor still while the mouse moves
+# (CGAssociateMouseAndMouseCursorPosition; referenced weak: without it no capture, never a failed launch).
+/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics macos _CGAssociateMouseAndMouseCursorPosition
+# iOS (task 3-45, ios_main.c): UIApplicationMain (UIKit), NSLog (output lines to the device log), CFRunLoopRunInMode (the main
+# run loop pumped once per frame, from CoreFoundation, which Foundation links anyway).
+/System/Library/Frameworks/Foundation.framework/Foundation ios _NSLog
+/System/Library/Frameworks/UIKit.framework/UIKit ios _UIApplicationMain
+/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation ios _CFRunLoopRunInMode
 /System/Library/Frameworks/QuartzCore.framework/QuartzCore ios
-/System/Library/Frameworks/Metal.framework/Metal ios
-/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox ios
+/System/Library/Frameworks/Metal.framework/Metal ios _MTLCreateSystemDefaultDevice
+/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox ios _AudioComponentFindNext _AudioComponentInstanceNew _AudioComponentInstanceDispose _AudioUnitInitialize _AudioUnitUninitialize _AudioUnitSetProperty _AudioUnitGetProperty _AudioOutputUnitStart _AudioOutputUnitStop
+# AVFoundation (task 3-44): AVAudioSession's class (category and activation through apple_objc.h; no C symbol).
+/System/Library/Frameworks/AVFoundation.framework/AVFoundation ios
 /System/Library/Frameworks/GameController.framework/GameController ios

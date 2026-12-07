@@ -191,9 +191,9 @@ Each needs a decision before or during 1B-51. They will be logged in `docs/frict
 3. **Clipping.** Platforms, zones, hazards and the ball's band clip to shapes.
    - Options: scissor rectangles or stencil, or redraw without clipping.
 4. **Gradients and glows.** Prebaked glow and gradient sprites can cover much of this (`bmf_tex_gen_gradient` with `BMF_TEX_GRADIENT_RADIAL`).
-   - The biome crossfade needs either render-to-texture or a layer alpha fade.
+   - The biome crossfade needs either render-to-texture or a layer alpha fade. (2026-12-06, B-01: render-to-texture, `bmf_draw_target`.)
 5. **Music.** A reactive sequencer built from baked one-shots timed in presentation code.
-   - Exponential ramps, band-passed noise, saw sweeps and a compressor have to be baked or added to the mixer.
+   - Exponential ramps, band-passed noise, saw sweeps and a compressor have to be baked or added to the mixer. (2026-12-06, B-05: exponential envelope curves and a band-pass in `bmf_sfx_desc`, `bmf_sfx_play_delayed`.)
 6. **In-game UI.** Seven DOM sheets, with selects, sliders, checkboxes, scrolling lists and animations, become in-game screens drawn with the stroke font.
 7. **Wall-clock date.** The daily seed and contracts need the UTC date as input, from outside the simulation.
 8. **Doubles.** The original's math is f64. The framework's deterministic math is f32 (`bmf_sinf` and the others), so the port needs its own f64 rules or exact-match tests per quantity.
@@ -238,8 +238,8 @@ Done, with golden replays and shots in `games/infinitebounce/tests/` (all 23 rep
 - Input: everything, haptics included (`bmf_vibrate`).
 - Screens and HUD: everything.
 - Meta progression: everything except telemetry (local-only analytics in the original), including the personal-best ghost (2 000 samples kept in the save).
-- Audio: everything, with no compressor and with ramps approximated by linear envelope stages.
-- Rendering: everything, with clipping and render-to-texture approximated.
+- Audio: everything, with no compressor (exponential ramps, band-passed noise and the few-ms note offsets since B-05, 2026-12-06).
+- Rendering: everything, with clipping approximated (render-to-texture since B-01, 2026-12-06: the biome crossfade through `bmf_draw_target`).
 
 Not done: telemetry (local-only analytics, by choice).
 

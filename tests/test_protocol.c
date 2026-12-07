@@ -228,12 +228,12 @@ static void test_protocol_commands(bmf_test* t) {
     protocol_expect(t, "\xEF\xBB\xBFhello", "{\"ok\":1,\"bmf\":1,\"game\":\"protocol_test\",\"tick_rate\":60}\n", __LINE__);   // a BOM is skipped
     protocol_expect(t, "help",
         "{\"ok\":1,\"commands\":[\"help\",\"hello\",\"step N (N >= 0)\",\"run\",\"pause\",\"press ACTION [TICKS >= 1]\",\"axis ACTION X Y [TICKS >= 1]\","
-        "\"pointer I(0..3) X Y down|up|move [world|screen] [touch|mouse|mouse_right]\",\"key NAME down|up\",\"wheel DX DY (notches, +y up)\",\"get PATH\",\"set PATH VALUE...\",\"expect PATH VALUE (VALUE as get prints it)\",\"dump [PREFIX]\",\"watch PATH\",\"unwatch PATH\","
+        "\"pointer I(0..3) X Y down|up|move|leave [world|screen] [touch|mouse|mouse_right]\",\"key NAME down|up\",\"wheel DX DY (notches, +y up)\",\"motion DX DY (relative mouse motion in counts, +y down: the next tick's bmf_mouse_delta)\",\"focus on|off (the window gains or loses the keyboard focus)\",\"capture [on|off] (the platform takes or ends the mouse capture; alone: the state)\",\"get PATH\",\"set PATH VALUE...\",\"expect PATH VALUE (VALUE as get prints it)\",\"dump [PREFIX]\",\"watch PATH\",\"unwatch PATH\","
         "\"reload\",\"quit\",\"shot PATH.png [W H]\",\"audio | audio export ID PATH (a sound as a 16-bit WAV file) | audio preset NAME (its bmf_sfx_desc)\",\"record start PATH | record stop\",\"replay PATH\",\"snap save|load NAME\",\"restart (init again with the same seed, flags and save file; the tick goes on)\",\"hash\",\"profile N (N >= 0)\",\"mem\","
         "\"log [debug|info|warn|error]\",\"phys query ray X Y DX DY [FIELD] | phys query point X Y [FIELD] | phys query aabb MINX MINY MAXX MAXY [FIELD] | phys draw on [FIELD] | phys draw off\"]}\n", __LINE__);
     protocol_expect(t, "help me", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: help\"}\n", __LINE__);
     protocol_expect(t, "stpe 1", "{\"ok\":0,\"error\":\"unknown_command\",\"detail\":\"no command 'stpe'; did you mean 'step'?\"}\n", __LINE__);
-    protocol_expect(t, "frobnicate", "{\"ok\":0,\"error\":\"unknown_command\",\"detail\":\"no command 'frobnicate' (help, hello, step, run, pause, press, axis, pointer, key, wheel, get, set, expect, dump, watch, unwatch, hash, snap, restart, shot, audio, record, replay, profile, mem, log, phys, reload, quit)\"}\n", __LINE__);
+    protocol_expect(t, "frobnicate", "{\"ok\":0,\"error\":\"unknown_command\",\"detail\":\"no command 'frobnicate' (help, hello, step, run, pause, press, axis, pointer, key, wheel, motion, focus, capture, get, set, expect, dump, watch, unwatch, hash, snap, restart, shot, audio, record, replay, profile, mem, log, phys, reload, quit)\"}\n", __LINE__);
     protocol_expect(t, "step", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: step N (N >= 0)\"}\n", __LINE__);
     protocol_expect(t, "step -1", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: step N (N >= 0)\"}\n", __LINE__);
     protocol_expect(t, "step x", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: step N (N >= 0)\"}\n", __LINE__);
@@ -244,10 +244,10 @@ static void test_protocol_commands(bmf_test* t) {
     protocol_expect(t, "press move", "{\"ok\":0,\"error\":\"unknown_action\",\"detail\":\"'move' is not a button action\"}\n", __LINE__);
     protocol_expect(t, "axis jump 1 0", "{\"ok\":0,\"error\":\"unknown_action\",\"detail\":\"'jump' is not an axis2 action\"}\n", __LINE__);
     protocol_expect(t, "axis move nan 0", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: axis ACTION X Y [TICKS >= 1]\"}\n", __LINE__);
-    protocol_expect(t, "pointer 4 0 0 down", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: pointer I(0..3) X Y down|up|move [world|screen] [touch|mouse|mouse_right]\"}\n", __LINE__);
-    protocol_expect(t, "pointer 0 0 0 sideways", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: pointer I(0..3) X Y down|up|move [world|screen] [touch|mouse|mouse_right]\"}\n", __LINE__);
-    protocol_expect(t, "pointer 0 0 0 down sky", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: pointer I(0..3) X Y down|up|move [world|screen] [touch|mouse|mouse_right]\"}\n", __LINE__);
-    protocol_expect(t, "key nokey down", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"no key 'nokey' (names like a, 1, space, left_shift, f12)\"}\n", __LINE__);
+    protocol_expect(t, "pointer 4 0 0 down", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: pointer I(0..3) X Y down|up|move|leave [world|screen] [touch|mouse|mouse_right]\"}\n", __LINE__);
+    protocol_expect(t, "pointer 0 0 0 sideways", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: pointer I(0..3) X Y down|up|move|leave [world|screen] [touch|mouse|mouse_right]\"}\n", __LINE__);
+    protocol_expect(t, "pointer 0 0 0 down sky", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: pointer I(0..3) X Y down|up|move|leave [world|screen] [touch|mouse|mouse_right]\"}\n", __LINE__);
+    protocol_expect(t, "key nokey down", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"no key 'nokey' (names like a, 1, space, left_shift, f12, in any case)\"}\n", __LINE__);
     protocol_expect(t, "key space sideways", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: key NAME down|up\"}\n", __LINE__);
     protocol_expect(t, "watch nothere", "{\"ok\":0,\"error\":\"unknown_path\",\"detail\":\"no field 'nothere' (dump lists the fields)\"}\n", __LINE__);
     protocol_expect(t, "get a b c d e f g h i j k l m n o p q",
@@ -407,6 +407,17 @@ static void test_protocol_mouse(bmf_test* t) {
     protocol_expect(t, "get jump.presses", "{\"ok\":1,\"path\":\"jump.presses\",\"value\":4}\n", __LINE__);
     protocol_expect(t, "wheel 0 x", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"usage: wheel DX DY (notches, +y up)\"}\n", __LINE__);
     protocol_expect(t, "pointer 1 0 0 down mouse", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"the mouse is pointer 0 (id 1)\"}\n", __LINE__);
+    // leave (task B-07): the mouse left the view: id 1 and its position stay, HOVER goes; the
+    // next move brings it back (MOVED only if the position changed). Touch-like pointers do not leave.
+    bmf_input_sample_tick(&in);
+    bmf_check(t, in.pointer[0].id == 1 && in.pointer[0].flags == BMF_POINTER_FLAG_HOVER, __FILE__, __LINE__, "the mouse hovers, still");
+    protocol_expect(t, "pointer 0 0 0 leave mouse", "{\"ok\":1}\n", __LINE__);
+    bmf_input_sample_tick(&in);
+    bmf_check(t, in.pointer[0].id == 1 && in.pointer[0].flags == 0, __FILE__, __LINE__, "left: no flags, id 1 kept");
+    protocol_expect(t, "pointer 0 3 1 move mouse screen", "{\"ok\":1}\n", __LINE__);
+    bmf_input_sample_tick(&in);
+    bmf_check(t, in.pointer[0].flags == BMF_POINTER_FLAG_HOVER, __FILE__, __LINE__, "back at the same place: hover, not moved");
+    protocol_expect(t, "pointer 0 0 0 leave", "{\"ok\":0,\"error\":\"bad_args\",\"detail\":\"only the mouse leaves: pointer 0 X Y leave mouse\"}\n", __LINE__);
     protocol_test_finish();
 }
 
@@ -518,6 +529,16 @@ static u32 test_spawn_game(const char* game_name, const char* flags, const char*
     return test_linux_spawn(argv, script, script_length, out, capacity);
 }
 #endif
+#if BMF_OS_MACOS
+// macOS (task 3-42): the runner itself (bmf_apple_exe_path) as `--game-child GAME <flags>`, as Linux.
+static u32 test_spawn_game(const char* game_name, const char* flags, const char* script, i32 script_length, char* out, i32 capacity) {
+    static char words[4096];
+    const char* argv[64] = { bmf_apple_exe_path(), "--game-child", game_name };
+    i32 count = 3 + test_linux_split(flags, words, (i32)sizeof words, argv + 3, 60);
+    argv[count] = 0;
+    return test_apple_spawn(argv, script, script_length, out, capacity);
+}
+#endif
 #if BMF_OS_WINDOWS
 // Runs this test exe as `--game-child GAME <flags>` with `script` on stdin; collects stdout
 // (and stderr) into out[0..capacity) and returns the exit code (0xFFFFFFFF if it did not start).
@@ -575,14 +596,14 @@ static u32 test_spawn_game(const char* game_name, const char* flags, const char*
 }
 
 #endif
-#if BMF_OS_WINDOWS || BMF_OS_LINUX || BMF_OS_ANDROID
+#if BMF_OS_WINDOWS || BMF_OS_LINUX || BMF_OS_ANDROID || BMF_OS_MACOS
 static u32 protocol_test_spawn(const char* flags, const char* script, i32 script_length, char* out, i32 capacity) {
     return test_spawn_game("protocol", flags, script, script_length, out, capacity);
 }
 #endif
 
 static void test_protocol_process(bmf_test* t) {
-#if BMF_OS_WINDOWS || BMF_OS_LINUX || BMF_OS_ANDROID
+#if BMF_OS_WINDOWS || BMF_OS_LINUX || BMF_OS_ANDROID || BMF_OS_MACOS
     static char script[8192];
     static char out[16384];
     // A scripted session: responses in order, watch events before their step's response, a line
@@ -590,7 +611,7 @@ static void test_protocol_process(bmf_test* t) {
     i32 length = bmf_fmt_buf(script, (i32)sizeof script, "hello\r\nstep 3\npress jump\nwatch jump.presses\nstep 2\nget jump.releases\ndump jump\n");
     for (i32 i = 0; i < 5000; i++) script[length++] = 'x';
     script[length++] = '\n';
-    length += bmf_fmt_buf(script + length, (i32)sizeof script - length, "bogus\n# a comment\n\nquit\nstep 1\n");
+    length += bmf_fmt_buf(script + length, (i32)sizeof script - length, "bogosity\n# a comment\n\nquit\nstep 1\n");   // far from every command (B-21a: `bogus` is now 2 edits from `focus`)
     u32 code = protocol_test_spawn("--headless --control --no-gpu", script, length, out, (i32)sizeof out);
     const char* expected =
         "{\"event\":\"start\",\"game\":\"protocol_test\",\"tick_rate\":60,\"seed\":0,\"mode\":\"headless\",\"gpu\":\"null\",\"software\":0,\"assets\":0,\"link\":\"static\"}\n"
@@ -603,7 +624,7 @@ static void test_protocol_process(bmf_test* t) {
         "{\"ok\":1,\"path\":\"jump.releases\",\"value\":1}\n"
         "{\"ok\":1,\"fields\":{\"jump.down\":0,\"jump.presses\":1,\"jump.releases\":1}}\n"
         "{\"ok\":0,\"error\":\"line_too_long\",\"detail\":\"a request line is at most 4095 bytes\"}\n"
-        "{\"ok\":0,\"error\":\"unknown_command\",\"detail\":\"no command 'bogus' (help, hello, step, run, pause, press, axis, pointer, key, wheel, get, set, expect, dump, watch, unwatch, hash, snap, restart, shot, audio, record, replay, profile, mem, log, phys, reload, quit)\"}\n"
+        "{\"ok\":0,\"error\":\"unknown_command\",\"detail\":\"no command 'bogosity' (help, hello, step, run, pause, press, axis, pointer, key, wheel, motion, focus, capture, get, set, expect, dump, watch, unwatch, hash, snap, restart, shot, audio, record, replay, profile, mem, log, phys, reload, quit)\"}\n"
         "{\"ok\":1}\n"
         "{\"event\":\"quit\",\"tick\":5,";   // frames depends on how lines were batched
     char message[2048];
@@ -672,6 +693,19 @@ static void test_protocol_gpu_flag(bmf_test* t) {
         bmf_test_note(t, bmf_gpu_unavailable_reason());
     }
     protocol_test_gpu_run(t, "--headless --control --gpu vulkan", expected, !vulkan, __LINE__);
+#elif BMF_OS_MACOS   // task 3-42: the null backend runs; the other platforms' backends stop the run
+    protocol_test_gpu_run(t, "--headless --control --gpu null", "\"gpu\":\"null\",\"software\":0,", 0, __LINE__);
+    protocol_test_gpu_run(t, "--headless --control --gpu webgpu", "\"detail\":\"--gpu webgpu: WebGPU exists in web builds only\"", 1, __LINE__);
+    protocol_test_gpu_run(t, "--headless --control --gpu d3d11", "\"detail\":\"--gpu d3d11: D3D11 exists in Windows builds only\"", 1, __LINE__);
+    // Metal (task 3-43): the start line names it where this Mac starts it (as an in-process init does).
+    bmf_gpu_desc desc;
+    bmf_memset(&desc, 0, sizeof desc);
+    desc.backend = BMF_GPU_BACKEND_METAL;
+    b32 metal = bmf_gpu_init(&desc) == BMF_OK;
+    char expected[600];
+    if (metal) { bmf_fmt_buf(expected, (i32)sizeof expected, "\"gpu\":\"metal\",\"software\":0,"); bmf_test_note(t, bmf_gpu_adapter_name()); bmf_gpu_shutdown(); }
+    else bmf_fmt_buf(expected, (i32)sizeof expected, "\"detail\":\"--gpu metal: %s\"", bmf_gpu_unavailable_reason());
+    protocol_test_gpu_run(t, "--headless --control --gpu metal", expected, !metal, __LINE__);
 #endif
 }
 

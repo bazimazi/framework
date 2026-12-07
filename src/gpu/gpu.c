@@ -174,6 +174,9 @@ static void gpu_timing_backend_stamp(i32 slot, i32 index) {
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_timing_stamp(slot, index); break;
 #endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: gpu_metal_timing_stamp(slot, index); break;
+#endif
 #if defined(BMF_BUILD_TESTS)
     case BMF_GPU_BACKEND_NULL: {
         u64 frame = gpu_frontend.timing[slot].frame;
@@ -200,6 +203,11 @@ static i32 gpu_timing_backend_read(i32 slot, const gpu_timing_slot* s, u64* tick
     case BMF_GPU_BACKEND_VULKAN:
         if (s->pass_count == 0) return GPU_TIMING_READ_OK;   // nothing was written for this frame
         return gpu_vulkan_timing_read(slot, s->pass_count, ticks, frequency, flush);
+#endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL:
+        if (s->pass_count == 0) return GPU_TIMING_READ_OK;   // no pass was timed in this frame
+        return gpu_metal_timing_read(slot, s->pass_count, ticks, frequency, flush);
 #endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU:
@@ -284,6 +292,7 @@ const char* bmf_gpu_backend_missing(bmf_gpu_backend backend) {
         return BMF_GPU_HAS_VULKAN ? 0
                                   : "Vulkan is compiled into win64 debug and --agent builds only (A-15: shipping Windows builds are D3D11 "
                                     "only; every Linux build has it, task 3-27; Android: task 3-33)";
+    case BMF_GPU_BACKEND_METAL: return BMF_GPU_HAS_METAL ? 0 : "Metal exists in macOS and iOS builds only";
     case BMF_GPU_BACKEND_COUNT: break;
     }
     return "unknown backend";
@@ -295,6 +304,7 @@ const char* bmf_gpu_backend_name(bmf_gpu_backend backend) {
     case BMF_GPU_BACKEND_D3D11: return "d3d11";
     case BMF_GPU_BACKEND_WEBGPU: return "webgpu";
     case BMF_GPU_BACKEND_VULKAN: return "vulkan";
+    case BMF_GPU_BACKEND_METAL: return "metal";
     case BMF_GPU_BACKEND_COUNT: break;
     }
     return "unknown";
@@ -372,6 +382,14 @@ bmf_err bmf_gpu_init(const bmf_gpu_desc* desc) {
         }
         break;
 #endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL:
+        err = gpu_metal_init(desc, surface_slot);
+        if (err != BMF_OK) gpu_unavailable_reason = gpu_metal_unavailable;
+        gpu_frontend.adapter = gpu_metal.adapter_name;
+        gpu_frontend.software = 0;   // Metal has no software device
+        break;
+#endif
     default: break;
     }
     (void)surface_slot;
@@ -414,6 +432,12 @@ bmf_err bmf_gpu_init(const bmf_gpu_desc* desc) {
             gpu_frontend.timing_reason = gpu_vulkan_timing_unavailable;
             break;
 #endif
+#if BMF_GPU_HAS_METAL
+        case BMF_GPU_BACKEND_METAL:
+            gpu_frontend.timing_on = gpu_metal_timing_init();
+            gpu_frontend.timing_reason = gpu_metal_timing_unavailable;
+            break;
+#endif
         default:
             gpu_frontend.timing_reason = "this backend has no pass timing";
             break;
@@ -432,6 +456,9 @@ void bmf_gpu_shutdown(void) {
 #endif
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_shutdown(); break;
+#endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: gpu_metal_shutdown(); break;
 #endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_destroy(-1, -1); break;   // every object
@@ -487,6 +514,9 @@ void bmf_gpu_surface_resize(i32 width, i32 height) {
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_surface_resize(width, height); break;
 #endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: gpu_metal_surface_resize(width, height); break;
+#endif
     default: break;
     }
 }
@@ -519,6 +549,9 @@ bmf_gpu_buffer bmf_gpu_buffer_create(const bmf_gpu_buffer_desc* desc) {
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_buffer_create(gpu_handle_slot(h.id), desc); break;
 #endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: gpu_metal_buffer_create(gpu_handle_slot(h.id), desc); break;
+#endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_buffer_create(gpu_handle_slot(h.id), desc); break;
 #endif
@@ -536,6 +569,9 @@ void bmf_gpu_buffer_destroy(bmf_gpu_buffer buffer) {
 #endif
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_buffer_destroy(gpu_handle_slot(buffer.id)); break;
+#endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: gpu_metal_buffer_destroy(gpu_handle_slot(buffer.id)); break;
 #endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_destroy(GPU_WEBGPU_BUFFER, gpu_handle_slot(buffer.id)); break;
@@ -565,6 +601,9 @@ void bmf_gpu_buffer_write(bmf_gpu_buffer buffer, i32 offset, const void* data, i
 #endif
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_buffer_write(gpu_handle_slot(buffer.id), offset, data, size, first_in_period); break;
+#endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: gpu_metal_buffer_write(gpu_handle_slot(buffer.id), offset, data, size, first_in_period); break;
 #endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_buffer_write(gpu_handle_slot(buffer.id), offset, data, size); break;
@@ -602,6 +641,9 @@ bmf_gpu_texture bmf_gpu_texture_create(const bmf_gpu_texture_desc* desc) {
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_texture_create(gpu_handle_slot(h.id), desc); break;
 #endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: gpu_metal_texture_create(gpu_handle_slot(h.id), desc); break;
+#endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_texture_create(gpu_handle_slot(h.id), desc); break;
 #endif
@@ -622,6 +664,9 @@ void bmf_gpu_texture_destroy(bmf_gpu_texture texture) {
 #endif
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_texture_destroy(gpu_handle_slot(texture.id)); break;
+#endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: gpu_metal_texture_destroy(gpu_handle_slot(texture.id)); break;
 #endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_destroy(GPU_WEBGPU_TEXTURE, gpu_handle_slot(texture.id)); break;
@@ -653,6 +698,9 @@ bmf_gpu_sampler bmf_gpu_sampler_create(const bmf_gpu_sampler_desc* desc) {
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_sampler_create(gpu_handle_slot(h.id), desc); break;
 #endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: gpu_metal_sampler_create(gpu_handle_slot(h.id), desc); break;
+#endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_sampler_create(gpu_handle_slot(h.id), desc); break;
 #endif
@@ -670,6 +718,9 @@ void bmf_gpu_sampler_destroy(bmf_gpu_sampler sampler) {
 #endif
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_sampler_destroy(gpu_handle_slot(sampler.id)); break;
+#endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: gpu_metal_sampler_destroy(gpu_handle_slot(sampler.id)); break;
 #endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_destroy(GPU_WEBGPU_SAMPLER, gpu_handle_slot(sampler.id)); break;
@@ -725,6 +776,9 @@ bmf_gpu_pipeline bmf_gpu_pipeline_create(const bmf_gpu_pipeline_desc* desc) {
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_pipeline_create(gpu_handle_slot(h.id), desc); break;
 #endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: gpu_metal_pipeline_create(gpu_handle_slot(h.id), desc); break;
+#endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_pipeline_create(gpu_handle_slot(h.id), desc); break;
 #endif
@@ -742,6 +796,9 @@ void bmf_gpu_pipeline_destroy(bmf_gpu_pipeline pipeline) {
 #endif
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_pipeline_destroy(gpu_handle_slot(pipeline.id)); break;
+#endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: gpu_metal_pipeline_destroy(gpu_handle_slot(pipeline.id)); break;
 #endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_destroy(GPU_WEBGPU_PIPELINE, gpu_handle_slot(pipeline.id)); break;
@@ -797,6 +854,11 @@ bmf_gpu_bindset bmf_gpu_bindset_create(const bmf_gpu_bindset_desc* desc) {
         BMF_ASSERT(gpu_vulkan_bindset_fits_shader(desc) &&
                    "bmf_gpu_bindset_create: the shader has no SPIR-V, or the bind set does not fill exactly the slots its stages read");
 #endif
+#if BMF_GPU_HAS_METAL
+    if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_METAL)
+        BMF_ASSERT(gpu_metal_bindset_fits_shader(desc) &&
+                   "bmf_gpu_bindset_create: the shader has no MSL, or the bind set does not fill exactly the slots its source declares");
+#endif
 #endif
     bmf_gpu_bindset h = { bmf_pool_alloc(&gpu_frontend.bindset_pool, gpu_frontend.bindset_slots) };
     if (h.id == 0) bmf_panic("bmf_gpu_bindset_create: bind set pool full (BMF_GPU_MAX_BINDSETS)");
@@ -808,6 +870,9 @@ bmf_gpu_bindset bmf_gpu_bindset_create(const bmf_gpu_bindset_desc* desc) {
 #endif
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_bindset_create(gpu_handle_slot(h.id), desc); break;
+#endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: gpu_metal_bindset_create(gpu_handle_slot(h.id), desc); break;
 #endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_bindset_create(gpu_handle_slot(h.id), desc); break;
@@ -826,6 +891,9 @@ void bmf_gpu_bindset_destroy(bmf_gpu_bindset bindset) {
 #endif
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_bindset_destroy(gpu_handle_slot(bindset.id)); break;
+#endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: gpu_metal_bindset_destroy(gpu_handle_slot(bindset.id)); break;
 #endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_destroy(GPU_WEBGPU_BINDSET, gpu_handle_slot(bindset.id)); break;
@@ -859,6 +927,9 @@ b32 bmf_gpu_begin_frame(void) {
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: usable = gpu_vulkan_begin_frame(); break;
 #endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: usable = gpu_metal_begin_frame(); break;
+#endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_begin_frame(); break;
 #endif
@@ -887,6 +958,9 @@ b32 bmf_gpu_begin_frame(void) {
 #endif
 #if BMF_GPU_HAS_VULKAN
             if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_VULKAN) gpu_vulkan_timing_frame_begin(slot);
+#endif
+#if BMF_GPU_HAS_METAL
+            if (gpu_frontend.desc.backend == BMF_GPU_BACKEND_METAL) gpu_metal_timing_frame_begin(slot);
 #endif
         }
     }
@@ -917,6 +991,9 @@ void bmf_gpu_end_frame(void) {
 #endif
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_end_frame(gpu_frontend.frame_surface_rendered); break;
+#endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: gpu_metal_end_frame(gpu_frontend.frame_surface_rendered); break;
 #endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_end_frame(gpu_frontend.frame_surface_rendered); break;
@@ -990,6 +1067,9 @@ void bmf_gpu_begin_pass(const bmf_gpu_pass_desc* desc) {
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_begin_pass(color_slot, depth_slot, color->width, color->height, desc); break;
 #endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: gpu_metal_begin_pass(color_slot, depth_slot, color->width, color->height, desc); break;
+#endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU: {
         // WebGPU writes the pass's two stamps through its descriptor: query indices 2p, 2p + 1 of the slot's range.
@@ -1010,6 +1090,9 @@ void bmf_gpu_end_pass(void) {
         switch (gpu_frontend.desc.backend) {
 #if BMF_GPU_HAS_VULKAN
         case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_end_pass(); break;
+#endif
+#if BMF_GPU_HAS_METAL
+        case BMF_GPU_BACKEND_METAL: gpu_metal_end_pass(); break;
 #endif
 #if BMF_GPU_HAS_WEBGPU
         case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_end_pass(); break;
@@ -1115,6 +1198,15 @@ void bmf_gpu_draw(const bmf_gpu_draw_desc* desc) {
         break;
     }
 #endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: {
+        if (scissor_changed) gpu_metal_scissor(&resolved);
+        i32 vertex_buffer_slots[BMF_GPU_MAX_VERTEX_BUFFERS] = { -1, -1 };
+        for (i32 b = 0; b < pipeline->vertex_buffer_count; b++) vertex_buffer_slots[b] = gpu_handle_slot(desc->vertex_buffers[b].id);
+        gpu_metal_draw(gpu_handle_slot(desc->pipeline.id), desc->bindset.id ? gpu_handle_slot(desc->bindset.id) : -1, vertex_buffer_slots, desc);
+        break;
+    }
+#endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU: {
         if (scissor_changed) gpu_webgpu_scissor(&resolved);
@@ -1147,6 +1239,9 @@ bmf_err bmf_gpu_texture_read_begin(bmf_gpu_texture texture) {
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_read_begin(gpu_handle_slot(texture.id), info->width, info->height, info->format); break;
 #endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: gpu_metal_read_begin(gpu_handle_slot(texture.id), info->width, info->height, info->format); break;
+#endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU: gpu_webgpu_read_begin(gpu_handle_slot(texture.id), info->width, info->height, info->format); break;
 #endif
@@ -1170,6 +1265,9 @@ bmf_err bmf_gpu_texture_read_end(u8* out, i64 out_capacity) {
 #endif
 #if BMF_GPU_HAS_VULKAN
     case BMF_GPU_BACKEND_VULKAN: gpu_vulkan_read_end(out); break;
+#endif
+#if BMF_GPU_HAS_METAL
+    case BMF_GPU_BACKEND_METAL: gpu_metal_read_end(out); break;
 #endif
 #if BMF_GPU_HAS_WEBGPU
     case BMF_GPU_BACKEND_WEBGPU:

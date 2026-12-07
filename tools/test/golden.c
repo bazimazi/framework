@@ -8,11 +8,12 @@
 // `test.exe --golden [filter]` (run by `build test` after building each such game in debug):
 //   - lint: simulation sources must not use bmf_fast_*, rdtsc, __builtin_fma, FMA or rcp/rsqrt
 //     intrinsics (_mm*fmadd*, _mm*_rcp*, ...; task 2-50) or raw float-to-int
-//     casts (D-37 rules 1, 4, 9, 12); scanned: src/physics2d/*.c and every game or bench scene .c
+//     casts (D-37 rules 1, 4, 9, 12); scanned: src/physics2d/*.c, src/ui/*.c and every game or bench scene .c
 //     file with a line "// bmf-lint: sim" (the whole file is treated as simulation code); and
 //     every .c/.h under src/, tests/, games/ and tools/ must not call with two arguments that each
-//     draw from a stream or each pass one pointer to a non-const pointer parameter (tasks 3-22c
-//     and 3-05, lint.arg_order.<root>: argument order differs by ABI); and every .c/.h under
+//     draw from a stream or each pass one pointer to a non-const pointer parameter, nor with one
+//     argument reading a variable whose address another passes to one (tasks 3-22c, 3-05 and
+//     3-91, lint.arg_order.<root>: argument order differs by ABI); and every .c/.h under
 //     src/, tests/ and games/ must not override the build's FP mode with a pragma or attribute
 //     (task 3-36a, lint.fp_mode.<root>);
 //   - every tests/*.bmfr: `game.exe --replay F --verify` must exit 0 (all checkpoints match);
@@ -476,6 +477,17 @@ static i32 golden_lint_fp_mode_source(const char* label, const char* text, i32 l
 // `;`); a parameter is a non-const pointer when it holds a `*` with no `const` before the first one.
 // Passing the pointer itself as an argument (`emit(w, ...)`) is fine: the callee runs after all its
 // arguments. Function-like macros are not seen.
+//
+// The third shape (task 3-91, 3-30's `bmf_check(t, f(&why), __FILE__, __LINE__, why)`, which read
+// `why` before `f` wrote it on win64): no argument may read a variable whose address another
+// argument passes to a non-const pointer parameter (the same signature table). The address must be
+// `&` and a name chain (`&x`, `&s.a`, `&p->a`; `&a[i]` and casts are not checked); a read is that
+// chain as written, without blanks inside, in another top-level argument of the same call, not part
+// of a longer name or a member (`y_x`, `q.x`, `q->x`), not an address itself (`&x`), not a call
+// (`x(`) and not the operand of `sizeof`. A read of only a part (`s.a` while `&s` is passed) counts
+// (it matches the chain `s`); a read of the whole while a part is passed (`s` while `&s.a` is) and
+// pointer parameters passed without `&` (`f(p->n, g(p))`) are not checked: the callee's writes are
+// not known, and those would flag reads it never changes.
 
 // 1 when s[0..n) is a name of a stream-drawing function (the parts above, or one of `local`).
 static b32 golden_lint_draw_name(const char* s, i32 n, char (*local)[64], i32 local_count) {
@@ -658,12 +670,16 @@ static i32 golden_lint_arg_order_source(const char* label, const char* text, i32
         i32 drawing_arguments = 0, depth = 0, argument = 0, use_count = 0;
         b32 drawn = 0;   // the current argument holds a draw
         bmf_str first = { 0 }, second = { 0 };
+        static i32 argument_start[64], argument_end[64];   // top-level arguments: s[start..end)
+        argument_start[0] = i + 1;
         for (i32 k = i + 1; k <= close; k++) {
             char c = s[k];
             if (k == close || (c == ',' && depth == 0)) {
                 drawing_arguments += drawn ? 1 : 0;
                 drawn = 0;
+                if (argument < 64) argument_end[argument] = k;
                 argument++;
+                if (argument < 64) argument_start[argument] = k + 1;
                 continue;
             }
             if (c == '(' || c == '[' || c == '{') depth++;
@@ -706,15 +722,51 @@ static i32 golden_lint_arg_order_source(const char* label, const char* text, i32
         for (i32 a = 0; a < use_count && shared < 0; a++)
             for (i32 b = a + 1; b < use_count && shared < 0; b++)
                 if (uses[a].argument != uses[b].argument && bmf_cstr_eq(uses[a].object, uses[b].object)) { shared = a; other = b; }
-        if (drawing_arguments < 2 && shared < 0) continue;
+        // An argument that reads a variable whose address another argument passes to a non-const
+        // pointer parameter (task 3-91, the shape of 3-30's `check(t, f(&why), why)`). The address is
+        // `&` and a name chain (`x`, `s.a`, `p->a`); a read is that chain as written (no blanks
+        // inside) in another top-level argument, not part of a longer name or member (`y_x`,
+        // `q.x`, `q->x`), not an address itself (`&x`), not a call (`x(`) and not under `sizeof`.
+        i32 address_use = -1;
+        for (i32 a = 0; a < use_count && address_use < 0; a++) {
+            const char* object = uses[a].object;
+            if (object[0] != '&' || !golden_lint_ident_char(object[1]) || (object[1] >= '0' && object[1] <= '9')) continue;
+            const char* variable = object + 1;
+            i32 variable_len = bmf_cstr_len(variable);
+            b32 chain = 1;
+            for (i32 q = 0; q < variable_len && chain; q++)
+                chain = golden_lint_ident_char(variable[q]) || variable[q] == '.' || (variable[q] == '-' && variable[q + 1] == '>') || (variable[q] == '>' && q > 0 && variable[q - 1] == '-');
+            if (!chain) continue;
+            for (i32 r = 0; r < argument && r < 64 && address_use < 0; r++) {
+                if (r == uses[a].argument) continue;
+                for (i32 q = argument_start[r]; q + variable_len <= argument_end[r] && address_use < 0; q++) {
+                    if (!bmf_str_starts_with(bmf_str_make(s + q, argument_end[r] - q), bmf_str_make(variable, variable_len))) continue;
+                    if (golden_lint_ident_char(s[q - 1]) || s[q - 1] == '.' || (s[q - 1] == '>' && s[q - 2] == '-')) continue;
+                    i32 after = q + variable_len;
+                    if (golden_lint_ident_char(s[after])) continue;
+                    while (after < argument_end[r] && (s[after] == ' ' || s[after] == '\t' || s[after] == '\r' || s[after] == '\n')) after++;
+                    if (after < argument_end[r] && s[after] == '(') continue;   // a call of that name
+                    i32 before = q;
+                    while (before > argument_start[r] && (s[before - 1] == ' ' || s[before - 1] == '\t' || s[before - 1] == '\r' || s[before - 1] == '\n' || s[before - 1] == '(')) before--;
+                    if (s[before - 1] == '&' && s[before - 2] != '&') continue;   // an address, not a read (`&&` is a read)
+                    if (before - 6 >= argument_start[r] && bmf_str_starts_with(bmf_str_make(s + before - 6, 6), bmf_str_from_cstr("sizeof")) &&
+                        !golden_lint_ident_char(s[before - 7])) continue;
+                    address_use = a;
+                }
+            }
+        }
+        if (drawing_arguments < 2 && shared < 0 && address_use < 0) continue;
         findings++;
         if (used >= report_capacity - 1) continue;
         if (drawing_arguments >= 2)
             used += bmf_fmt_buf(report + used, report_capacity - used, "%s:%i: %S(...): %i arguments draw (%S, %S): argument order differs by ABI (win64 right to left, Linux and wasm left to right); draw into locals first\n",
                                 label, line, name, drawing_arguments, first, second);
-        else
+        else if (shared >= 0)
             used += bmf_fmt_buf(report + used, report_capacity - used, "%s:%i: %S(...): 2 arguments pass '%s' to a non-const pointer parameter (%S, %S): argument order differs by ABI (win64 right to left, Linux and wasm left to right); call them into locals first\n",
                                 label, line, name, uses[shared].object, uses[shared].function, uses[other].function);
+        else
+            used += bmf_fmt_buf(report + used, report_capacity - used, "%s:%i: %S(...): an argument reads '%s' while another passes '%s' to a non-const pointer parameter (%S): argument order differs by ABI (win64 right to left, Linux and wasm left to right); call it into a local first\n",
+                                label, line, name, uses[address_use].object + 1, uses[address_use].object, uses[address_use].function);
     }
     bmf_arena_pop_to(&golden_arena, mark);
     return findings;
@@ -733,6 +785,16 @@ static u32 golden_spawn(const char* exe, const char* args, const char* stdin_tex
     i32 count = 1 + test_linux_split(args, words, (i32)sizeof words, argv + 1, 62);
     argv[count] = 0;
     return test_linux_spawn(argv, stdin_text, stdin_length, golden_output, GOLDEN_OUTPUT);
+}
+#elif BMF_OS_MACOS
+// macOS (task 3-42): test_apple_spawn (test_main.c), as Linux.
+static u32 golden_spawn(const char* exe, const char* args, const char* stdin_text, i32 stdin_length) {
+    static char words[4096];
+    const char* argv[64];
+    argv[0] = exe;
+    i32 count = 1 + test_linux_split(args, words, (i32)sizeof words, argv + 1, 62);
+    argv[count] = 0;
+    return test_apple_spawn(argv, stdin_text, stdin_length, golden_output, GOLDEN_OUTPUT);
 }
 #else
 static u32 golden_spawn(const char* exe, const char* args, const char* stdin_text, i32 stdin_length) {
@@ -784,7 +846,7 @@ static u32 golden_spawn(const char* exe, const char* args, const char* stdin_tex
 }
 #endif
 
-#if !(BMF_OS_LINUX || BMF_OS_ANDROID)
+#if !(BMF_OS_LINUX || BMF_OS_ANDROID || BMF_OS_MACOS)
 // Byte order of two NUL-terminated names: < 0, 0, > 0.
 static i32 golden_name_compare(const char* a, const char* b) {
     while (*a && *a == *b) { a++; b++; }
@@ -794,7 +856,7 @@ static i32 golden_name_compare(const char* a, const char* b) {
 
 // Names (not paths) in `dir` ending in `suffix` (directories when `dirs`), sorted. Returns the count.
 static i32 golden_list(const char* dir, const char* suffix, b32 dirs, char (*names)[128], i32 capacity) {
-#if BMF_OS_LINUX || BMF_OS_ANDROID   // the Linux core (processes, files) is Android's too (task 3-32)
+#if BMF_OS_LINUX || BMF_OS_ANDROID || BMF_OS_MACOS   // the Linux core (processes, files) is Android's too (task 3-32); macOS lists through the platform too (3-42)
     // bmf_platform_dir_list sorts in byte order already (task 3-22a).
     golden_init();
     i64 mark = bmf_arena_mark(&golden_arena);
@@ -1123,7 +1185,7 @@ static void golden_check_shot(const char* game, const char* exe, const char* tes
     char name[256], path[1200], message[2048];
     i32 stem_length = bmf_cstr_len(shot_name) - 5;   // without ".shot"
     bmf_fmt_buf(name, (i32)sizeof name, "golden.%s.%S%s", game, bmf_str_make(shot_name, stem_length),
-                kind == GOLDEN_SHOT_VULKAN ? ".vulkan" : kind == GOLDEN_SHOT_LINUX ? (BMF_OS_ANDROID ? ".android" : ".linux") : "");
+                kind == GOLDEN_SHOT_VULKAN ? ".vulkan" : kind == GOLDEN_SHOT_LINUX ? (BMF_OS_ANDROID ? ".android" : BMF_OS_MACOS ? ".macos" : ".linux") : "");
     bmf_fmt_buf(path, (i32)sizeof path, "%s/golden/d3d11/%s", tests_dir, shot_name);
     i64 mark = bmf_arena_mark(&golden_arena);
     bmf_str sidecar;
@@ -1162,7 +1224,7 @@ static void golden_check_shot(const char* game, const char* exe, const char* tes
     char shot_path[1200], args[1400], requests[1400];
     bmf_fmt_buf(shot_path, (i32)sizeof shot_path, "%s/out/test/golden/%s.check.png", golden_root_dir, name);
     bmf_fmt_buf(args, (i32)sizeof args, "--replay \"%s\" --control --headless --size %lix%li%s", replay_path, width, height,
-                vulkan ? " --gpu vulkan --hardware-gpu" : kind == GOLDEN_SHOT_LINUX ? " --gpu vulkan" : "");
+                vulkan ? " --gpu vulkan --hardware-gpu" : kind == GOLDEN_SHOT_LINUX ? (BMF_OS_MACOS ? " --gpu metal" : " --gpu vulkan") : "");
     i32 length = bmf_fmt_buf(requests, (i32)sizeof requests, "step %li\nshot %s\nquit\n", tick - h.start_tick, shot_path);
     u32 code = golden_spawn(exe, args, requests, length);
     bmf_str png;
@@ -1335,16 +1397,18 @@ static void golden_game(const char* parent, const char* game, const char* filter
 static void golden_lint(const char* filter) {
     char dir[1200], path[1200], name[256], report[4096];
     static char names[GOLDEN_MAX_NAMES][128], games[GOLDEN_MAX_NAMES][128];
-    // Places: src/physics2d (every file), then games/* and tests/bench/* (marked files only).
-    const char* parents[3] = { 0, "games", "tests/bench" };
-    for (i32 p = 0; p < 3; p++) {
+    // Places: src/physics2d and src/ui (every file: both are reached from tick), then games/* and
+    // tests/bench/* (marked files only).
+    static const char* const engine_dirs[2] = { "src/physics2d", "src/ui" };
+    const char* parents[4] = { 0, 0, "games", "tests/bench" };
+    for (i32 p = 0; p < 4; p++) {
         i32 dir_count = 1;
-        if (p > 0) {
+        if (p > 1) {
             bmf_fmt_buf(dir, (i32)sizeof dir, "%s/%s", golden_root_dir, parents[p]);
             dir_count = golden_list(dir, "", 1, games, GOLDEN_MAX_NAMES);
         }
         for (i32 d = 0; d < dir_count; d++) {
-            if (p == 0) bmf_fmt_buf(dir, (i32)sizeof dir, "%s/src/physics2d", golden_root_dir);
+            if (p <= 1) bmf_fmt_buf(dir, (i32)sizeof dir, "%s/%s", golden_root_dir, engine_dirs[p]);
             else bmf_fmt_buf(dir, (i32)sizeof dir, "%s/%s/%s", golden_root_dir, parents[p], games[d]);
             i32 count = golden_list(dir, ".c", 0, names, GOLDEN_MAX_NAMES);
             for (i32 f = 0; f < count; f++) {
@@ -1352,7 +1416,7 @@ static void golden_lint(const char* filter) {
                 bmf_fmt_buf(path, (i32)sizeof path, "%s/%s", dir, names[f]);
                 bmf_str text;
                 if (!golden_read(path, &text)) continue;
-                if (p > 0 && bmf_str_find(text, bmf_str_from_cstr("// bmf-lint: sim"), 0) < 0) { bmf_arena_pop_to(&golden_arena, mark); continue; }
+                if (p > 1 && bmf_str_find(text, bmf_str_from_cstr("// bmf-lint: sim"), 0) < 0) { bmf_arena_pop_to(&golden_arena, mark); continue; }
                 const char* label = path + bmf_cstr_len(golden_root_dir) + 1;
                 bmf_fmt_buf(name, (i32)sizeof name, "lint.%s", label);
                 if (bmf_str_find(bmf_str_from_cstr(name), bmf_str_from_cstr(filter), 0) >= 0) {
@@ -1662,15 +1726,16 @@ static i32 golden_linux_main(const char* filter) {
             bmf_fmt_buf(golden_dir, (i32)sizeof golden_dir, "%s/golden/d3d11", tests_dir);
             // Android (task 3-33): the same check on a phone through adb shell, with the games' arm64
             // runners (build android release <g> --agent) and the phone's Vulkan driver: .android.
-            bmf_fmt_buf(exe, (i32)sizeof exe, BMF_OS_ANDROID ? "%s/out/%s/android-arm64-release-agent/game" : "%s/out/%s/linux64-release-agent/game", golden_root_dir, games[g]);
+            if (BMF_OS_MACOS) bmf_fmt_buf(exe, (i32)sizeof exe, "%s/out/%s/macos-release-agent/%s.app/Contents/MacOS/game", golden_root_dir, games[g], games[g]);   // task 3-43: Metal
+            else bmf_fmt_buf(exe, (i32)sizeof exe, BMF_OS_ANDROID ? "%s/out/%s/android-arm64-release-agent/game" : "%s/out/%s/linux64-release-agent/game", golden_root_dir, games[g]);
             i32 shot_count = golden_list(golden_dir, ".shot", 0, shots, GOLDEN_MAX_NAMES);
             bmf_file_info info;
             b32 built = bmf_platform_file_info(exe, &info) == BMF_OK;
             for (i32 i = 0; i < shot_count; i++) {
-                bmf_fmt_buf(name, (i32)sizeof name, BMF_OS_ANDROID ? "golden.%s.%S.android" : "golden.%s.%S.linux", games[g], bmf_str_make(shots[i], bmf_cstr_len(shots[i]) - 5));
+                bmf_fmt_buf(name, (i32)sizeof name, BMF_OS_ANDROID ? "golden.%s.%S.android" : BMF_OS_MACOS ? "golden.%s.%S.macos" : "golden.%s.%S.linux", games[g], bmf_str_make(shots[i], bmf_cstr_len(shots[i]) - 5));
                 if (bmf_str_find(bmf_str_from_cstr(name), bmf_str_from_cstr(filter), 0) < 0) continue;
                 if (!built) {
-                    bmf_fmt_buf(message, (i32)sizeof message, BMF_OS_ANDROID ? "'%s' is not built (build android release %s/%s --agent, then adb push it there)" : "'%s' is not built (build linux64 release %s/%s --agent)", exe, parents[p], games[g]);
+                    bmf_fmt_buf(message, (i32)sizeof message, BMF_OS_ANDROID ? "'%s' is not built (build android release %s/%s --agent, then adb push it there)" : BMF_OS_MACOS ? "'%s' is not built (build apple-check on Windows, then copy out/)" : "'%s' is not built (build linux64 release %s/%s --agent)", exe, parents[p], games[g]);
                     golden_result(name, 0, 0, message);
                     continue;
                 }

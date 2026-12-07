@@ -16,6 +16,8 @@ const KIND_TRIANGLE: u32 = 3u;
 const KIND_SPRITE: u32 = 4u;
 const KIND_GLYPH: u32 = 5u;
 const KIND_MSDF: u32 = 6u;
+const KIND_ELLIPSE: u32 = 7u;
+const KIND_ARC: u32 = 8u;
 
 struct vs_in {
     @location(0) position: vec2f,
@@ -80,6 +82,9 @@ fn vs_main(input: vs_in) -> vs_out {
         if (kind == KIND_CIRCLE) {
             output.shape_a = vec4f(input.position, 0.0f, 0.0f);
             output.shape_b = vec4f(half_size.x, 0.0f, 0.0f, 0.0f);
+        } else if (kind == KIND_ARC) {
+            output.shape_a = vec4f(input.position, c, s);
+            output.shape_b = input.extra;
         } else {
             output.shape_a = vec4f(input.position, c, s);
             let corner_field: f32 = unpack2x16float(input.kind_corner).y;
@@ -130,6 +135,20 @@ fn distance_triangle(p: vec2f, p0: vec2f, p1: vec2f, p2: vec2f) -> f32 {
     return select(sqrt(d.x), -sqrt(d.x), d.y > 0.0f);
 }
 
+fn distance_ellipse(p: vec2f, r: vec2f) -> f32 {
+    let q: vec2f = p / r;
+    let k: f32 = length(q);
+    let gradient: f32 = length(q / r);
+    return select(-min(r.x, r.y), (k * (k - 1.0f)) / gradient, gradient > 0.0f);
+}
+
+fn distance_arc(p: vec2f, arc: vec4f) -> f32 {
+    let q: vec2f = vec2f(abs(p.x), p.y);
+    let end_direction: vec2f = vec2f(arc.z, arc.w);
+    let d: f32 = select(abs(length(q) - arc.x), length(q - (end_direction * arc.x)), (arc.w * q.x) > (arc.z * q.y));
+    return d - arc.y;
+}
+
 @fragment
 fn ps_main(input: vs_out) -> ps_out {
     var output: ps_out;
@@ -153,7 +172,13 @@ fn ps_main(input: vs_out) -> ps_out {
         let c: f32 = input.shape_a.z;
         let s: f32 = input.shape_a.w;
         let local: vec2f = vec2f((c * offset.x) + (s * offset.y), (c * offset.y) - (s * offset.x));
-        d = distance_round_box(local, input.shape_b.xy, input.shape_b.z);
+        if (input.kind == KIND_ELLIPSE) {
+            d = distance_ellipse(local, input.shape_b.xy);
+        } else if (input.kind == KIND_ARC) {
+            d = distance_arc(local, input.shape_b);
+        } else {
+            d = distance_round_box(local, input.shape_b.xy, input.shape_b.z);
+        }
     }
     let stroke: f32 = input.stroke_softness.x;
     if (stroke > 0.0f) {

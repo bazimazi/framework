@@ -1,0 +1,124 @@
+# gyrewatch: the workshop. Wave 1 is let through (six motes breach, the wave ends), the workshop opens
+# on the first affordable upgrade (Patch Hull) and Enter installs it. With scrap set to 300: page up,
+# up, Rapid Coil twice, then down the lance branch (each row unlocks the next); the mouse wheel
+# scrolls three rows; a mouse click on a row installs it (Pulse Ring); a touch tap focuses a row and
+# a second tap installs it (Capacitor); a touch drag scrolls the list; the Install button installs the
+# selected row again. Start with scrap left asks first: No, then Yes. Wave 2 with the twin fan lance
+# and the pulse.
+seed 4
+size 640x360
+step 10
+press confirm 1
+step 2
+expect screen 4
+step 1500
+expect screen 1
+expect run.hull 4
+expect run.scrap 7
+expect focus_id 10
+expect focus_arg 10
+step 20
+golden workshop
+press confirm 1
+step 2
+expect run.hull 8
+expect run.scrap 1
+expect run.levels[10] 1
+set run.scrap 300
+press page_up 1
+step 2
+expect focus_arg 1
+press up 1
+step 2
+expect focus_arg 0
+press confirm 1
+step 2
+press confirm 1
+step 2
+expect run.levels[0] 2
+press down 1
+step 2
+press confirm 1
+step 2
+press down 1
+step 2
+press confirm 1
+step 2
+press down 1
+step 2
+press confirm 1
+step 2
+expect run.levels[1] 1
+expect run.levels[2] 1
+expect run.levels[3] 1
+expect run.scrap 174
+wheel 0 -1
+step 2
+expect shop_scroll 72
+pointer 0 100 268 move screen mouse
+step 2
+expect focus_arg 11
+pointer 0 100 268 down screen mouse
+step 1
+pointer 0 100 268 up screen mouse
+step 2
+expect run.levels[11] 1
+pointer 1 100 292 down screen
+step 1
+pointer 1 100 292 up screen
+step 2
+expect focus_arg 12
+expect run.levels[12] 0
+pointer 1 100 292 down screen
+step 1
+pointer 1 100 292 up screen
+step 2
+expect run.levels[12] 1
+pointer 1 200 200 down screen
+step 1
+pointer 1 200 160 move screen
+step 1
+pointer 1 200 100 move screen
+step 1
+pointer 1 200 100 up screen
+step 2
+expect shop_scroll 172
+pointer 0 490 280 move screen mouse
+step 2
+expect focus_id 11
+pointer 0 490 280 down screen mouse
+step 1
+pointer 0 490 280 up screen mouse
+step 2
+expect run.levels[12] 2
+step 20
+golden workshop_tree
+pointer 0 495 334 move screen mouse
+step 2
+pointer 0 495 334 down screen mouse
+step 1
+pointer 0 495 334 up screen mouse
+step 2
+expect overlay 2
+expect confirm_kind 4
+press back 1
+step 2
+expect overlay 0
+expect focus_id 12
+press confirm 1
+step 2
+expect overlay 2
+press left 1
+step 2
+press confirm 1
+step 2
+expect screen 4
+expect run.wave 2
+step 100
+press fire 60
+step 30
+press pulse 1
+step 30
+expect run.pulses 1
+golden wave2
+step 30

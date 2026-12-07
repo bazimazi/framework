@@ -1,6 +1,6 @@
 // replay.c: recording and replaying input (task 1A-33). Format and contracts in replay.h.
 
-enum { REPLAY_TAG_INPUT = 1, REPLAY_TAG_INPUT_SAME = 2, REPLAY_TAG_STATE = 3, REPLAY_TAG_EXPECT = 4, REPLAY_TAG_RESTART = 5 };
+enum { REPLAY_TAG_INPUT = 1, REPLAY_TAG_INPUT_SAME = 2, REPLAY_TAG_STATE = 3, REPLAY_TAG_EXPECT = 4, REPLAY_TAG_RESTART = 5, REPLAY_TAG_AUX = 6 };
 
 // Input records advance the tick; state and expectation records sit between ticks.
 static b32 replay_tag_is_tick(u8 tag) { return tag == REPLAY_TAG_INPUT || tag == REPLAY_TAG_INPUT_SAME; }
@@ -63,8 +63,9 @@ static i64 replay_record_size(const u8* stream, i64 size, i64 at) {
     static u8 scratch[1 << 16];
     u8 tag = stream[at];
     if (tag == REPLAY_TAG_INPUT_SAME) return 1;
-    if (tag == REPLAY_TAG_INPUT) {
-        i64 used = bmf_replay_rle_decode(stream + at + 1, size - at - 1, scratch, (i64)sizeof(bmf_input));
+    if (tag == REPLAY_TAG_INPUT || tag == REPLAY_TAG_AUX) {
+        i64 n = tag == REPLAY_TAG_INPUT ? (i64)sizeof(bmf_input) : (i64)sizeof(bmf_input_aux);
+        i64 used = bmf_replay_rle_decode(stream + at + 1, size - at - 1, scratch, n);
         return used < 0 ? -1 : 1 + used;
     }
     if (tag == REPLAY_TAG_STATE || tag == REPLAY_TAG_RESTART) {   // same layout (a restart writes the whole block)
@@ -167,6 +168,7 @@ typedef struct replay_recorder {
     u64 last_state_hash;
     bmf_replay_header header;
     bmf_input previous;
+    bmf_input_aux previous_aux;   // all zero before the first aux record (task B-21a)
     i64 inputs;                   // input records so far (the file covers start_tick .. start_tick + inputs)
     i64 next_checkpoint_tick;
     i64 last_checkpoint_tick;
@@ -252,13 +254,29 @@ static void replay_recorder_begin(replay_recorder* rec) {
     h->state_bytes = bmf_replay_rle_encode((const u8*)bmf_core_state(), game->state_size, encoded);
     bmf_arena_pop_to(&rec->state, mark + h->state_bytes);
     bmf_memset(&rec->previous, 0, sizeof rec->previous);
+    bmf_memset(&rec->previous_aux, 0, sizeof rec->previous_aux);
     rec->inputs = 0;
     replay_checkpoint(rec);
     rec->next_checkpoint_tick = h->start_tick + BMF_REPLAY_CHECKPOINT_INTERVAL;
 }
 
-static void replay_recorder_input(replay_recorder* rec, const bmf_input* in) {
+static void replay_recorder_input(replay_recorder* rec, const bmf_input* in, const bmf_input_aux* aux) {
     if (!rec->active || rec->broken) return;
+    // The second record (task B-21a) first, and only when it changed: most ticks of most games
+    // have no motion, focus or capture change and no press, so their streams stay as before.
+    if (bmf_memcmp(aux, &rec->previous_aux, sizeof *aux) != 0) {
+        u8 aux_delta[sizeof(bmf_input_aux)];
+        const u8* now = (const u8*)aux;
+        const u8* before = (const u8*)&rec->previous_aux;
+        for (i32 i = 0; i < (i32)sizeof aux_delta; i++) aux_delta[i] = (u8)(now[i] ^ before[i]);
+        i64 aux_bound = 1 + bmf_replay_rle_bound((i64)sizeof aux_delta);
+        u8* q = replay_push(&rec->stream, aux_bound);
+        if (!q) { rec->broken = "out of record memory"; return; }
+        q[0] = REPLAY_TAG_AUX;
+        i64 aux_n = bmf_replay_rle_encode(aux_delta, (i64)sizeof aux_delta, q + 1);
+        bmf_arena_pop_to(&rec->stream, bmf_arena_mark(&rec->stream) - aux_bound + 1 + aux_n);
+        rec->previous_aux = *aux;
+    }
     // XOR in 64-bit words (bmf_input is 224 bytes = 28 words): this runs every tick in debug.
     enum { WORDS = (i32)(sizeof(bmf_input) / 8) };
     BMF_STATIC_ASSERT(sizeof(bmf_input) % 8 == 0, "bmf_input is a whole number of u64 words");
@@ -366,6 +384,7 @@ static struct {
     i32 next_checkpoint;
     i32 checkpoints_checked;
     bmf_input previous;
+    bmf_input_aux previous_aux;   // all zero before the first aux record; versions 1..3 have none
     b32 reserved;
     bmf_arena snapshot_arena;
     u8* snapshot;
@@ -520,6 +539,14 @@ static void replay_player_apply_state_records(void) {
             replay_player_expect(record);
             continue;
         }
+        if (s[replay_player.at] == REPLAY_TAG_AUX) {   // the next tick's second record (version 4)
+            u8 aux_delta[sizeof(bmf_input_aux)];
+            bmf_replay_rle_decode(s + replay_player.at + 1, n - 1, aux_delta, (i64)sizeof aux_delta);
+            u8* previous = (u8*)&replay_player.previous_aux;
+            for (i32 i = 0; i < (i32)sizeof aux_delta; i++) previous[i] ^= aux_delta[i];
+            replay_player.at += n;
+            continue;
+        }
         u32 offset, length;
         b32 restart = s[replay_player.at] == REPLAY_TAG_RESTART;
         bmf_memcpy(&offset, s + replay_player.at + 1, 4);
@@ -642,6 +669,7 @@ bmf_err bmf_replay_play_begin(const char* path, b32 verify, char* error, i32 err
     replay_player.checkpoints_checked = 0;
     replay_player.last_match_tick = -1;
     bmf_memset(&replay_player.previous, 0, sizeof replay_player.previous);
+    bmf_memset(&replay_player.previous_aux, 0, sizeof replay_player.previous_aux);
     bmf_core_load_state(replay_player.snapshot, h.start_tick);
     replay_recorders_restart("a replay was loaded during the recording");
     replay_player.active = 1;
@@ -653,7 +681,7 @@ bmf_err bmf_replay_play_begin(const char* path, b32 verify, char* error, i32 err
 b32 bmf_replay_playing(void) { return replay_player.active; }
 b32 bmf_replay_verified(void) { return !replay_player.mismatch; }
 
-b32 bmf_replay_next_input(bmf_input* out) {
+b32 bmf_replay_next_input(bmf_input* out, bmf_input_aux* aux) {
     if (!replay_player.active) return 0;
     replay_player_apply_state_records();
     if (!replay_player.active) return 0;   // a failed expectation ended it
@@ -676,15 +704,16 @@ b32 bmf_replay_next_input(bmf_input* out) {
         for (i32 i = 0; i < (i32)sizeof delta; i++) previous[i] ^= delta[i];
     }
     *out = replay_player.previous;
+    *aux = replay_player.previous_aux;
     return 1;
 }
 
 // ---------------------------------------------------------------- hooks
 void bmf_replay_session_begin(void) { replay_recorder_begin(&replay_session); }
 
-void bmf_replay_record_input(const bmf_input* in) {
-    replay_recorder_input(&replay_session, in);
-    replay_recorder_input(&replay_explicit, in);
+void bmf_replay_record_input(const bmf_input* in, const bmf_input_aux* aux) {
+    replay_recorder_input(&replay_session, in, aux);
+    replay_recorder_input(&replay_explicit, in, aux);
 }
 
 void bmf_replay_after_tick(void) {

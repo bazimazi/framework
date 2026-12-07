@@ -11,7 +11,7 @@ expect stats.perfects 1
 golden perfect
 step 60
 press dash 1
-axis steer 1 0 1
+axis move 1 0 1
 step 5
 expect stats.dashes 1
 golden dash

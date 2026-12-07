@@ -1,0 +1,107 @@
+# gyrewatch: every screen by keyboard (the gamepad's d-pad, A and B are the same actions): title
+# (mouse hover moves the focus), settings (effects volume, text size), controls with the key-capture
+# overlay (fire rebound to F), play, pause, the abandon confirmation (up wraps to the last button) and
+# the results; "Watch again" starts the second run.
+seed 2
+size 640x360
+step 30
+expect screen 0
+expect focus_id 1
+golden title
+pointer 0 150 220 move screen mouse
+step 2
+expect focus_id 2
+pointer 0 150 262 move screen mouse
+step 2
+expect focus_id 3
+press up 1
+step 2
+expect focus_id 2
+press confirm 1
+step 2
+expect screen 2
+press left 1
+step 2
+expect profile.sfx_volume 7
+press down 1
+step 2
+press down 1
+step 2
+press right 1
+step 2
+expect profile.text_size 2
+step 30
+golden settings
+press left 1
+step 2
+expect profile.text_size 1
+press back 1
+step 2
+expect screen 0
+expect focus_id 2
+expect save_requests 1
+press down 1
+step 2
+press confirm 1
+step 2
+expect screen 3
+expect focus_id 34
+press confirm 1
+step 2
+expect overlay 3
+step 20
+golden capture
+key f down
+step 1
+key f up
+step 2
+expect overlay 0
+expect toast 6
+step 30
+golden controls
+press back 1
+step 2
+expect screen 0
+expect focus_id 3
+press down 1
+step 2
+expect focus_id 1
+press confirm 1
+step 2
+expect screen 4
+expect run.wave 1
+step 100
+key f down
+step 30
+key f up
+step 2
+expect run.shots 2
+step 30
+golden play
+press back 1
+step 2
+expect overlay 1
+step 20
+golden pause
+press up 1
+step 2
+expect focus_id 53
+press confirm 1
+step 2
+expect overlay 2
+expect focus_id 61
+step 20
+golden confirm
+press left 1
+step 2
+press confirm 1
+step 2
+expect screen 5
+expect run.result 2
+step 30
+golden results
+press confirm 1
+step 2
+expect screen 4
+expect profile.runs 2
+step 10

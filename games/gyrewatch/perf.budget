@@ -1,0 +1,14 @@
+# games/gyrewatch perf budget: checked by `build test perf.gyrewatch` on a release BMF_AGENT=1 build
+# that plays each replay headless. Limits are microseconds per call. Measured 2026-12-07 by the perf
+# gate (win64 / linux64 in WSL, --no-gpu, 1280x720), p99: tick 0.1-0.6 / 0.1-0.5, sim 0.06-0.22 /
+# 0.05-0.16, draw 9-24 / 6-18, draw2d_flush 13-40 / 13-33 (screens and workshop: the most stroke-font
+# text; combat: particles). About 4x headroom on draw and flush, as other machines and loads vary.
+replay=tests/screens.60hz.bmfr
+replay=tests/workshop.60hz.bmfr
+replay=tests/combat.60hz.bmfr
+replay=tests/finale.60hz.bmfr
+size=1280x720
+zone=tick p99_us<=10
+zone=sim p99_us<=10
+zone=draw p99_us<=100
+zone=draw2d_flush p99_us<=160

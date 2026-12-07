@@ -402,6 +402,78 @@ static void test_input_axis_normalization(bmf_test* t) {
     input_test_axis_eq(t, in.axis[INPUT_TEST_MOVE], 0.0f, 0.0f, __LINE__, "axis tap");
 }
 
+// AXIS2_SQUARE (task B-08): each component clamped to -1..1 on its own; same bindings, slots,
+// injection and protocol path as AXIS2, counted with them.
+static void test_input_axis_square(bmf_test* t) {
+    static const bmf_action actions[] = {
+        { "move", BMF_ACTION_AXIS2, { BMF_KEYS_WASD, BMF_PAD_LEFT_STICK } },
+        { "jump", BMF_ACTION_BUTTON, { BMF_KEY_SPACE } },
+        { "steer", BMF_ACTION_AXIS2_SQUARE, { BMF_KEYS_WASD, BMF_KEY_LEFT | BMF_AXIS_LEFT, BMF_PAD_LEFT_STICK } },
+    };
+    char error[256];
+    bmf_check_eq_i64(t, bmf_input_init(actions, 3, error, (i32)sizeof error), BMF_OK, __FILE__, __LINE__, error);
+    bmf_check_eq_i64(t, bmf_input_action_type(2), BMF_ACTION_AXIS2_SQUARE, __FILE__, __LINE__, "type");
+    bmf_check_eq_i64(t, bmf_input_action_slot(2), 1, __FILE__, __LINE__, "the second axis slot (one count with AXIS2)");
+    const f32 diagonal = 1.0f / bmf_sqrtf(2.0f);
+    bmf_input in;
+
+    input_test_key(BMF_KEY_A, 1);
+    input_test_key(BMF_KEY_W, 1);
+    bmf_input_sample_tick(&in);
+    input_test_axis_eq(t, in.axis[0], -diagonal, diagonal, __LINE__, "AXIS2: A+W scaled to length 1");
+    input_test_axis_eq(t, in.axis[1], -1.0f, 1.0f, __LINE__, "AXIS2_SQUARE: A+W is (-1, 1)");
+    input_test_key(BMF_KEY_LEFT, 1);
+    bmf_input_sample_tick(&in);
+    input_test_axis_eq(t, in.axis[1], -1.0f, 1.0f, __LINE__, "A plus Left sums to -2, clamped to -1");
+    input_test_key(BMF_KEY_A, 0);
+    input_test_key(BMF_KEY_W, 0);
+    input_test_key(BMF_KEY_LEFT, 0);
+
+    bmf_gamepad pads[BMF_GAMEPAD_MAX];
+    bmf_memset(pads, 0, sizeof pads);
+    pads[0].connected = 1;
+    pads[0].left_x = 0.9f;
+    pads[0].left_y = 0.9f;
+    bmf_input_set_gamepads(pads, BMF_GAMEPAD_MAX);
+    bmf_input_sample_tick(&in);
+    input_test_axis_eq(t, in.axis[1], 0.9f, 0.9f, __LINE__, "a stick's corner keeps its full x and y");
+    bmf_check(t, in.axis[0].x < 0.71f, __FILE__, __LINE__, "the same corner on AXIS2 is scaled");
+    pads[0].left_x = 0.5f;
+    pads[0].left_y = 0.25f;
+    bmf_input_set_gamepads(pads, BMF_GAMEPAD_MAX);
+    input_test_key(BMF_KEY_D, 1);
+    bmf_input_sample_tick(&in);
+    input_test_axis_eq(t, in.axis[1], 1.0f, 0.25f, __LINE__, "key plus stick: x clamped, y untouched");
+    input_test_key(BMF_KEY_D, 0);
+    bmf_memset(pads, 0, sizeof pads);
+    bmf_input_set_gamepads(pads, BMF_GAMEPAD_MAX);
+
+    // Injection (the protocol's `axis`) is clamped per component too.
+    bmf_input_inject_axis(2, 1, bmf_v2_make(3.0f, -0.5f));
+    bmf_input_sample_tick(&in);
+    input_test_axis_eq(t, in.axis[1], 1.0f, -0.5f, __LINE__, "injected (3, -0.5)");
+    bmf_input_inject_axis(2, 0, bmf_v2_make(0.0f, 0.0f));
+    bmf_input_sample_tick(&in);
+    input_test_axis_eq(t, in.axis[1], 0.0f, 0.0f, __LINE__, "back to bindings");
+
+    // Bindings follow AXIS2's rules; the axis count includes both kinds.
+    bmf_check_eq_i64(t, bmf_input_bind(2, 3, BMF_KEY_K | BMF_AXIS_DOWN), BMF_OK, __FILE__, __LINE__, "bind a direction key");
+    bmf_check_eq_i64(t, bmf_input_bind(2, 3, BMF_KEY_K), BMF_ERR_INVALID, __FILE__, __LINE__, "a key without direction");
+    static const bmf_action bad[] = { { "s", BMF_ACTION_AXIS2_SQUARE, { BMF_PAD_A } } };
+    bmf_check(t, bmf_input_init(bad, 1, error, (i32)sizeof error) == BMF_ERR_INVALID &&
+                 input_test_contains(error, "binding 0 (0x200) is not valid for a AXIS2_SQUARE action"), __FILE__, __LINE__, error);
+    static bmf_action axes[BMF_INPUT_MAX_AXES + 1];
+    static char names[BMF_INPUT_MAX_AXES + 1][8];
+    for (i32 a = 0; a < BMF_INPUT_MAX_AXES + 1; a++) {
+        bmf_fmt_buf(names[a], 8, "x%i", a);
+        axes[a].name = names[a];
+        axes[a].type = a % 2 ? BMF_ACTION_AXIS2_SQUARE : BMF_ACTION_AXIS2;
+    }
+    bmf_check_eq_i64(t, bmf_input_init(axes, BMF_INPUT_MAX_AXES, error, (i32)sizeof error), BMF_OK, __FILE__, __LINE__, "8 mixed axes");
+    bmf_check(t, bmf_input_init(axes, BMF_INPUT_MAX_AXES + 1, error, (i32)sizeof error) == BMF_ERR_INVALID &&
+                 input_test_contains(error, "more than 8 AXIS2 actions"), __FILE__, __LINE__, error);
+}
+
 static void test_input_bindings(bmf_test* t) {
     input_test_init(t);
     bmf_input in;
@@ -634,6 +706,90 @@ static void test_input_pointers(bmf_test* t) {
     bmf_check_eq_mem(t, in.pointer, zero, sizeof zero, __FILE__, __LINE__, "no POINTER action");
 }
 
+// bmf_pointer.flags (task B-07): MOVED against the previous sampled tick of the slot (a new id
+// counts), HOVER for the mouse between a move inside the view and a MOUSE_LEAVE (or while a
+// held button drags it outside the view); touch and injected contacts never hover.
+static void test_input_pointer_flags(bmf_test* t) {
+    input_test_init(t);
+    bmf_draw2d_view view = { 200, 100, 2.0f };   // 100 x 50 logical pixels
+    bmf_input_set_view(view);
+    bmf_input in;
+    const u8 moved = BMF_POINTER_FLAG_MOVED, hover = BMF_POINTER_FLAG_HOVER;
+
+    bmf_input_sample_tick(&in);
+    bmf_check_eq_i64(t, in.pointer[0].flags, 0, __FILE__, __LINE__, "no mouse: no flags");
+    input_test_mouse_move(40.0f, 20.0f);
+    bmf_input_sample_tick(&in);
+    bmf_check_eq_i64(t, in.pointer[0].flags, moved | hover, __FILE__, __LINE__, "first move: moved and hovering");
+    bmf_input_sample_tick(&in);
+    bmf_check_eq_i64(t, in.pointer[0].flags, hover, __FILE__, __LINE__, "still: hovering, not moved");
+    input_test_mouse_move(40.0f, 20.0f);
+    bmf_input_sample_tick(&in);
+    bmf_check_eq_i64(t, in.pointer[0].flags, hover, __FILE__, __LINE__, "a move to the same place is no move");
+    input_test_mouse_move(60.0f, 20.0f);
+    input_test_mouse_move(40.0f, 20.0f);
+    bmf_input_sample_tick(&in);
+    bmf_check_eq_i64(t, in.pointer[0].flags, hover, __FILE__, __LINE__, "out and back within one tick: compared per tick");
+    input_test_mouse_move(42.0f, 20.0f);
+    bmf_input_sample_tick(&in);
+    bmf_check_eq_i64(t, in.pointer[0].flags, moved | hover, __FILE__, __LINE__, "moved");
+
+    // Leaving: id 1 and the last position stay, HOVER goes; the next move brings it back.
+    bmf_event leave;
+    bmf_memset(&leave, 0, sizeof leave);
+    leave.type = BMF_EVENT_MOUSE_LEAVE;
+    bmf_input_event(&leave);
+    bmf_input_sample_tick(&in);
+    bmf_check(t, in.pointer[0].id == 1 && in.pointer[0].screen.x == 21.0f && in.pointer[0].flags == 0, __FILE__, __LINE__, "left: id and position kept, no flags");
+    input_test_mouse_move(42.0f, 20.0f);
+    bmf_input_sample_tick(&in);
+    bmf_check_eq_i64(t, in.pointer[0].flags, hover, __FILE__, __LINE__, "back at the same place: hovering, not moved");
+
+    // A held button drags the mouse outside the view (captured): moves go on, HOVER does not.
+    input_test_mouse_button(BMF_MOUSE_BUTTON_LEFT, 1);
+    input_test_mouse_move(260.0f, 20.0f);
+    bmf_input_sample_tick(&in);
+    bmf_check(t, in.pointer[0].down && in.pointer[0].flags == moved, __FILE__, __LINE__, "dragged outside: moved, not hovering");
+    input_test_mouse_move(20.0f, 20.0f);
+    bmf_input_sample_tick(&in);
+    bmf_check_eq_i64(t, in.pointer[0].flags, moved | hover, __FILE__, __LINE__, "dragged back inside");
+    input_test_mouse_button(BMF_MOUSE_BUTTON_LEFT, 0);
+    bmf_input_sample_tick(&in);
+
+    // Touch (slot 0: the mouse button is up): MOVED on the contact's first tick and on moves, never HOVER.
+    input_test_touch(BMF_EVENT_POINTER_DOWN, 3, 100.0f, 50.0f);
+    bmf_input_sample_tick(&in);
+    bmf_check(t, in.pointer[0].id == 2 && in.pointer[0].flags == moved, __FILE__, __LINE__, "new touch: moved, never hover");
+    bmf_input_sample_tick(&in);
+    bmf_check_eq_i64(t, in.pointer[0].flags, 0, __FILE__, __LINE__, "touch held still");
+    input_test_touch(BMF_EVENT_POINTER_MOVE, 3, 110.0f, 50.0f);
+    bmf_input_sample_tick(&in);
+    bmf_check_eq_i64(t, in.pointer[0].flags, moved, __FILE__, __LINE__, "touch moved");
+    input_test_touch(BMF_EVENT_POINTER_UP, 3, 0.0f, 0.0f);
+    bmf_input_sample_tick(&in);
+    bmf_input_sample_tick(&in);
+    bmf_check(t, in.pointer[0].id == 0 && in.pointer[0].flags == 0, __FILE__, __LINE__, "empty slot: no flags");
+
+    // An injected (protocol, touch-like) pointer in slot 0 never hovers; the mouse taking slot 0
+    // back is a new id there: moved.
+    bmf_input_inject_pointer(0, BMF_INPUT_POINTER_DOWN, bmf_v2_make(10.0f, 10.0f), 0);
+    bmf_input_sample_tick(&in);
+    bmf_check(t, in.pointer[0].id >= 2 && in.pointer[0].flags == moved, __FILE__, __LINE__, "injected contact: moved, no hover");
+    bmf_input_inject_pointer(0, BMF_INPUT_POINTER_UP, bmf_v2_make(10.0f, 10.0f), 0);
+    bmf_input_sample_tick(&in);
+    bmf_input_sample_tick(&in);
+    input_test_mouse_move(42.0f, 20.0f);
+    bmf_input_sample_tick(&in);
+    bmf_check(t, in.pointer[0].id == 1 && in.pointer[0].flags == (moved | hover), __FILE__, __LINE__, "the mouse back in slot 0");
+
+    // Resizing the view alone moves nothing (screen is unchanged; world may change).
+    bmf_draw2d_view wide = { 400, 100, 2.0f };
+    bmf_input_set_view(wide);
+    bmf_input_sample_tick(&in);
+    bmf_check_eq_i64(t, in.pointer[0].flags, hover, __FILE__, __LINE__, "resize: not moved");
+    bmf_input_set_view(view);
+}
+
 static void test_input_injection(bmf_test* t) {
     input_test_init(t);
     bmf_draw2d_view view = { 640, 360, 1.0f };
@@ -834,4 +990,201 @@ static void test_input_touch_ownership(bmf_test* t) {
     in.pointer[2].world = button;
     bmf_check(t, !bmf_touch_claim(&owners, &in, BUTTON, button, button_radius) && owners.control[2] == 0, __FILE__, __LINE__,
               "sliding onto a button does not press it");
+}
+
+// ---------------------------------------------------------------- the second per-tick record (task B-21a)
+static void input_test_simple(bmf_event_type type) {
+    bmf_event event;
+    bmf_memset(&event, 0, sizeof event);
+    event.type = type;
+    bmf_input_event(&event);
+}
+
+static void input_test_motion(f32 x, f32 y) {
+    bmf_event event;
+    bmf_memset(&event, 0, sizeof event);
+    event.type = BMF_EVENT_MOUSE_DELTA;
+    event.delta.x = x;
+    event.delta.y = y;
+    bmf_input_event(&event);
+}
+
+// One tick of both records.
+static void input_test_sample(bmf_input* in, bmf_input_aux* aux) {
+    bmf_input_sample_tick(in);
+    bmf_input_sample_aux(aux);
+}
+
+// input.aux: motion (summed per tick in 1/256 counts, rounded per event, taken by one tick, none
+// while unfocused, dropped at focus loss), the focus and capture flags and the capture request,
+// pointer 0 held still while captured, a re-init clears it.
+static void test_input_aux(bmf_test* t) {
+    input_test_init(t);
+    bmf_input_set_view((bmf_draw2d_view){ 200, 100, 1.0f });
+    bmf_input in;
+    bmf_input_aux aux;
+    input_test_sample(&in, &aux);
+    bmf_check(t, aux.mouse_dx == 0 && aux.mouse_dy == 0 && aux.pressed_binding == 0 && aux.flags == 0 && aux.reserved0 == 0 && aux.reserved1 == 0,
+              __FILE__, __LINE__, "all zero by default: focused, not captured, no motion, nothing pressed");
+
+    // Motion: events of one frame summed; the first tick takes them, the next has none.
+    input_test_motion(3.0f, -2.0f);
+    input_test_motion(1.5f, 0.25f);
+    input_test_sample(&in, &aux);
+    bmf_check(t, aux.mouse_dx == 1152 && aux.mouse_dy == -448, __FILE__, __LINE__, "4.5, -1.75 counts = 1152, -448 / 256");
+    input_test_sample(&in, &aux);
+    bmf_check(t, aux.mouse_dx == 0 && aux.mouse_dy == 0, __FILE__, __LINE__, "the next tick of the frame: no motion");
+    input_test_motion(0.001f, -0.003f);   // 0.256 and -0.768 / 256: rounded per event
+    input_test_motion(0.001f, 0.0f);
+    input_test_sample(&in, &aux);
+    bmf_check(t, aux.mouse_dx == 0 && aux.mouse_dy == -1, __FILE__, __LINE__, "rounded per event to 1/256");
+    f32 zero = 0.0f;
+    input_test_motion(1.0e9f, 5.0f);          // absurd: dropped
+    input_test_motion(zero / zero, 1.0f);     // not finite: dropped
+    input_test_sample(&in, &aux);
+    bmf_check(t, aux.mouse_dx == 0 && aux.mouse_dy == 0, __FILE__, __LINE__, "non-finite and absurd motion dropped");
+
+    // Capture: a request is answered by MOUSE_CAPTURED; while captured the cursor is held.
+    input_test_mouse_move(50.0f, 40.0f);
+    bmf_check(t, bmf_input_capture_request(1) && !bmf_input_capture_request(1), __FILE__, __LINE__, "a request changes once");
+    bmf_check(t, bmf_input_capture_requested(), __FILE__, __LINE__, "requested");
+    input_test_sample(&in, &aux);
+    bmf_check_eq_i64(t, aux.flags, 0, __FILE__, __LINE__, "requested is not captured");
+    input_test_simple(BMF_EVENT_MOUSE_CAPTURED);
+    input_test_mouse_move(90.0f, 10.0f);   // a held cursor reports no position
+    input_test_motion(7.0f, 0.0f);
+    input_test_sample(&in, &aux);
+    bmf_check(t, aux.flags == BMF_INPUT_AUX_CAPTURED && aux.mouse_dx == 7 * 256, __FILE__, __LINE__, "captured, motion goes on");
+    bmf_check(t, in.pointer[0].screen.x == 50.0f && in.pointer[0].screen.y == 40.0f, __FILE__, __LINE__, "pointer 0 kept still while captured");
+    input_test_mouse_button(BMF_MOUSE_BUTTON_LEFT, 1);
+    input_test_sample(&in, &aux);
+    bmf_check(t, in.pointer[0].pressed && aux.pressed_binding == BMF_MOUSE_LEFT, __FILE__, __LINE__, "buttons still press while captured");
+    input_test_mouse_button(BMF_MOUSE_BUTTON_LEFT, 0);
+
+    // Focus loss: the capture, the request and any motion not yet taken go; motion while unfocused is ignored.
+    input_test_motion(5.0f, 5.0f);
+    input_test_simple(BMF_EVENT_FOCUS_LOST);
+    input_test_motion(9.0f, 9.0f);
+    input_test_sample(&in, &aux);
+    bmf_check(t, aux.flags == BMF_INPUT_AUX_UNFOCUSED && aux.mouse_dx == 0 && aux.mouse_dy == 0, __FILE__, __LINE__, "unfocused: not captured, no motion");
+    bmf_check(t, !bmf_input_capture_requested(), __FILE__, __LINE__, "focus loss drops the request");
+    bmf_check(t, !bmf_input_capture_request(1) && !bmf_input_capture_requested(), __FILE__, __LINE__, "a request while unfocused is ignored");
+    input_test_simple(BMF_EVENT_MOUSE_CAPTURED);
+    input_test_sample(&in, &aux);
+    bmf_check_eq_i64(t, aux.flags, BMF_INPUT_AUX_UNFOCUSED, __FILE__, __LINE__, "a capture is not taken while unfocused");
+    input_test_simple(BMF_EVENT_FOCUS_GAINED);
+    input_test_motion(2.0f, 0.0f);
+    input_test_sample(&in, &aux);
+    bmf_check(t, aux.flags == 0 && aux.mouse_dx == 512, __FILE__, __LINE__, "focused again: motion, not captured");
+    input_test_mouse_move(90.0f, 10.0f);
+    input_test_sample(&in, &aux);
+    bmf_check(t, in.pointer[0].screen.x == 90.0f, __FILE__, __LINE__, "the cursor moves again");
+
+    // The platform ends a capture (Escape in a browser): the flag and the request go.
+    bmf_input_capture_request(1);
+    input_test_simple(BMF_EVENT_MOUSE_CAPTURED);
+    input_test_sample(&in, &aux);
+    bmf_check_eq_i64(t, aux.flags, BMF_INPUT_AUX_CAPTURED, __FILE__, __LINE__, "captured again");
+    input_test_simple(BMF_EVENT_MOUSE_RELEASED);
+    input_test_sample(&in, &aux);
+    bmf_check(t, aux.flags == 0 && !bmf_input_capture_requested(), __FILE__, __LINE__, "released: flag and request gone");
+    b32 asked = bmf_input_capture_request(1);
+    b32 withdrawn = bmf_input_capture_request(0);
+    bmf_check(t, asked && withdrawn && !bmf_input_capture_requested(), __FILE__, __LINE__, "a request withdrawn");
+    bmf_check_eq_i64(t, bmf_input_aux_flags(), 0, __FILE__, __LINE__, "flags as the next tick sees them");
+
+    // A re-init (hot reload with a new table) starts from the defaults.
+    input_test_simple(BMF_EVENT_FOCUS_LOST);
+    input_test_motion(1.0f, 1.0f);
+    input_test_init(t);
+    input_test_sample(&in, &aux);
+    bmf_check(t, aux.flags == 0 && aux.mouse_dx == 0, __FILE__, __LINE__, "init: focused, no motion");
+}
+
+// input.pressed_binding: every source that goes down is queued in order, one per tick: keys
+// (auto-repeat and a second down of a held key ignored), mouse buttons, wheel notches, pad
+// buttons and triggers; the queue's overflow drops the newest; injected actions are not sources.
+static void test_input_pressed_binding(bmf_test* t) {
+    input_test_init(t);
+    bmf_input in;
+    bmf_input_aux aux;
+    input_test_key(BMF_KEY_Q, 1);
+    bmf_event repeat;
+    bmf_memset(&repeat, 0, sizeof repeat);
+    repeat.type = BMF_EVENT_KEY_DOWN;
+    repeat.key.key = BMF_KEY_Q;
+    repeat.key.repeat = 1;
+    bmf_input_event(&repeat);
+    input_test_key(BMF_KEY_Q, 1);   // a second down of a held key (no repeat flag): not a press
+    input_test_key(BMF_KEY_LEFT_SHIFT, 1);
+    input_test_mouse_button(BMF_MOUSE_BUTTON_X2, 1);
+    bmf_event wheel;
+    bmf_memset(&wheel, 0, sizeof wheel);
+    wheel.type = BMF_EVENT_MOUSE_WHEEL;
+    wheel.delta.y = -2.0f;
+    bmf_input_event(&wheel);
+    bmf_gamepad pads[2];
+    bmf_memset(pads, 0, sizeof pads);
+    pads[1].connected = 1;
+    pads[1].buttons = BMF_GAMEPAD_Y;
+    pads[1].right_trigger = 0.9f;
+    bmf_input_set_gamepads(pads, 2);
+    bmf_input_set_gamepads(pads, 2);   // still held: nothing new
+    bmf_input_inject_button(0, 1);     // an injected action is no source
+    static const u16 expected[] = { BMF_KEY_Q, BMF_KEY_LEFT_SHIFT, BMF_MOUSE_X2, BMF_MOUSE_WHEEL_DOWN, BMF_MOUSE_WHEEL_DOWN, BMF_PAD_Y, BMF_PAD_RIGHT_TRIGGER, 0 };
+    char seen[160];
+    i32 used = 0;
+    b32 same = 1;
+    for (i32 i = 0; i < (i32)(sizeof expected / sizeof expected[0]); i++) {
+        input_test_sample(&in, &aux);
+        used += bmf_fmt_buf(seen + used, (i32)sizeof seen - used, "%x ", (u32)aux.pressed_binding);
+        same &= aux.pressed_binding == expected[i];
+    }
+    bmf_check(t, same, __FILE__, __LINE__, seen);
+    bmf_input_inject_button(0, 0);
+
+    // Released and pressed again: queued again.
+    input_test_key(BMF_KEY_Q, 0);
+    input_test_key(BMF_KEY_Q, 1);
+    input_test_sample(&in, &aux);
+    bmf_check_eq_i64(t, aux.pressed_binding, BMF_KEY_Q, __FILE__, __LINE__, "pressed again");
+    input_test_key(BMF_KEY_Q, 0);
+    input_test_key(BMF_KEY_LEFT_SHIFT, 0);
+    // Overflow: 16 wait, the rest are dropped and counted.
+    i32 dropped_before = bmf_input_bindings_dropped();
+    for (i32 k = 0; k < BMF_INPUT_BINDING_QUEUE + 3; k++) {
+        input_test_key((bmf_key)(BMF_KEY_A + k), 1);
+        input_test_key((bmf_key)(BMF_KEY_A + k), 0);
+    }
+    i32 taken = 0;
+    u16 last = 0;
+    for (i32 tick = 0; tick < 30; tick++) {
+        input_test_sample(&in, &aux);
+        if (aux.pressed_binding) { taken++; last = aux.pressed_binding; }
+    }
+    bmf_check(t, taken == BMF_INPUT_BINDING_QUEUE && last == BMF_KEY_A + BMF_INPUT_BINDING_QUEUE - 1, __FILE__, __LINE__, "16 in order");
+    bmf_check_eq_i64(t, bmf_input_bindings_dropped() - dropped_before, 3, __FILE__, __LINE__, "3 dropped");
+}
+
+// input.binding_names: display names of every kind of source; key names in any case.
+static void test_input_binding_names(bmf_test* t) {
+    struct { u16 binding; const char* name; } cases[] = {
+        { 0, "" }, { BMF_KEY_A, "A" }, { BMF_KEY_0, "0" }, { BMF_KEY_SPACE, "Space" }, { BMF_KEY_LEFT_SHIFT, "Left Shift" },
+        { BMF_KEY_KP_ENTER, "Num Enter" }, { BMF_KEY_SLASH, "/" }, { BMF_KEY_F24, "F24" }, { BMF_KEY_MENU, "Menu" },
+        { BMF_KEY_I | BMF_AXIS_UP, "I" }, { BMF_MOUSE_LEFT, "Left Mouse" }, { BMF_MOUSE_X2, "Mouse 5" }, { BMF_MOUSE_WHEEL_RIGHT, "Wheel Right" },
+        { BMF_PAD_A, "Pad A" }, { BMF_PAD_LEFT_TRIGGER, "Pad LT" }, { BMF_PAD_RIGHT_TRIGGER, "Pad RT" }, { BMF_KEYS_WASD, "WASD" },
+        { BMF_PAD_DPAD, "D-pad" }, { 0x0FFF, "?" }, { (u16)(BMF_PAD_DPAD + 1), "?" }, { 0x0109, "?" }, { 0x0210, "?" },
+    };
+    for (i32 i = 0; i < (i32)(sizeof cases / sizeof cases[0]); i++) {
+        char text[96];
+        bmf_fmt_buf(text, (i32)sizeof text, "0x%x -> \"%s\" (got \"%s\")", (u32)cases[i].binding, cases[i].name, bmf_binding_name(cases[i].binding));
+        bmf_check(t, bmf_cstr_eq(bmf_binding_name(cases[i].binding), cases[i].name), __FILE__, __LINE__, text);
+    }
+    i32 unnamed = 0;
+    for (i32 k = 1; k < BMF_KEY_COUNT; k++) if (!bmf_binding_name((u16)k) || !bmf_binding_name((u16)k)[0]) unnamed++;
+    bmf_check_eq_i64(t, unnamed, 0, __FILE__, __LINE__, "every key has a display name");
+    bmf_check(t, bmf_key_from_name(bmf_str_from_cstr("F")) == BMF_KEY_F && bmf_key_from_name(bmf_str_from_cstr("Left_Shift")) == BMF_KEY_LEFT_SHIFT &&
+                 bmf_key_from_name(bmf_str_from_cstr("SPACE")) == BMF_KEY_SPACE && bmf_key_from_name(bmf_str_from_cstr("space")) == BMF_KEY_SPACE &&
+                 bmf_key_from_name(bmf_str_from_cstr("spac")) == BMF_KEY_NONE && bmf_key_from_name(bmf_str_from_cstr("spacex")) == BMF_KEY_NONE,
+              __FILE__, __LINE__, "key names in any case, whole names only");
 }

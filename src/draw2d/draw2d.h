@@ -27,6 +27,15 @@
 // Each distinct rectangle of the frame has an index (1..255, 0 = none) in the sort key; a run of
 // one index draws with that rectangle as the GPU scissor. Reset every begin_frame.
 //
+// Render targets (bmf_draw_target, task B-01): a range of layers routed to a target has the
+// target as its view (cameras and clips are placed for the target's size). The frame's instances
+// are sorted once (layer is the key's top field, so each target's layers are one contiguous range);
+// bmf_draw2d_flush_targets draws each target's range in a pass of its own (RGBA8, uniform block
+// BMF_DRAW2D_MAX_FLUSHES_PER_FRAME + target), then bmf_draw2d_flush draws the other layers into
+// the view's pass. A target's GPU texture (SAMPLED | RENDER_TARGET) is kept across frames while
+// its pixel size stays; a new size makes a new one and destroys the old one at the next
+// begin_frame. Reset every begin_frame.
+//
 // Thread rule for every function: main thread only. Not allowed in tick (rendering is
 // presentation, SPEC §8.3).
 #ifndef BMF_DRAW2D_H
@@ -45,6 +54,11 @@
 //   TRIANGLE position = vertex a, extra.xy = vertex b, extra.zw = vertex c
 //   SPRITE   as RECT, plus extra = uv rect (u0, v0, u1, v1) into the instance's texture
 //   GLYPH    as CAPSULE (stroke-font segments, task 1A-21)
+//   ELLIPSE  as RECT (size = full axes, rotation), stroke (0 = filled, else ring width inside)
+//            (task B-04)
+//   ARC      position = center, size = the full circle's box (2 (radius + half width)), rotation =
+//            -(middle angle) - pi/2 in pixel space (the arc is symmetric about local +y), extra =
+//            (radius, half width, sin, cos of half the sweep) (task B-04)
 //   MSDF     a font glyph (task 2-21): as SPRITE (extra = uv rect of the glyph's texel centers in
 //            its atlas page, the instance's texture), no padding (the quad holds the glyph and its
 //            distance margin), corner field = the distance range in target pixels (coverage =
@@ -57,7 +71,9 @@ typedef enum bmf_draw_kind {
     BMF_DRAW_KIND_SPRITE = 4,
     BMF_DRAW_KIND_GLYPH = 5,
     BMF_DRAW_KIND_MSDF = 6,
-    BMF_DRAW_KIND_COUNT = 7,
+    BMF_DRAW_KIND_ELLIPSE = 7,
+    BMF_DRAW_KIND_ARC = 8,
+    BMF_DRAW_KIND_COUNT = 9,
 } bmf_draw_kind;
 
 // One instance, 48 bytes, the per-instance vertex stream of shaders/draw2d.bsl (attr locations in brackets).
@@ -97,6 +113,8 @@ enum {
     BMF_DRAW2D_MAX_FLUSHES_PER_FRAME = 4,       // one uniform block (256 bytes) each
     BMF_DRAW2D_MAX_LAYERS = 256,
     BMF_DRAW2D_MAX_CLIPS = 256,                 // clip indices per frame, 0 = none (the key's 8-bit field)
+    // Uniform blocks (256 bytes each): the flushes', then one per render target (task B-01).
+    BMF_DRAW2D_UNIFORM_BLOCKS = BMF_DRAW2D_MAX_FLUSHES_PER_FRAME + BMF_DRAW_MAX_TARGETS,
 };
 
 typedef struct bmf_draw2d_desc {
@@ -137,7 +155,23 @@ bmf_camera bmf_draw2d_layer_camera(i32 layer);
 // normally has the view's size. Then the instance list is empty again. Inside a GPU pass;
 // at most BMF_DRAW2D_MAX_FLUSHES_PER_FRAME flushes per frame. Temporaries come from the frame
 // arena and are popped again. O(n) (radix sort: at most 8 passes, constant key bytes skipped).
+// When the frame set render targets, bmf_draw2d_flush_targets must have run first; this flush
+// then draws the already sorted and uploaded instances of the other layers (no second sort).
 void bmf_draw2d_flush(i32 target_width, i32 target_height, bmf_gpu_format color_format);
+
+// Draws the render targets set this frame (bmf_draw_target, task B-01): sorts, gathers and
+// uploads every instance submitted so far (as a flush does), then per target in id order one GPU
+// pass "draw2d.target" that clears its texture and draws its layers' runs (an empty range still
+// clears). Inside a GPU frame, outside a pass, before the frame's first flush; nothing (one
+// branch) when the frame set no target. O(n) plus O(targets log n).
+void bmf_draw2d_flush_targets(void);
+
+// Render targets as sprites (task B-01; bmf_draw_sprite and bmf_sprite_size call these for ids
+// BMF_DRAW_TARGET_ID_BASE .. + BMF_DRAW_MAX_TARGETS - 1). Draw: the target's whole picture as
+// a SPRITE (uv 0..1); asserts unless the target was set this frame and `layer` is not routed to a
+// target. Size: the target's logical size this frame, (0, 0) when not set. O(1).
+void bmf_draw2d_target_sprite(i32 layer, u32 target, bmf_v2 center, bmf_v2 size, f32 rotation, bmf_color tint);
+bmf_v2 bmf_draw2d_target_size(u32 target);
 
 typedef struct bmf_draw2d_stats {
     // Last flush:

@@ -613,6 +613,47 @@ i32 bmf_fmt_va(char* buf, i32 capacity, const char* fmt, __builtin_va_list args)
             }
             break;
         }
+        case 'a': {
+            // Hex float (task 3-91), C's %a with lowercase digits and no precision: an f32 (the
+            // f64 argument rounded to f32, as %f) or, with 'l', an f64. The f32 is widened to f64
+            // first (exact: FTZ/DAZ are off, SPEC §6), so both print glibc's printf("%a", (double)x):
+            // "0x1.99999ap-4", "0x1p-149" for the smallest f32 subnormal; f64 subnormals keep the
+            // leading 0 and exponent -1022 ("0x0.0000000000001p-1022"); zeros "0x0p+0" / "-0x0p+0";
+            // NaN "nan", infinities "inf" / "-inf" (as %f). The '0' flag pads after the "0x".
+            BMF_ASSERT(precision < 0);                   // always exact: no rounding to N digits
+            f64 v = __builtin_va_arg(args, f64);
+            if (!wide) v = (f64)(f32)v;
+            u64 bits = bmf_f64_bits(v);
+            u64 fraction = bits & 0x000FFFFFFFFFFFFFull;
+            i32 field = (i32)((bits >> 52) & 0x7FFu);
+            if (bits >> 63 && !(field == 0x7FF && fraction)) sign = '-';
+            if (field == 0x7FF) {
+                const char* s = fraction ? "nan" : "inf";
+                while (*s) body[n++] = *s++;
+                str_put_field(&o, sign, body, n, width, left, 0);
+                continue;
+            }
+            i32 exponent = field ? field - 1023 : (fraction ? -1022 : 0);
+            body[n++] = field ? '1' : '0';
+            i32 digits = 13;                             // 52 fraction bits, 4 per hex digit
+            while (digits > 0 && ((fraction >> (52 - 4 * digits)) & 0xFu) == 0) digits--;   // no trailing zeros
+            if (digits > 0) {
+                body[n++] = '.';
+                for (i32 i = 0; i < digits; i++) body[n++] = "0123456789abcdef"[(fraction >> (48 - 4 * i)) & 0xFu];
+            }
+            body[n++] = 'p';
+            body[n++] = exponent < 0 ? '-' : '+';
+            n += str_u64_digits((u64)(exponent < 0 ? -exponent : exponent), body + n, 10);
+            i32 total = n + 2 + (sign ? 1 : 0);
+            i32 pad = width > total ? width - total : 0;
+            if (!left && !zero) for (i32 i = 0; i < pad; i++) str_put_byte(&o, ' ');
+            if (sign) str_put_byte(&o, sign);
+            str_put_bytes(&o, "0x", 2);
+            if (!left && zero) for (i32 i = 0; i < pad; i++) str_put_byte(&o, '0');
+            str_put_bytes(&o, body, n);
+            if (left) for (i32 i = 0; i < pad; i++) str_put_byte(&o, ' ');
+            continue;
+        }
         case 'c':
             body[n++] = (char)__builtin_va_arg(args, i32);
             zero = 0;

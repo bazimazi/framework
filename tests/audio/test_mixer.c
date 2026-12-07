@@ -463,3 +463,54 @@ static void test_mixer_cost(bmf_test* t) {
     bmf_fmt_buf(note, (i32)sizeof note, "64 voices, 1 s of audio in 10 ms calls: %.3f ms (%.1f us per call)", (f64)elapsed / 1e6, (f64)elapsed / 1e3 / 100.0);
     bmf_test_note(t, note);
 }
+
+// ---------------------------------------------------------------- delay (task B-05)
+// A play with delay_frames is silent for exactly that many frames and then equals the same play
+// without a delay shifted by them, bit for bit, whatever the render call sizes (1, 100, 300 frames:
+// the delay crosses mixer blocks); a stop before it starts frees the voice at once; delays of 0
+// and of a whole number of blocks.
+static void test_mixer_delay(bmf_test* t) {
+    mixer_test_sounds();
+    static const i32 delays[4] = { 0, 1000, 256, 40000 };
+    static const i32 chunks[3] = { 1, 100, 300 };
+    enum { FRAMES = 48000 };   // the test output buffers
+    for (i32 k = 0; k < 4; k++) {
+        i32 delay = delays[k];
+        bmf_mixer_init(&mixer_test_a);
+        bmf_mixer_play_desc plain = mixer_test_desc(mixer_test_sine1k, 24000, 1, 24000, 0.8f, -0.3f, 0);
+        bmf_mixer_play(&mixer_test_a, &plain);
+        bmf_mixer_render(&mixer_test_a, mixer_test_out_a, FRAMES);
+        for (i32 c = 0; c < 3; c++) {
+            bmf_mixer_init(&mixer_test_b);
+            bmf_mixer_play_desc delayed = plain;
+            delayed.delay_frames = delay;
+            u32 handle = bmf_mixer_play(&mixer_test_b, &delayed);
+            for (i32 done = 0; done < FRAMES; done += chunks[c]) {
+                i32 n = FRAMES - done < chunks[c] ? FRAMES - done : chunks[c];
+                bmf_mixer_render(&mixer_test_b, mixer_test_out_b + 2 * done, n);
+                if (done == 0 && delay > 0)
+                    bmf_check(t, mixer_test_b.stats.voices_playing == 1 && mixer_test_voice(&mixer_test_b, handle) != 0, __FILE__, __LINE__,
+                              "a delayed voice holds its slot");
+            }
+            i32 silent = 1, shifted = 1;
+            for (i32 i = 0; i < 2 * delay && i < 2 * FRAMES; i++) if (mixer_test_out_b[i] != 0.0f) silent = 0;
+            for (i32 i = 2 * delay; i < 2 * FRAMES; i++)
+                if (bmf_f32_bits(mixer_test_out_b[i]) != bmf_f32_bits(mixer_test_out_a[i - 2 * delay])) shifted = 0;
+            char what[120];
+            bmf_fmt_buf(what, (i32)sizeof what, "delay %i, calls of %i frames: silent first, then the plain play shifted, bit for bit", delay, chunks[c]);
+            bmf_check(t, silent && shifted, __FILE__, __LINE__, what);
+        }
+    }
+    // Stopped while waiting: gone at the next render, nothing ever sounds.
+    bmf_mixer_init(&mixer_test_b);
+    bmf_mixer_play_desc delayed = mixer_test_desc(mixer_test_dc, 4800, 1, 48000, 1.0f, 0.0f, 0);
+    delayed.delay_frames = 2000;
+    u32 handle = bmf_mixer_play(&mixer_test_b, &delayed);
+    bmf_mixer_render(&mixer_test_b, mixer_test_out_b, 500);
+    bmf_mixer_stop(&mixer_test_b, handle);
+    bmf_mixer_render(&mixer_test_b, mixer_test_out_b + 1000, 4000);
+    f32 peak = 0.0f;
+    for (i32 i = 0; i < 2 * 4500; i++) if (bmf_fabsf(mixer_test_out_b[i]) > peak) peak = bmf_fabsf(mixer_test_out_b[i]);
+    bmf_check(t, peak == 0.0f && mixer_test_b.stats.voices_playing == 0 && mixer_test_b.stats.voices_fading == 0, __FILE__, __LINE__,
+              "stopped before its start: freed, silent");
+}

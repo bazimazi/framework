@@ -132,7 +132,11 @@ static struct {
     b32 minimized;
     u64 keys_down[2];                  // bit per bmf_key
     u32 mouse_buttons_down;            // bit per bmf_mouse_button
+    b32 mouse_tracked;                 // TrackMouseEvent(TME_LEAVE) armed until WM_MOUSELEAVE (task B-07)
     i32 raw_dx, raw_dy;                // raw mouse motion summed during one poll
+    b32 captured;                      // the cursor is clipped to the client area's middle and hidden (task B-21a)
+    POINT capture_restore;             // where the cursor was when the capture began (screen pixels)
+    b32 cursor_hidden;                 // bmf_platform_mouse_show_cursor(0)
     struct { u32 id; b32 active; bmf_pointer_kind kind; } pointers[BMF_POINTER_MAX];
     bmf_win32_utf16_decoder text;
     HMODULE xinput;
@@ -265,6 +269,40 @@ static b32 win32_pointer_message(HWND hwnd, u32 message, WPARAM wparam) {
     return 1;
 }
 
+// ---------------------------------------------------------------- mouse capture (task B-21a)
+// The capture holds the hidden cursor on one pixel in the middle of the client area (ClipCursor):
+// raw input (WM_INPUT) keeps the motion coming, the cursor cannot leave or click another window,
+// and WM_MOUSEMOVE has nothing to report. Applied again when the window moves or resizes.
+static void win32_capture_clip(HWND hwnd) {
+    RECT client;
+    GetClientRect(hwnd, &client);
+    POINT middle = { (client.right - client.left) / 2, (client.bottom - client.top) / 2 };
+    ClientToScreen(hwnd, &middle);
+    RECT clip = { middle.x, middle.y, middle.x + 1, middle.y + 1 };
+    ClipCursor(&clip);
+}
+
+// The cursor shape while it is over the client area: none during a capture or after
+// bmf_platform_mouse_show_cursor(0), else the arrow. Called from WM_SETCURSOR and after a change
+// (Windows asks again only at the next mouse move).
+static void win32_cursor_update(HWND hwnd) {
+    POINT at;
+    RECT client;
+    if (!GetCursorPos(&at) || !ScreenToClient(hwnd, &at) || !GetClientRect(hwnd, &client)) return;
+    if (at.x < client.left || at.y < client.top || at.x >= client.right || at.y >= client.bottom) return;
+    SetCursor(win32_window.captured || win32_window.cursor_hidden ? 0 : LoadCursorW(0, WIN32_IDC_ARROW));
+}
+
+// Ends a capture: the clip goes and the cursor reappears. `restore` puts it back where the
+// capture found it (a release on request; not at a focus loss, when the player is elsewhere).
+static void win32_capture_end(HWND hwnd, b32 restore) {
+    if (!win32_window.captured) return;
+    win32_window.captured = 0;
+    ClipCursor(0);
+    if (restore) SetCursorPos(win32_window.capture_restore.x, win32_window.capture_restore.y);
+    win32_cursor_update(hwnd);
+}
+
 static LRESULT win32_window_proc(HWND hwnd, u32 message, WPARAM wparam, LPARAM lparam) {
     switch (message) {
     case WIN32_WM_KEYDOWN: case WIN32_WM_SYSKEYDOWN: case WIN32_WM_KEYUP: case WIN32_WM_SYSKEYUP: {
@@ -316,8 +354,18 @@ static LRESULT win32_window_proc(HWND hwnd, u32 message, WPARAM wparam, LPARAM l
         event.position.x = (f32)(i16)(lparam & 0xFFFF);
         event.position.y = (f32)(i16)((lparam >> 16) & 0xFFFF);
         platform_event_push(&event);
+        if (!win32_window.mouse_tracked) {
+            // One WM_MOUSELEAVE when the mouse leaves the client area (after the capture of a
+            // held button ends); armed again by the next move.
+            TRACKMOUSEEVENT track = { (u32)sizeof(TRACKMOUSEEVENT), WIN32_TME_LEAVE, hwnd, 0 };
+            win32_window.mouse_tracked = TrackMouseEvent(&track) != 0;
+        }
         return 0;
     }
+    case WIN32_WM_MOUSELEAVE:
+        win32_window.mouse_tracked = 0;
+        win32_push_simple(BMF_EVENT_MOUSE_LEAVE);
+        return 0;
     case WIN32_WM_LBUTTONDOWN: win32_mouse_button(hwnd, BMF_MOUSE_BUTTON_LEFT, 1); return 0;
     case WIN32_WM_LBUTTONUP:   win32_mouse_button(hwnd, BMF_MOUSE_BUTTON_LEFT, 0); return 0;
     case WIN32_WM_RBUTTONDOWN: win32_mouse_button(hwnd, BMF_MOUSE_BUTTON_RIGHT, 1); return 0;
@@ -355,9 +403,19 @@ static LRESULT win32_window_proc(HWND hwnd, u32 message, WPARAM wparam, LPARAM l
 
     case WIN32_WM_SETFOCUS: win32_push_simple(BMF_EVENT_FOCUS_GAINED); return 0;
     case WIN32_WM_KILLFOCUS:
+        win32_capture_end(hwnd, 0);   // the capture ends with the focus (FOCUS_LOST says so)
         win32_release_all(hwnd);
         win32_push_simple(BMF_EVENT_FOCUS_LOST);
         return 0;
+    case WIN32_WM_SETCURSOR:
+        if ((lparam & 0xFFFF) == WIN32_HTCLIENT && (win32_window.captured || win32_window.cursor_hidden)) {
+            SetCursor(0);
+            return 1;
+        }
+        break;
+    case WIN32_WM_MOVE:
+        if (win32_window.captured) win32_capture_clip(hwnd);
+        break;
     case WIN32_WM_SIZE: {
         if (wparam == WIN32_SIZE_MINIMIZED) {
             if (!win32_window.minimized) { win32_window.minimized = 1; win32_push_simple(BMF_EVENT_SUSPENDED); }
@@ -365,6 +423,7 @@ static LRESULT win32_window_proc(HWND hwnd, u32 message, WPARAM wparam, LPARAM l
         }
         if (win32_window.minimized) { win32_window.minimized = 0; win32_push_simple(BMF_EVENT_RESUMED); }
         i32 width = (i32)(lparam & 0xFFFF), height = (i32)((lparam >> 16) & 0xFFFF);
+        if (win32_window.captured) win32_capture_clip(hwnd);   // the middle moved
         if (width != win32_window.size.width || height != win32_window.size.height) {
             win32_window.size.width = width;
             win32_window.size.height = height;
@@ -421,6 +480,7 @@ b32 bmf_platform_window_open(const bmf_window_desc* desc) {
     win32_window.size.height = 0;
     win32_window.minimized = 0;
     win32_window.fullscreen = 0;
+    win32_window.mouse_tracked = 0;
     HWND hwnd = CreateWindowExW(ex_style, WIN32_WINDOW_CLASS, title, style, WIN32_CW_USEDEFAULT, WIN32_CW_USEDEFAULT,
                                 WIN32_CW_USEDEFAULT, WIN32_CW_USEDEFAULT, 0, 0, instance, 0);
     if (!hwnd) {
@@ -455,6 +515,7 @@ b32 bmf_platform_window_open(const bmf_window_desc* desc) {
 
 void bmf_platform_window_close(void) {
     if (!win32_window.hwnd) return;
+    if (win32_window.captured) { win32_window.captured = 0; ClipCursor(0); }
     DestroyWindow(win32_window.hwnd);
     win32_window.hwnd = 0;
     win32_window.size.width = 0;
@@ -572,6 +633,32 @@ b32 bmf_platform_gamepad_get(i32 index, bmf_gamepad* out) {
     BMF_ASSERT(index >= 0 && index < BMF_GAMEPAD_MAX);
     *out = win32_window.gamepads[index];
     return out->connected;
+}
+
+void bmf_platform_mouse_capture(b32 capture) {
+    HWND hwnd = win32_window.hwnd;
+    if (!hwnd) return;
+    if (!capture) {
+        if (!win32_window.captured) return;
+        win32_capture_end(hwnd, 1);
+        win32_push_simple(BMF_EVENT_MOUSE_RELEASED);
+        return;
+    }
+    if (win32_window.captured) return;
+    if (GetFocus() != hwnd || win32_window.minimized) {   // another window has the keyboard: refused
+        win32_push_simple(BMF_EVENT_MOUSE_RELEASED);
+        return;
+    }
+    GetCursorPos(&win32_window.capture_restore);
+    win32_window.captured = 1;
+    win32_capture_clip(hwnd);
+    win32_cursor_update(hwnd);
+    win32_push_simple(BMF_EVENT_MOUSE_CAPTURED);
+}
+
+void bmf_platform_mouse_show_cursor(b32 show) {
+    win32_window.cursor_hidden = show == 0;
+    if (win32_window.hwnd) win32_cursor_update(win32_window.hwnd);
 }
 
 // bmf.h (task 1B-44): fullscreen is a web request; native windows are resized by the player.

@@ -3,11 +3,11 @@
 //
 // Canvas 2D maps onto draw2d like this:
 // - gradients: generated textures (ib_make_textures: the sky per biome, the fog band, lava, a
-//   vertical and a horizontal alpha ramp, a soft radial glow, a vignette) drawn as tinted sprites,
-//   or a few flat bands;
+//   vertical and a horizontal alpha ramp, a soft radial glow, a vignette; texgen gradients with
+//   the original's stops) drawn as tinted sprites, or a few flat bands;
 // - 'lighter' glows: the glow sprite and shapes under bmf_draw_set_blend(BMF_DRAW_BLEND_ADD);
 // - paths: triangle fans (convex shapes), triangle strips (ridges, ribbons), line capsules
-//   (strokes); ellipses as 24-gon fans;
+//   (strokes); ellipses and arcs as bmf_draw_ellipse, _ellipse_ring and bmf_draw_arc;
 // - clip(): rectangles are real clips (bmf_draw_set_clip, ib_clip): each zone to its rect, the
 //   crusher's stripes to the striking face, each platform's body, cap and overlay to its rect.
 //   Shapes clips stay approximations: the ball's band is pulled inside the ball, and platform
@@ -16,9 +16,9 @@
 //   layer either clips everything per object (zones, platforms: object order kept) or clips one
 //   detail drawn last (crusher stripes, on top of the hazards layer's other shapes); platform
 //   shadows and rails moved to their own layer under the platforms;
-// - the biome crossfade (an offscreen canvas in the original): the old background drawn under
-//   the new one, which fades in by its own alpha (layers of the new look blend one by one rather
-//   than as a whole picture);
+// - the biome crossfade (an offscreen canvas in the original): the new background is painted
+//   into a render target (bmf_draw_target, IB_TARGET_BG) and drawn over the old one as one
+//   picture whose alpha fades in;
 // - Math.random in the draw (laser flicker): a hash of the time.
 // Presentation state the original keeps per frame (particles, trail, wobble, flash, fade, the
 // background's crossfade and lift) is advanced in present (ib_fx.c); draw reads cx->present.
@@ -30,8 +30,10 @@ enum {
     IB_TEX_GLOW = BMF_TEX_GEN_ID_BASE, IB_TEX_VRAMP, IB_TEX_HRAMP, IB_TEX_VIGNETTE, IB_TEX_FOG, IB_TEX_LAVA,
     IB_TEX_SKY,   // + biome
 };
+enum { IB_TARGET_BG = BMF_DRAW_TARGET_ID_BASE };   // the crossfading background (render target, task B-01)
 enum {
     IB_LAYER_BG = 0,          // 8 per background: the faded-out one at 0..7, the shown one at 8..15
+    IB_LAYER_BG_MIX = 16,     // during a crossfade: the shown one (layers 8..15 in IB_TARGET_BG) over the other
     IB_LAYER_ZONES = 20, IB_LAYER_HAZARDS, IB_LAYER_PLATFORM_UNDER, IB_LAYER_PLATFORMS, IB_LAYER_PLATFORM_FX, IB_LAYER_ACTORS, IB_LAYER_SIGNS,
     IB_LAYER_UNDER_BALL, IB_LAYER_RINGS, IB_LAYER_BALL, IB_LAYER_BALL_TOP, IB_LAYER_PARTICLES, IB_LAYER_FLOATERS,
     IB_LAYER_WORLD_TEXT,
@@ -40,15 +42,7 @@ enum {
 };
 
 // ---------------------------------------------------------------- textures (init)
-static void ib_px(bmf_tex_image* im, i32 x, i32 y, u32 rgb, f32 a) {
-    u8* p = im->pixels + (y * im->width + x) * 4;
-    p[0] = (u8)((rgb >> 24) & 0xFFu);
-    p[1] = (u8)((rgb >> 16) & 0xFFu);
-    p[2] = (u8)((rgb >> 8) & 0xFFu);
-    p[3] = (u8)bmf_clamp_i32(bmf_f32_to_i32(bmf_floorf(ib_clamp(a, 0.0f, 1.0f) * 255.0f + 0.5f)), 0, 255);
-}
-
-// Piecewise-linear stops (t ascending) of color and alpha.
+// Piecewise-linear stops (t ascending) of color and alpha: ib_sky_at reads the sky texture's stops at a height.
 static void ib_stops(f32 t, const f32* at, const u32* colors, const f32* alphas, i32 n, u32* color, f32* alpha) {
     i32 k = 0;
     while (k < n - 2 && t > at[k + 1]) k++;
@@ -57,63 +51,45 @@ static void ib_stops(f32 t, const f32* at, const u32* colors, const f32* alphas,
     *alpha = alphas[k] + (alphas[k + 1] - alphas[k]) * u;
 }
 
-static void ib_vertical_texture(bmf_ctx* cx, u32 id, i32 height, const f32* at, const u32* colors, const f32* alphas, i32 n) {
+// A 4-pixel-wide column of `height` rows: row y has the stops' color at t = y / (height - 1)
+// (texgen samples row centers, so the gradient runs from row 0's center to the last row's).
+static void ib_vertical_texture(bmf_ctx* cx, u32 id, i32 height, const bmf_tex_gradient_stop* stops, i32 n) {
     bmf_tex_image im = bmf_tex_gen_image(cx->frame, 4, height, 0);
-    for (i32 y = 0; y < height; y++) {
-        u32 c;
-        f32 a;
-        ib_stops((f32)y / (f32)(height - 1), at, colors, alphas, n, &c, &a);
-        for (i32 x = 0; x < 4; x++) ib_px(&im, x, y, c, a);
-    }
+    bmf_tex_gradient_desc column = { .kind = BMF_TEX_GRADIENT_LINEAR, .from = { 0.0f, 0.5f }, .to = { 0.0f, (f32)height - 0.5f }, .stops = stops, .stop_count = n };
+    bmf_tex_gen_gradient(&im, &column);
     bmf_tex_gen_atlas_add(id, &im);
 }
 
+// The original's canvas gradients as texgen gradients with its stops (alpha 0.55 is byte 140,
+// 0.14 is 36, 0.4 is 102).
 static void ib_make_textures(bmf_ctx* cx) {
-    const u32 white = 0xFFFFFFFFu;
-    // Glow (draw.ts glowSprite): radial stops 1, 0.55 at 0.22, 0.14 at 0.55, 0 at 1.
+    // Glow (draw.ts glowSprite): radial, white at alpha 1, 0.55 at 0.22, 0.14 at 0.55, 0 at 1.
     bmf_tex_image glow = bmf_tex_gen_image(cx->frame, 128, 128, 0);
-    static const f32 glow_at[4] = { 0.0f, 0.22f, 0.55f, 1.0f };
-    static const f32 glow_a[4] = { 1.0f, 0.55f, 0.14f, 0.0f };
-    static const u32 glow_c[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
-    for (i32 y = 0; y < 128; y++)
-        for (i32 x = 0; x < 128; x++) {
-            f32 dx = ((f32)x + 0.5f - 64.0f) / 64.0f, dy = ((f32)y + 0.5f - 64.0f) / 64.0f;
-            u32 c;
-            f32 a;
-            ib_stops(bmf_fminf(1.0f, bmf_sqrtf(dx * dx + dy * dy)), glow_at, glow_c, glow_a, 4, &c, &a);
-            ib_px(&glow, x, y, c, a);
-        }
+    static const bmf_tex_gradient_stop glow_stops[4] = { { 0.0f, 0xFFFFFFFFu }, { 0.22f, 0xFFFFFF8Cu }, { 0.55f, 0xFFFFFF24u }, { 1.0f, 0xFFFFFF00u } };
+    bmf_tex_gradient_desc glow_gradient = { .kind = BMF_TEX_GRADIENT_RADIAL, .from = { 64.0f, 64.0f }, .to = { 128.0f, 64.0f }, .stops = glow_stops, .stop_count = 4 };
+    bmf_tex_gen_gradient(&glow, &glow_gradient);
     bmf_tex_gen_atlas_add(IB_TEX_GLOW, &glow);
-    static const f32 ramp_at[2] = { 0.0f, 1.0f };
-    static const u32 ramp_c[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
-    static const f32 vramp_a[2] = { 1.0f, 0.0f };
-    ib_vertical_texture(cx, IB_TEX_VRAMP, 64, ramp_at, ramp_c, vramp_a, 2);
+    static const bmf_tex_gradient_stop vramp_stops[2] = { { 0.0f, 0xFFFFFFFFu }, { 1.0f, 0xFFFFFF00u } };
+    ib_vertical_texture(cx, IB_TEX_VRAMP, 64, vramp_stops, 2);
     bmf_tex_image h = bmf_tex_gen_image(cx->frame, 64, 4, 0);
-    for (i32 x = 0; x < 64; x++) for (i32 y = 0; y < 4; y++) ib_px(&h, x, y, white, (f32)x / 63.0f);
+    bmf_tex_gradient_desc hramp = { .kind = BMF_TEX_GRADIENT_LINEAR, .from = { 0.5f, 0.0f }, .to = { 63.5f, 0.0f }, .from_color = 0xFFFFFF00u, .to_color = 0xFFFFFFFFu };
+    bmf_tex_gen_gradient(&h, &hramp);
     bmf_tex_gen_atlas_add(IB_TEX_HRAMP, &h);
     // Vignette: clear inside half the radius, dark at the edge (the original's 0.35 .. 0.72 of the
-    // window, here of an ellipse stretched over the view).
+    // window, here of an ellipse stretched over the view): alpha 0 at 0.35 / 0.72 of the radius.
     bmf_tex_image vig = bmf_tex_gen_image(cx->frame, 128, 128, 0);
-    for (i32 y = 0; y < 128; y++)
-        for (i32 x = 0; x < 128; x++) {
-            f32 dx = ((f32)x + 0.5f - 64.0f) / 64.0f, dy = ((f32)y + 0.5f - 64.0f) / 64.0f;
-            f32 d = bmf_sqrtf(dx * dx + dy * dy) * 0.72f;
-            ib_px(&vig, x, y, white, ib_clamp((d - 0.35f) / (0.72f - 0.35f), 0.0f, 1.0f));
-        }
+    static const bmf_tex_gradient_stop vig_stops[2] = { { 0.35f / 0.72f, 0xFFFFFF00u }, { 1.0f, 0xFFFFFFFFu } };
+    bmf_tex_gradient_desc vignette = { .kind = BMF_TEX_GRADIENT_RADIAL, .from = { 64.0f, 64.0f }, .to = { 128.0f, 64.0f }, .stops = vig_stops, .stop_count = 2 };
+    bmf_tex_gen_gradient(&vig, &vignette);
     bmf_tex_gen_atlas_add(IB_TEX_VIGNETTE, &vig);
-    static const f32 fog_at[3] = { 0.0f, 0.55f, 1.0f };
-    static const u32 fog_c[3] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
-    static const f32 fog_a[3] = { 0.0f, 1.0f, 0.4f };
-    ib_vertical_texture(cx, IB_TEX_FOG, 64, fog_at, fog_c, fog_a, 3);
-    static const f32 lava_at[3] = { 0.0f, 0.18f, 1.0f };
-    static const u32 lava_c[3] = { 0xFFD04AFFu, 0xFF6A2AFFu, 0x6A1408FFu };
-    static const f32 lava_a[3] = { 1.0f, 1.0f, 1.0f };
-    ib_vertical_texture(cx, IB_TEX_LAVA, 64, lava_at, lava_c, lava_a, 3);
+    static const bmf_tex_gradient_stop fog_stops[3] = { { 0.0f, 0xFFFFFF00u }, { 0.55f, 0xFFFFFFFFu }, { 1.0f, 0xFFFFFF66u } };
+    ib_vertical_texture(cx, IB_TEX_FOG, 64, fog_stops, 3);
+    static const bmf_tex_gradient_stop lava_stops[3] = { { 0.0f, 0xFFD04AFFu }, { 0.18f, 0xFF6A2AFFu }, { 1.0f, 0x6A1408FFu } };
+    ib_vertical_texture(cx, IB_TEX_LAVA, 64, lava_stops, 3);
     for (i32 b = 0; b < IB_BIOME_COUNT; b++) {
-        static const f32 sky_at[4] = { 0.0f, 0.5f, 0.78f, 1.0f };
-        static const f32 sky_a[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
-        u32 sky_c[4] = { IB_LOOKS[b].top, IB_LOOKS[b].mid, IB_LOOKS[b].horizon, IB_LOOKS[b].horizon };
-        ib_vertical_texture(cx, (u32)(IB_TEX_SKY + b), 256, sky_at, sky_c, sky_a, 4);
+        const ib_look* look = &IB_LOOKS[b];
+        bmf_tex_gradient_stop sky_stops[4] = { { 0.0f, look->top | 0xFFu }, { 0.5f, look->mid | 0xFFu }, { 0.78f, look->horizon | 0xFFu }, { 1.0f, look->horizon | 0xFFu } };
+        ib_vertical_texture(cx, (u32)(IB_TEX_SKY + b), 256, sky_stops, 4);
     }
 }
 
@@ -163,27 +139,17 @@ static void ib_poly(i32 layer, const bmf_v2* p, i32 n, u32 color) {
     for (i32 i = 1; i + 1 < n; i++) bmf_draw_triangle(layer, p[0], p[i], p[i + 1], color);
 }
 
+// Canvas ellipse() (y down: the original's rot and angles turn clockwise on screen, bmf's turn
+// counter-clockwise, hence the negations). A stroke is centered on the path: a full turn is an
+// elliptical ring reaching width / 2 outside it, a part of a turn a circular arc (every partial
+// stroke here has rx == ry).
 static void ib_ellipse(i32 layer, f32 x, f32 y, f32 rx, f32 ry, f32 rot, u32 color) {
-    bmf_v2 p[24];
-    f32 c = bmf_cosf(rot), s = bmf_sinf(rot);
-    for (i32 i = 0; i < 24; i++) {
-        f32 a = (f32)i * BMF_TAU / 24.0f;
-        f32 ex = bmf_cosf(a) * rx, ey = bmf_sinf(a) * ry;
-        p[i] = bmf_v2_make(x + ex * c - ey * s, y + ex * s + ey * c);
-    }
-    ib_poly(layer, p, 24, color);
+    bmf_draw_ellipse(layer, bmf_v2_make(x, y), bmf_v2_make(rx, ry), -rot, color);
 }
 
 static void ib_ellipse_stroke(i32 layer, f32 x, f32 y, f32 rx, f32 ry, f32 rot, f32 a0, f32 a1, f32 width, u32 color) {
-    f32 c = bmf_cosf(rot), s = bmf_sinf(rot);
-    bmf_v2 prev = bmf_v2_make(0.0f, 0.0f);
-    for (i32 i = 0; i <= 24; i++) {
-        f32 a = a0 + (a1 - a0) * (f32)i / 24.0f;
-        f32 ex = bmf_cosf(a) * rx, ey = bmf_sinf(a) * ry;
-        bmf_v2 p = bmf_v2_make(x + ex * c - ey * s, y + ex * s + ey * c);
-        if (i > 0) bmf_draw_line(layer, prev, p, width, color);
-        prev = p;
-    }
+    if (bmf_fabsf(a1 - a0) >= BMF_TAU) bmf_draw_ellipse_ring(layer, bmf_v2_make(x, y), bmf_v2_make(rx + width * 0.5f, ry + width * 0.5f), -rot, width, color);
+    else bmf_draw_arc(layer, bmf_v2_make(x, y), rx, -(a0 + rot), -(a1 + rot), width, color);
 }
 
 // A 4-point star (draw.ts star4).
@@ -199,7 +165,7 @@ static void ib_star4(i32 layer, f32 x, f32 y, f32 r, f32 rot, u32 color) {
 }
 
 // ---------------------------------------------------------------- background (screen space)
-typedef struct ib_bg_frame { f32 w, h, cam_x, anchor, lift, time, alpha; b32 reduced; } ib_bg_frame;
+typedef struct ib_bg_frame { f32 w, h, cam_x, anchor, lift, time; b32 reduced; } ib_bg_frame;
 
 static f32 ib_layer_y(const ib_bg_layer* layer, f32 u, const ib_bg_frame* f) {
     f32 base = f->h * layer->base + f->lift * layer->par * 2.2f;
@@ -215,7 +181,7 @@ static f32 ib_layer_y(const ib_bg_layer* layer, f32 u, const ib_bg_frame* f) {
 static void ib_decorate(i32 layer_id, const ib_bg_layer* layer, const ib_look* look, const ib_bg_frame* f, f32 offset) {
     f32 cell = layer->deco == IB_DECO_PINES ? 22.0f : layer->deco == IB_DECO_TREES ? 48.0f : 60.0f;
     i32 k0 = bmf_f32_to_i32(bmf_floorf(offset / cell)) - 1, k1 = bmf_f32_to_i32(bmf_floorf((offset + f->w) / cell)) + 2;
-    u32 color = ib_alpha(layer->color, f->alpha);
+    u32 color = ib_alpha(layer->color, 1.0f);
     for (i32 k = k0; k <= k1; k++) {
         f32 kf = (f32)k;
         f32 r = ib_hash01(kf * 9.13f + (f32)layer->seed);
@@ -233,8 +199,8 @@ static void ib_decorate(i32 layer_id, const ib_bg_layer* layer, const ib_look* l
             bmf_draw_circle(layer_id, bmf_v2_make(sx - 7.0f * s, gy - 15.0f * s), 7.0f * s, color);
         } else if (layer->deco == IB_DECO_CRYSTALS) {
             bmf_v2 p[4] = { bmf_v2_make(sx - 5.0f * s, gy), bmf_v2_make(sx - 2.0f * s, gy - 26.0f * s), bmf_v2_make(sx + 3.0f * s, gy - 30.0f * s), bmf_v2_make(sx + 6.0f * s, gy) };
-            ib_poly(layer_id, p, 4, ib_alpha(look->accent, 0.28f * f->alpha));
-            if (!f->reduced) ib_glow(layer_id, sx, gy - 14.0f * s, 18.0f * s, look->accent, (0.12f + 0.08f * bmf_sinf(f->time * 1.5f + kf)) * f->alpha);
+            ib_poly(layer_id, p, 4, ib_alpha(look->accent, 0.28f));
+            if (!f->reduced) ib_glow(layer_id, sx, gy - 14.0f * s, 18.0f * s, look->accent, (0.12f + 0.08f * bmf_sinf(f->time * 1.5f + kf)));
         }
     }
 }
@@ -243,7 +209,7 @@ static void ib_draw_bg_layer(i32 layer_id, const ib_bg_layer* layer, const ib_lo
     f32 w = f->w, h = f->h;
     f32 offset = f->cam_x * layer->par - f->anchor;
     f32 base = h * layer->base + f->lift * layer->par * 2.2f;
-    u32 color = ib_alpha(layer->color, f->alpha);
+    u32 color = ib_alpha(layer->color, 1.0f);
     f32 seed = (f32)layer->seed;
     if (layer->kind == IB_BGL_SOFT || layer->kind == IB_BGL_JAG || layer->kind == IB_BGL_CAVE) {
         f32 step = layer->kind == IB_BGL_JAG ? 12.0f : 8.0f;
@@ -291,7 +257,7 @@ static void ib_draw_bg_layer(i32 layer_id, const ib_bg_layer* layer, const ib_lo
                     if (!f->reduced) {
                         for (i32 s = 0; s < 4; s++) {
                             f32 t = ib_mod(f->time * 0.22f + (f32)s * 0.25f + wr, 1.0f);
-                            bmf_draw_circle(layer_id, bmf_v2_make(cxs + 4.0f + t * 26.0f, top - 50.0f - hr * 30.0f - t * 70.0f), 7.0f + t * 16.0f, ib_alpha(look->fog, (1.0f - t) * 0.22f * f->alpha));
+                            bmf_draw_circle(layer_id, bmf_v2_make(cxs + 4.0f + t * 26.0f, top - 50.0f - hr * 30.0f - t * 70.0f), 7.0f + t * 16.0f, ib_alpha(look->fog, (1.0f - t) * 0.22f));
                         }
                     }
                 } else {
@@ -304,7 +270,7 @@ static void ib_draw_bg_layer(i32 layer_id, const ib_bg_layer* layer, const ib_lo
             if (layer->deco == IB_DECO_WINDOWS) {
                 f32 flick = f->reduced ? 1.0f : 0.75f + 0.25f * bmf_sinf(f->time * (0.8f + hr * 2.0f) + kf);
                 f32 fade = layer->par < 0.1f ? 0.6f : 1.0f;
-                f32 a = 0.35f * flick * fade * f->alpha;
+                f32 a = 0.35f * flick * fade;
                 for (i32 row = 0; top + 10.0f + (f32)row * 11.0f < h; row++) {
                     for (i32 col = 0; (f32)col * 9.0f + 6.0f < bw - 4.0f; col++) {
                         f32 r = ib_hash01(kf * 31.1f + (f32)row * 7.3f + (f32)col * 1.9f + seed);
@@ -316,7 +282,7 @@ static void ib_draw_bg_layer(i32 layer_id, const ib_bg_layer* layer, const ib_lo
             }
             if (layer->deco == IB_DECO_LIGHTS && hr > 0.5f) {
                 b32 on = f->reduced || bmf_sinf(f->time * 2.4f + kf * 1.3f) > 0.0f;
-                if (on) ib_glow(layer_id, sx + bw * 0.5f, top - 2.0f, 9.0f, 0xFF5A4AFFu, 0.8f * f->alpha);
+                if (on) ib_glow(layer_id, sx + bw * 0.5f, top - 2.0f, 9.0f, 0xFF5A4AFFu, 0.8f);
             }
         }
         return;
@@ -339,7 +305,7 @@ static void ib_draw_bg_layer(i32 layer_id, const ib_bg_layer* layer, const ib_lo
     // Floating islands.
     f32 cell = 240.0f;
     i32 k0 = bmf_f32_to_i32(bmf_floorf(offset / cell)) - 1, k1 = bmf_f32_to_i32(bmf_floorf((offset + w) / cell)) + 2;
-    u32 rim = ib_alpha(ib_mix(layer->color, look->horizon, 0.35f), f->alpha);
+    u32 rim = ib_alpha(ib_mix(layer->color, look->horizon, 0.35f), 1.0f);
     for (i32 k = k0; k <= k1; k++) {
         f32 kf = (f32)k;
         if (ib_hash01(kf * 7.7f + seed) < 0.3f) continue;
@@ -369,45 +335,45 @@ static u32 ib_sky_at(const ib_look* look, f32 t) {
 }
 
 static void ib_celestial(i32 glow_layer, i32 disc_layer, const ib_look* look, const ib_bg_frame* f) {
-    f32 w = f->w, h = f->h, A = f->alpha;
+    f32 w = f->w, h = f->h;
     f32 x = w * look->sun_x, y = h * look->sun_y + f->lift * 0.08f;
     f32 r = look->sun_r * bmf_fminf(1.2f, bmf_fmaxf(0.7f, h / 720.0f));
     switch (look->celestial) {
     case IB_CEL_SUN:
-        ib_glow(glow_layer, x, y, r * 7.0f, look->sun_glow, 0.45f * A);
-        ib_glow(glow_layer, x, y, r * 2.4f, look->sun, 0.55f * A);
-        bmf_draw_circle(disc_layer, bmf_v2_make(x, y), r, ib_alpha(look->sun, A));
+        ib_glow(glow_layer, x, y, r * 7.0f, look->sun_glow, 0.45f);
+        ib_glow(glow_layer, x, y, r * 2.4f, look->sun, 0.55f);
+        bmf_draw_circle(disc_layer, bmf_v2_make(x, y), r, ib_alpha(look->sun, 1.0f));
         break;
     case IB_CEL_SYNTH: {
-        ib_glow(glow_layer, x, y, r * 4.0f, look->sun_glow, 0.5f * A);
+        ib_glow(glow_layer, x, y, r * 4.0f, look->sun_glow, 0.5f);
         // A vertical gradient disc: bands of the two colors.
         for (i32 i = 0; i < 16; i++) {
             f32 t0 = (f32)i / 16.0f, t1 = (f32)(i + 1) / 16.0f;
             f32 yy = -r + (t0 + t1) * r;
             f32 half = bmf_sqrtf(bmf_fmaxf(0.0f, r * r - yy * yy));
-            bmf_draw_rect(disc_layer, bmf_v2_make(x, y + yy), bmf_v2_make(half * 2.0f, r * 2.0f / 16.0f + 0.5f), 0.0f, ib_alpha(ib_mix(look->sun, look->sun_glow, (t0 + t1) * 0.5f), A));
+            bmf_draw_rect(disc_layer, bmf_v2_make(x, y + yy), bmf_v2_make(half * 2.0f, r * 2.0f / 16.0f + 0.5f), 0.0f, ib_alpha(ib_mix(look->sun, look->sun_glow, (t0 + t1) * 0.5f), 1.0f));
         }
         // Retro scan gaps, painted with the sky so they read as cut-outs.
         for (i32 i = 0; i < 7; i++) {
             f32 gy = y + r * 0.08f + (f32)i * r * 0.14f, gh = 2.0f + (f32)i * 1.6f;
-            bmf_draw_rect(disc_layer, bmf_v2_make(x, gy + gh * 0.5f), bmf_v2_make(r * 2.0f + 4.0f, gh), 0.0f, ib_alpha(ib_sky_at(look, (gy + gh * 0.5f) / h), A));
+            bmf_draw_rect(disc_layer, bmf_v2_make(x, gy + gh * 0.5f), bmf_v2_make(r * 2.0f + 4.0f, gh), 0.0f, ib_alpha(ib_sky_at(look, (gy + gh * 0.5f) / h), 1.0f));
         }
         break;
     }
     case IB_CEL_PLANET: {
-        ib_glow(glow_layer, x, y, r * 4.0f, look->sun_glow, 0.35f * A);
-        bmf_draw_circle(disc_layer, bmf_v2_make(x, y), r, ib_alpha(ib_mix(look->sun, look->top, 0.5f), A));
-        bmf_draw_circle(disc_layer, bmf_v2_make(x - r * 0.12f, y - r * 0.12f), r * 0.86f, ib_alpha(look->sun, A));
-        bmf_draw_circle(disc_layer, bmf_v2_make(x - r * 0.35f, y - r * 0.35f), r * 0.35f, ib_alpha(ib_mix(look->sun, 0xFFFFFFFFu, 0.5f), 0.6f * A));
-        ib_ellipse_stroke(disc_layer, x, y, r * 1.8f, r * 0.36f, -0.28f, 0.0f, BMF_TAU, 3.0f, ib_alpha(look->sun, 0.55f * A));
+        ib_glow(glow_layer, x, y, r * 4.0f, look->sun_glow, 0.35f);
+        bmf_draw_circle(disc_layer, bmf_v2_make(x, y), r, ib_alpha(ib_mix(look->sun, look->top, 0.5f), 1.0f));
+        bmf_draw_circle(disc_layer, bmf_v2_make(x - r * 0.12f, y - r * 0.12f), r * 0.86f, ib_alpha(look->sun, 1.0f));
+        bmf_draw_circle(disc_layer, bmf_v2_make(x - r * 0.35f, y - r * 0.35f), r * 0.35f, ib_alpha(ib_mix(look->sun, 0xFFFFFFFFu, 0.5f), 0.6f));
+        ib_ellipse_stroke(disc_layer, x, y, r * 1.8f, r * 0.36f, -0.28f, 0.0f, BMF_TAU, 3.0f, ib_alpha(look->sun, 0.55f));
         break;
     }
     case IB_CEL_ECLIPSE: {
         f32 pulse = f->reduced ? 1.0f : 0.85f + bmf_sinf(f->time * 0.8f) * 0.15f;
-        ib_glow(glow_layer, x, y, r * 5.0f, look->sun_glow, 0.4f * pulse * A);
-        ib_glow(glow_layer, x, y, r * 1.8f, 0xFFF1C9FFu, 0.7f * A);
-        bmf_draw_circle(disc_layer, bmf_v2_make(x, y), r, ib_alpha(look->sun, A));
-        bmf_draw_ring(disc_layer, bmf_v2_make(x, y), r, 1.5f, ib_alpha(0xFFF1C9FFu, 0.8f * A));
+        ib_glow(glow_layer, x, y, r * 5.0f, look->sun_glow, 0.4f * pulse);
+        ib_glow(glow_layer, x, y, r * 1.8f, 0xFFF1C9FFu, 0.7f);
+        bmf_draw_circle(disc_layer, bmf_v2_make(x, y), r, ib_alpha(look->sun, 1.0f));
+        bmf_draw_ring(disc_layer, bmf_v2_make(x, y), r, 1.5f, ib_alpha(0xFFF1C9FFu, 0.8f));
         break;
     }
     case IB_CEL_SHAFTS:
@@ -419,7 +385,7 @@ static void ib_celestial(i32 glow_layer, i32 disc_layer, const ib_look* look, co
             f32 dx = 100.0f + (f32)i * 15.0f;
             f32 angle = bmf_atan2f(dx, len);
             bmf_draw_set_blend(BMF_DRAW_BLEND_ADD);
-            bmf_draw_sprite(glow_layer, IB_TEX_VRAMP, bmf_v2_make(sx + top_w * 0.5f + dx * 0.5f, len * 0.5f), bmf_v2_make(top_w + 50.0f, len), angle, ib_alpha(look->sun, 0.12f * A));
+            bmf_draw_sprite(glow_layer, IB_TEX_VRAMP, bmf_v2_make(sx + top_w * 0.5f + dx * 0.5f, len * 0.5f), bmf_v2_make(top_w + 50.0f, len), angle, ib_alpha(look->sun, 0.12f));
             bmf_draw_set_blend(BMF_DRAW_BLEND_NORMAL);
         }
         break;
@@ -430,11 +396,11 @@ static void ib_celestial(i32 glow_layer, i32 disc_layer, const ib_look* look, co
 // draw.ts paintBackground: the sky, stars, the celestial, the far range, haze, the near ranges.
 static void ib_paint_background(i32 base_layer, i32 biome, const ib_bg_frame* f, f32 heat) {
     const ib_look* look = &IB_LOOKS[biome];
-    f32 w = f->w, h = f->h, A = f->alpha;
-    bmf_draw_sprite(base_layer, (u32)(IB_TEX_SKY + biome), bmf_v2_make(w * 0.5f, h * 0.5f), bmf_v2_make(w + 2.0f, h + 2.0f), 0.0f, ib_alpha(0xFFFFFFFFu, A));
+    f32 w = f->w, h = f->h;
+    bmf_draw_sprite(base_layer, (u32)(IB_TEX_SKY + biome), bmf_v2_make(w * 0.5f, h * 0.5f), bmf_v2_make(w + 2.0f, h + 2.0f), 0.0f, 0xFFFFFFFFu);
     if (look->nebula) {
-        ib_glow(base_layer, w * 0.2f, h * 0.25f, w * 0.35f, 0xFF5AD0FFu, 0.18f * A);
-        ib_glow(base_layer, w * 0.75f, h * 0.18f, w * 0.3f, 0x5AD0FFFFu, 0.14f * A);
+        ib_glow(base_layer, w * 0.2f, h * 0.25f, w * 0.35f, 0xFF5AD0FFu, 0.18f);
+        ib_glow(base_layer, w * 0.75f, h * 0.18f, w * 0.3f, 0x5AD0FFFFu, 0.14f);
     }
     if (look->stars > 0.0f) {
         for (i32 i = 0; i < 90; i++) {
@@ -444,7 +410,7 @@ static void ib_paint_background(i32 base_layer, i32 biome, const ib_bg_frame* f,
             f32 tw = f->reduced ? 1.0f : 0.55f + 0.45f * bmf_sinf(f->time * (1.2f + ib_hash01(fi * 3.1f) * 2.4f) + fi);
             f32 a = look->stars * (0.2f + ib_hash01(fi) * 0.6f) * tw * (1.0f - sy / (h * 0.7f));
             f32 size = ib_hash01(fi + 3.0f) > 0.86f ? 2.0f : 1.0f;
-            bmf_draw_rect(base_layer, bmf_v2_make(sx + size * 0.5f, sy + size * 0.5f), bmf_v2_make(size, size), 0.0f, ib_alpha(0xFFFFFFFFu, a * A));
+            bmf_draw_rect(base_layer, bmf_v2_make(sx + size * 0.5f, sy + size * 0.5f), bmf_v2_make(size, size), 0.0f, ib_alpha(0xFFFFFFFFu, a));
         }
         if (!f->reduced) {   // an occasional shooting star
             f32 cycle = ib_mod(f->time, 9.0f);
@@ -456,7 +422,7 @@ static void ib_paint_background(i32 base_layer, i32 biome, const ib_bg_frame* f,
                 for (i32 s = 0; s < 6; s++) {
                     f32 u0 = (f32)s / 6.0f, u1 = (f32)(s + 1) / 6.0f;
                     bmf_draw_line(base_layer, bmf_v2_make(sx - 90.0f + 90.0f * u0, sy - 36.0f + 36.0f * u0), bmf_v2_make(sx - 90.0f + 90.0f * u1, sy - 36.0f + 36.0f * u1),
-                                  1.5f, ib_alpha(0xFFFFFFFFu, 0.8f * (1.0f - t) * u1 * A));
+                                  1.5f, ib_alpha(0xFFFFFFFFu, 0.8f * (1.0f - t) * u1));
                 }
             }
         }
@@ -465,10 +431,10 @@ static void ib_paint_background(i32 base_layer, i32 biome, const ib_bg_frame* f,
     ib_draw_bg_layer(base_layer + 3, &look->layers[0], look, f);
     // Atmospheric perspective: a band of haze in front of the far range.
     f32 fog_top = h * 0.4f;
-    bmf_draw_sprite(base_layer + 4, IB_TEX_FOG, bmf_v2_make(w * 0.5f, (fog_top + h) * 0.5f), bmf_v2_make(w + 2.0f, h - fog_top), 0.0f, ib_alpha(look->fog, look->fog_a * A));
+    bmf_draw_sprite(base_layer + 4, IB_TEX_FOG, bmf_v2_make(w * 0.5f, (fog_top + h) * 0.5f), bmf_v2_make(w + 2.0f, h - fog_top), 0.0f, ib_alpha(look->fog, look->fog_a));
     ib_draw_bg_layer(base_layer + 5, &look->layers[1], look, f);
     ib_draw_bg_layer(base_layer + 6, &look->layers[2], look, f);
-    if (heat > 0.05f && !f->reduced) bmf_draw_rect(base_layer + 7, bmf_v2_make(w * 0.5f, h * 0.5f), bmf_v2_make(w, h), 0.0f, ib_alpha(0xFF6E32FFu, heat * 0.1f * A));
+    if (heat > 0.05f && !f->reduced) bmf_draw_rect(base_layer + 7, bmf_v2_make(w * 0.5f, h * 0.5f), bmf_v2_make(w, h), 0.0f, ib_alpha(0xFF6E32FFu, heat * 0.1f));
 }
 
 // draw.ts paintWeather (screen space, over the world).
@@ -1335,8 +1301,13 @@ static void ib_draw(bmf_ctx* cx, const void* state, f32 alpha) {
     hud.pixels_per_unit = bmf_fminf(view.y / 360.0f, view.x / 560.0f) * st->ui_scale;
     f32 hud_w = view.x / hud.pixels_per_unit, hud_h = view.y / hud.pixels_per_unit;
     bmf_camera field = ib_field_camera(view);
+    // The biome crossfade (an offscreen canvas in the original): while it runs, the shown biome's
+    // background is painted into a render target (before any camera is pushed on its layers) and
+    // drawn over the previous one as one picture.
+    b32 crossfade = fx->bg_mix < 1.0f && fx->bg_prev != fx->bg_biome;
+    if (crossfade) bmf_draw_target(IB_TARGET_BG, IB_LAYER_BG + 8, IB_LAYER_BG + 15, view, 0);
     for (i32 layer = IB_LAYER_ZONES; layer <= IB_LAYER_WORLD_TEXT; layer++) bmf_draw_camera_push(layer, &world);
-    for (i32 layer = IB_LAYER_BG; layer < IB_LAYER_BG + 16; layer++) bmf_draw_camera_push(layer, &screen);
+    for (i32 layer = IB_LAYER_BG; layer <= IB_LAYER_BG_MIX; layer++) bmf_draw_camera_push(layer, &screen);
     for (i32 layer = IB_LAYER_WEATHER; layer <= IB_LAYER_FLASH; layer++) bmf_draw_camera_push(layer, &screen);
     for (i32 layer = IB_LAYER_HUD; layer <= IB_LAYER_OVERLAY_TEXT; layer++) bmf_draw_camera_push(layer, &hud);
     bmf_draw_camera_push(IB_LAYER_FIELD, &field);
@@ -1347,16 +1318,16 @@ static void ib_draw(bmf_ctx* cx, const void* state, f32 alpha) {
     const ib_look* look = &IB_LOOKS[s->biome];
     u32 danger = st->colorblind ? 0x3D8BFDFFu : 0xFF4D6AFFu;
 
-    // The background, with the biome crossfade (the shown biome fades in over the previous one).
+    // The background, with the biome crossfade (the shown biome, in IB_TARGET_BG, fades in over
+    // the previous one).
     f32 heat = bmf_fminf(1.0f, s->flow / 80.0f);
-    ib_bg_frame bgf = { view.x, view.y, center.x, anchor, fx->bg_lift, time, 1.0f, reduced };
-    f32 mix = fx->bg_mix;
-    if (mix < 1.0f && fx->bg_prev != fx->bg_biome) {
-        ib_paint_background(IB_LAYER_BG, fx->bg_prev, &bgf, reduced ? 0.0f : heat);
-        bgf.alpha = mix * mix * (3.0f - 2.0f * mix);
-    }
+    ib_bg_frame bgf = { view.x, view.y, center.x, anchor, fx->bg_lift, time, reduced };
+    if (crossfade) ib_paint_background(IB_LAYER_BG, fx->bg_prev, &bgf, reduced ? 0.0f : heat);
     ib_paint_background(IB_LAYER_BG + 8, fx->bg_biome, &bgf, reduced ? 0.0f : heat);
-    bgf.alpha = 1.0f;
+    if (crossfade) {
+        f32 mix = fx->bg_mix;
+        bmf_draw_sprite(IB_LAYER_BG_MIX, IB_TARGET_BG, bmf_v2_scale(view, 0.5f), view, 0.0f, ib_alpha(0xFFFFFFFFu, mix * mix * (3.0f - 2.0f * mix)));
+    }
 
     // The world.
     for (i32 z = 0; z < s->zone_count; z++) {

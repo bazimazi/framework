@@ -23,6 +23,13 @@
 //                                              version 3, task 2-06): the whole state after init;
 //                                              the player loads it and rebuilds the presentation
 //                                              block (no init, no save file needed). The tick goes on
+//       0x06 RLE(aux XOR previous aux)         the next tick's second record (input.h bmf_input_aux,
+//                                              16 bytes decoded; version 4, task B-21a): mouse
+//                                              motion, the pressed binding, focus and capture. Right
+//                                              before that tick's 0x01/0x02, and only when it differs
+//                                              from the previous tick's; the "previous aux" before
+//                                              the first one is all zero (focused, not captured, no
+//                                              motion), which is also every tick of versions 1..3
 //   checkpoints       checkpoint_count x (tick:i64, state_hash:u64, field_hash:u64 x field_count)
 //                     at the start, every checkpoint_interval ticks and at the end. state_hash is
 //                     bmf_core_state_hash; field_hash[i] hashes field i's bytes (full capacity).
@@ -36,7 +43,7 @@
 // as possible, every checkpoint checked, exit code 0 on match, 1 on a mismatch), and the protocol's
 // `replay PATH` (the following `step`s take their input from the file).
 //
-// Versions: 2 adds record 0x04, 3 record 0x05; older files (without them) still play.
+// Versions: 2 adds record 0x04, 3 record 0x05, 4 record 0x06; older files (without them) still play.
 //
 // Verification: at every expectation record the player compares the field's value text and stops
 // at the first difference (the tick is the ticks completed, as in `expect`'s recording):
@@ -59,9 +66,10 @@
 #define BMF_REPLAY_H
 
 #include "../bmf.h"
+#include "../input/input.h"
 
 enum {
-    BMF_REPLAY_VERSION = 3,                      // written; 1..3 are read (1 has no expectation records, 1..2 no restarts)
+    BMF_REPLAY_VERSION = 4,                      // written; 1..4 are read (1 has no expectation records, 1..2 no restarts, 1..3 no aux records)
     BMF_REPLAY_CHECKPOINT_INTERVAL = 60,         // ticks
     BMF_REPLAY_STREAM_RESERVE = 256 << 20,       // bytes of record stream per recorder (about 50 days of idle 60 Hz input)
     BMF_REPLAY_CHECKPOINT_RESERVE = 64 << 20,    // bytes of checkpoints per recorder
@@ -109,11 +117,13 @@ i64 bmf_replay_input_offset(const u8* file, i64 size, i64 tick);
 // Starts (or restarts) the session recorder at the current tick of the running game. O(state).
 void bmf_replay_session_begin(void);
 // The input of the tick about to run: when a replay is playing, writes its next input to *out and
-// returns 1 (state records before it are applied first); else returns 0. At the end of the replay
-// it prints the end/verify event, stops playing and returns 0.
-b32 bmf_replay_next_input(bmf_input* out);
-// Records the input of the tick about to run into every active recorder. O(input size).
-void bmf_replay_record_input(const bmf_input* in);
+// its second record to *aux (the latest aux record, all zero in files of versions 1..3) and
+// returns 1 (state, expectation and aux records before it are applied first); else returns 0. At
+// the end of the replay it prints the end/verify event, stops playing and returns 0.
+b32 bmf_replay_next_input(bmf_input* out, bmf_input_aux* aux);
+// Records the input of the tick about to run and its second record into every active recorder
+// (an aux record only when *aux differs from the previous tick's). O(input size).
+void bmf_replay_record_input(const bmf_input* in, const bmf_input_aux* aux);
 // After every tick: recorders take checkpoints; the player verifies its checkpoints.
 // O(state) at checkpoints, O(1) otherwise.
 void bmf_replay_after_tick(void);

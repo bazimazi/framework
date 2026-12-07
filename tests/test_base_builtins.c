@@ -90,6 +90,9 @@ static void test_builtins_memcmp(bmf_test* t) {
 }
 
 // A frame larger than one page exercises __chkstk (x64): without a correct probe this faults.
+// Not on Apple (task 3-42): upstream clang emits no probes for Darwin, so every Apple build refuses
+// frames over 32 KiB instead (-Wframe-larger-than, build.c) and this frame would not compile.
+#if !(BMF_OS_MACOS || BMF_OS_IOS)
 __attribute__((noinline)) static u64 builtins_big_frame(i32 n) {
     volatile u8 big[256 * 1024];
     for (i32 i = 0; i < (i32)sizeof big; i += 4096) big[i] = (u8)(i >> 12);
@@ -102,6 +105,7 @@ static void test_builtins_stack_probe(bmf_test* t) {
     u64 sum = builtins_big_frame(0);
     bmf_check_eq_u64(t, sum, 64u * 63u / 2u * 1u, __FILE__, __LINE__, "256 KiB stack frame sum");
 }
+#endif
 
 static void test_builtins_float_use(bmf_test* t) {   // links _fltused
     volatile f32 a = 1.5f, b = 2.25f;

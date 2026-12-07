@@ -5,8 +5,9 @@
 // bmf_apple_entry. Then the same flow as linux_main.c: parse the command line (SPEC §11.1),
 // --help, the game, the engine loop. Exit code: 0 after a normal quit, 1 after a startup error
 // (one {"event":"error"} line on stdout). Apple runtimes link the game statically in every
-// configuration (no hot reload until a later task proposes one); macOS windows arrive with 3-42,
-// iOS's UIApplicationMain entry with 3-45.
+// configuration (no hot reload until a later task proposes one); the macOS window is AppKit's
+// (macos_window.c, task 3-42). macOS only since 3-45: iOS enters through UIApplicationMain
+// (ios_main.c).
 
 void bmf_apple_entry(void) {
     bmf_platform_init();

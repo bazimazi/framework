@@ -21,6 +21,8 @@ typedef struct input_pointer_slot {
     b32 level;
     i32 press_count;
     b32 previous_down;
+    u32 sampled_id;       // id and screen the last sampled tick reported (BMF_POINTER_FLAG_MOVED)
+    bmf_v2 sampled_screen;
 } input_pointer_slot;
 
 static struct {
@@ -44,6 +46,7 @@ static struct {
     u32 pad_buttons;              // bmf_gamepad_button bits of every connected pad, plus the trigger bits
     bmf_v2 pad_left_stick, pad_right_stick;
     b32 mouse_seen;
+    b32 mouse_inside;             // a move came after the last MOUSE_LEAVE (BMF_POINTER_FLAG_HOVER)
     bmf_v2 mouse_screen;          // logical pixels
 
     // Button actions (bit per action).
@@ -62,6 +65,15 @@ static struct {
     u32 text[BMF_INPUT_TEXT_QUEUE];
     i32 text_count;
     i32 text_dropped;
+
+    // The second per-tick record (task B-21a, bmf_input_aux).
+    b32 unfocused;                // FOCUS_LOST until FOCUS_GAINED
+    b32 captured;                 // MOUSE_CAPTURED while focused, until MOUSE_RELEASED or FOCUS_LOST
+    b32 capture_requested;        // bmf_input_capture_request(1), until 0, MOUSE_RELEASED or FOCUS_LOST
+    i64 motion_x, motion_y;       // 1/256 counts not yet given to a tick
+    u16 binding_queue[BMF_INPUT_BINDING_QUEUE];
+    i32 binding_count;
+    i32 bindings_dropped;
 } input;
 
 // ---------------------------------------------------------------- bindings
@@ -79,8 +91,8 @@ static b32 input_binding_valid(bmf_action_type type, u16 binding) {
     if (source >= BMF_MOUSE_WHEEL_UP && source <= BMF_MOUSE_WHEEL_RIGHT) return type == BMF_ACTION_BUTTON && direction == 0;   // presses only
     b32 two_dimensional = source >= BMF_KEYS_WASD && source <= BMF_PAD_DPAD;
     if (type == BMF_ACTION_BUTTON) return input_source_is_digital(source) && direction == 0;
-    if (type == BMF_ACTION_AXIS2) return (input_source_is_digital(source) && direction >= 1 && direction <= 4) ||
-                                         (two_dimensional && direction == 0);
+    if (type == BMF_ACTION_AXIS2 || type == BMF_ACTION_AXIS2_SQUARE)
+        return (input_source_is_digital(source) && direction >= 1 && direction <= 4) || (two_dimensional && direction == 0);
     return 0;   // POINTER actions take no bindings
 }
 
@@ -139,6 +151,7 @@ static void input_reset_devices(void) {
     input.pad_left_stick = bmf_v2_make(0.0f, 0.0f);
     input.pad_right_stick = bmf_v2_make(0.0f, 0.0f);
     input.mouse_seen = 0;
+    input.mouse_inside = 0;
     input.mouse_screen = bmf_v2_make(0.0f, 0.0f);
     input.button_level = 0;
     input.injected_buttons = 0;
@@ -150,6 +163,13 @@ static void input_reset_devices(void) {
     input.next_touch_id = INPUT_FIRST_TOUCH_ID;
     input.text_count = 0;
     input.text_dropped = 0;
+    input.unfocused = 0;
+    input.captured = 0;
+    input.capture_requested = 0;
+    input.motion_x = 0;
+    input.motion_y = 0;
+    input.binding_count = 0;
+    input.bindings_dropped = 0;
 }
 
 static b32 input_name_valid(const char* name) {
@@ -163,7 +183,7 @@ static b32 input_name_valid(const char* name) {
     return length > 0;
 }
 
-static const char* const INPUT_TYPE_NAMES[BMF_ACTION_TYPE_COUNT] = { "BUTTON", "AXIS2", "POINTER" };
+static const char* const INPUT_TYPE_NAMES[BMF_ACTION_TYPE_COUNT] = { "BUTTON", "AXIS2", "POINTER", "AXIS2_SQUARE" };
 
 bmf_err bmf_input_check_actions(const bmf_action* actions, i32 action_count, char* error, i32 error_capacity) {
     BMF_ASSERT(error && error_capacity > 0);
@@ -195,8 +215,8 @@ bmf_err bmf_input_check_actions(const bmf_action* actions, i32 action_count, cha
             bmf_fmt_buf(error, error_capacity, "input: action %i \"%s\": more than %i BUTTON actions", a, name, BMF_INPUT_MAX_BUTTONS);
             return BMF_ERR_INVALID;
         }
-        if (action->type == BMF_ACTION_AXIS2 && ++axes > BMF_INPUT_MAX_AXES) {
-            bmf_fmt_buf(error, error_capacity, "input: action %i \"%s\": more than %i AXIS2 actions", a, name, BMF_INPUT_MAX_AXES);
+        if ((action->type == BMF_ACTION_AXIS2 || action->type == BMF_ACTION_AXIS2_SQUARE) && ++axes > BMF_INPUT_MAX_AXES) {
+            bmf_fmt_buf(error, error_capacity, "input: action %i \"%s\": more than %i AXIS2 actions (AXIS2_SQUARE included)", a, name, BMF_INPUT_MAX_AXES);
             return BMF_ERR_INVALID;
         }
         if (action->type == BMF_ACTION_POINTER && ++pointers > BMF_INPUT_MAX_POINTER_ACTIONS) {
@@ -233,6 +253,7 @@ bmf_err bmf_input_init(const bmf_action* actions, i32 action_count, char* error,
             input.button_action[input.button_count++] = a;
             break;
         case BMF_ACTION_AXIS2:
+        case BMF_ACTION_AXIS2_SQUARE:
             input.slot_of[a] = input.axis_count;
             input.axis_action[input.axis_count++] = a;
             break;
@@ -291,6 +312,59 @@ static input_pointer_slot* input_touch_slot(i32 touch_source) {
     return 0;
 }
 
+// ---------------------------------------------------------------- the aux record (task B-21a)
+// A source pressed: queued for bmf_input_aux.pressed_binding, one per tick, oldest first.
+static void input_queue_binding(u32 source) {
+    if (input.binding_count < BMF_INPUT_BINDING_QUEUE) input.binding_queue[input.binding_count++] = (u16)source;
+    else input.bindings_dropped++;
+}
+
+// Mouse motion in counts to 1/256 counts, rounded per event; a non-finite or absurd value (beyond
+// 2^22 counts) is dropped.
+static void input_add_motion(f32 x, f32 y) {
+    f32 fx = x * (f32)BMF_INPUT_MOTION_SCALE, fy = y * (f32)BMF_INPUT_MOTION_SCALE;
+    if (!(fx > -1.0e9f && fx < 1.0e9f && fy > -1.0e9f && fy < 1.0e9f)) return;
+    input.motion_x += bmf_f32_to_i32(bmf_roundf(fx));
+    input.motion_y += bmf_f32_to_i32(bmf_roundf(fy));
+}
+
+static i32 input_saturate_i32(i64 v) {
+    return v > 2147483647 ? 2147483647 : v < -2147483647 ? -2147483647 : (i32)v;
+}
+
+void bmf_input_sample_aux(bmf_input_aux* out) {
+    bmf_memset(out, 0, sizeof *out);
+    out->mouse_dx = input_saturate_i32(input.motion_x);
+    out->mouse_dy = input_saturate_i32(input.motion_y);
+    input.motion_x = 0;
+    input.motion_y = 0;
+    if (input.binding_count > 0) {
+        out->pressed_binding = input.binding_queue[0];
+        for (i32 i = 1; i < input.binding_count; i++) input.binding_queue[i - 1] = input.binding_queue[i];
+        input.binding_count--;
+    }
+    out->flags = bmf_input_aux_flags();
+}
+
+bmf_v2 bmf_input_pending_motion(void) {
+    return bmf_v2_make((f32)input.motion_x / (f32)BMF_INPUT_MOTION_SCALE, (f32)input.motion_y / (f32)BMF_INPUT_MOTION_SCALE);
+}
+
+u8 bmf_input_aux_flags(void) {
+    return (u8)((input.unfocused ? BMF_INPUT_AUX_UNFOCUSED : 0) | (input.captured ? BMF_INPUT_AUX_CAPTURED : 0));
+}
+
+b32 bmf_input_capture_request(b32 capture) {
+    capture = capture != 0;
+    if (capture && input.unfocused) return 0;
+    if (capture == input.capture_requested) return 0;
+    input.capture_requested = capture;
+    return 1;
+}
+
+b32 bmf_input_capture_requested(void) { return input.capture_requested; }
+i32 bmf_input_bindings_dropped(void) { return input.bindings_dropped; }
+
 // ---------------------------------------------------------------- events
 void bmf_input_event(const bmf_event* event) {
     f32 dpi = input.view.dpi_scale;
@@ -301,8 +375,12 @@ void bmf_input_event(const bmf_event* event) {
         if (key == 0 || key >= (u32)BMF_KEY_COUNT) return;
         if (event->type == BMF_EVENT_KEY_DOWN && event->key.repeat) return;
         u64 mask = (u64)1 << (key & 63);
-        if (event->type == BMF_EVENT_KEY_DOWN) input.keys[key >> 6] |= mask;
-        else input.keys[key >> 6] &= ~mask;
+        if (event->type == BMF_EVENT_KEY_DOWN) {
+            if (!(input.keys[key >> 6] & mask)) input_queue_binding(key);
+            input.keys[key >> 6] |= mask;
+        } else {
+            input.keys[key >> 6] &= ~mask;
+        }
         input_update_buttons();
         return;
     }
@@ -311,19 +389,45 @@ void bmf_input_event(const bmf_event* event) {
         else input.text_dropped++;
         return;
     case BMF_EVENT_MOUSE_MOVE: {
+        if (input.captured) return;   // a captured cursor is held by the platform: pointer 0 keeps its place
         input.mouse_seen = 1;
+        input.mouse_inside = 1;
         input.mouse_screen = bmf_v2_make(event->position.x / dpi, event->position.y / dpi);
         input_mouse_slot();
         return;
     }
+    case BMF_EVENT_MOUSE_LEAVE:
+        input.mouse_inside = 0;   // slot 0 keeps id 1 and the last position
+        return;
+    case BMF_EVENT_MOUSE_DELTA:
+        if (!input.unfocused) input_add_motion(event->delta.x, event->delta.y);
+        return;
+    case BMF_EVENT_FOCUS_LOST:
+        // The platform released everything held before this event; the capture ends with the focus.
+        input.unfocused = 1;
+        input.captured = 0;
+        input.capture_requested = 0;
+        input.motion_x = 0;
+        input.motion_y = 0;
+        return;
+    case BMF_EVENT_FOCUS_GAINED:
+        input.unfocused = 0;
+        return;
+    case BMF_EVENT_MOUSE_CAPTURED:
+        if (!input.unfocused) input.captured = 1;
+        return;
+    case BMF_EVENT_MOUSE_RELEASED:
+        input.captured = 0;
+        input.capture_requested = 0;
+        return;
     case BMF_EVENT_MOUSE_WHEEL: {
         // Whole notches become presses (2-12 friction); fractions add up across events.
         f32 axes[2] = { input.wheel_rest.x + event->delta.x, input.wheel_rest.y + event->delta.y };
         for (i32 a = 0; a < 2; a++) {
             u32 positive = a == 0 ? (u32)BMF_MOUSE_WHEEL_RIGHT : (u32)BMF_MOUSE_WHEEL_UP;
             u32 negative = a == 0 ? (u32)BMF_MOUSE_WHEEL_LEFT : (u32)BMF_MOUSE_WHEEL_DOWN;
-            for (i32 n = 0; axes[a] >= 1.0f && n < 64; n++, axes[a] -= 1.0f) input_wheel_notch(positive);
-            for (i32 n = 0; axes[a] <= -1.0f && n < 64; n++, axes[a] += 1.0f) input_wheel_notch(negative);
+            for (i32 n = 0; axes[a] >= 1.0f && n < 64; n++, axes[a] -= 1.0f) { input_wheel_notch(positive); input_queue_binding(positive); }
+            for (i32 n = 0; axes[a] <= -1.0f && n < 64; n++, axes[a] += 1.0f) { input_wheel_notch(negative); input_queue_binding(negative); }
             if (!(axes[a] > -1.0f && axes[a] < 1.0f)) axes[a] = 0.0f;   // past 64 notches, or not finite
         }
         input.wheel_rest = bmf_v2_make(axes[0], axes[1]);
@@ -334,6 +438,7 @@ void bmf_input_event(const bmf_event* event) {
         u32 button = (u32)event->mouse.button;
         if (button >= (u32)BMF_MOUSE_BUTTON_COUNT) return;
         b32 down = event->type == BMF_EVENT_MOUSE_BUTTON_DOWN;
+        if (down && !(input.mouse_buttons & (1u << button))) input_queue_binding(BMF_MOUSE_LEFT + button);
         if (down) input.mouse_buttons |= 1u << button;
         else input.mouse_buttons &= ~(1u << button);
         input_update_buttons();
@@ -389,6 +494,9 @@ void bmf_input_set_gamepads(const bmf_gamepad* pads, i32 count) {
         if (bmf_v2_length_sq(l) > left_length) { left = l; left_length = bmf_v2_length_sq(l); }
         if (bmf_v2_length_sq(r) > right_length) { right = r; right_length = bmf_v2_length_sq(r); }
     }
+    u32 rising = buttons & ~input.pad_buttons;
+    for (u32 bit = 0; bit <= INPUT_PAD_RIGHT_TRIGGER_BIT; bit++)
+        if ((rising >> bit) & 1u) input_queue_binding(BMF_PAD_A + bit);
     input.pad_buttons = buttons;
     input.pad_left_stick = left;
     input.pad_right_stick = right;
@@ -405,8 +513,10 @@ static b32 input_edge_step(b32 level, i32* press_count, b32 previous_down) {
     return level;
 }
 
-// Unit-length clamp: vectors longer than 1 are scaled to length 1 (real division, D-37).
-static bmf_v2 input_axis_clamp(bmf_v2 v) {
+// AXIS2: vectors longer than 1 are scaled to length 1 (real division, D-37). AXIS2_SQUARE: each
+// component is clamped to -1..1 on its own (task B-08).
+static bmf_v2 input_axis_clamp(bmf_v2 v, b32 square) {
+    if (square) return bmf_v2_make(bmf_clampf(v.x, -1.0f, 1.0f), bmf_clampf(v.y, -1.0f, 1.0f));
     f32 length_sq = v.x * v.x + v.y * v.y;
     if (length_sq <= 1.0f) return v;
     f32 length = bmf_sqrtf(length_sq);
@@ -418,8 +528,9 @@ static bmf_v2 input_keys_vector(u32 up, u32 down, u32 left, u32 right, b32 (*is_
 }
 
 static bmf_v2 input_axis_value(i32 axis) {
-    if (input.axis_injected[axis]) return input_axis_clamp(input.axis_injected_value[axis]);
     i32 action = input.axis_action[axis];
+    b32 square = input.actions[action].type == BMF_ACTION_AXIS2_SQUARE;
+    if (input.axis_injected[axis]) return input_axis_clamp(input.axis_injected_value[axis], square);
     bmf_v2 sum = bmf_v2_make(0.0f, 0.0f);
     for (i32 b = 0; b < BMF_ACTION_MAX_BINDINGS; b++) {
         u16 binding = input.bindings[action][b];
@@ -445,7 +556,7 @@ static bmf_v2 input_axis_value(i32 axis) {
         }
         sum = bmf_v2_add(sum, v);
     }
-    return input_axis_clamp(sum);
+    return input_axis_clamp(sum, square);
 }
 
 void bmf_input_sample_tick(bmf_input* out) {
@@ -480,7 +591,16 @@ void bmf_input_sample_tick(bmf_input* out) {
             if (slot->id) {
                 pointer->screen = slot->screen;
                 pointer->world = bmf_camera_screen_to_world(&input.pointer_camera, view_size, slot->screen);
+                // Flags (task B-07): MOVED against the last sampled tick of this slot; HOVER for
+                // the mouse while it is inside (after a move, before a leave) and within the view.
+                b32 moved = slot->id != slot->sampled_id || slot->screen.x != slot->sampled_screen.x || slot->screen.y != slot->sampled_screen.y;
+                b32 within = input.view.width <= 0 || input.view.height <= 0 ||
+                             (slot->screen.x >= 0.0f && slot->screen.y >= 0.0f && slot->screen.x < view_size.x && slot->screen.y < view_size.y);
+                b32 hover = slot->owner == INPUT_OWNER_MOUSE && slot->id == INPUT_MOUSE_POINTER_ID && input.mouse_inside && within;
+                pointer->flags = (u8)((moved ? BMF_POINTER_FLAG_MOVED : 0) | (hover ? BMF_POINTER_FLAG_HOVER : 0));
             }
+            slot->sampled_id = slot->id;
+            slot->sampled_screen = slot->screen;
             // A finished contact disappears once its last press and release have been reported.
             if (slot->owner == INPUT_OWNER_NONE && !down && slot->press_count == 0) slot->id = 0;
         }
@@ -540,6 +660,66 @@ void bmf_input_reset_bindings(void) {
         for (i32 b = 0; b < BMF_ACTION_MAX_BINDINGS; b++) input.bindings[a][b] = input.actions[a].bindings[b];
 }
 
+// Display names (task B-21a, bmf.h bmf_binding_name): keys by their US-layout legend, like bmf_key.
+static const char* const INPUT_KEY_DISPLAY_NAMES[BMF_KEY_COUNT] = {
+    [BMF_KEY_A] = "A", [BMF_KEY_B] = "B", [BMF_KEY_C] = "C", [BMF_KEY_D] = "D", [BMF_KEY_E] = "E",
+    [BMF_KEY_F] = "F", [BMF_KEY_G] = "G", [BMF_KEY_H] = "H", [BMF_KEY_I] = "I", [BMF_KEY_J] = "J",
+    [BMF_KEY_K] = "K", [BMF_KEY_L] = "L", [BMF_KEY_M] = "M", [BMF_KEY_N] = "N", [BMF_KEY_O] = "O",
+    [BMF_KEY_P] = "P", [BMF_KEY_Q] = "Q", [BMF_KEY_R] = "R", [BMF_KEY_S] = "S", [BMF_KEY_T] = "T",
+    [BMF_KEY_U] = "U", [BMF_KEY_V] = "V", [BMF_KEY_W] = "W", [BMF_KEY_X] = "X", [BMF_KEY_Y] = "Y",
+    [BMF_KEY_Z] = "Z",
+    [BMF_KEY_0] = "0", [BMF_KEY_1] = "1", [BMF_KEY_2] = "2", [BMF_KEY_3] = "3", [BMF_KEY_4] = "4",
+    [BMF_KEY_5] = "5", [BMF_KEY_6] = "6", [BMF_KEY_7] = "7", [BMF_KEY_8] = "8", [BMF_KEY_9] = "9",
+    [BMF_KEY_ESCAPE] = "Esc", [BMF_KEY_ENTER] = "Enter", [BMF_KEY_TAB] = "Tab",
+    [BMF_KEY_BACKSPACE] = "Backspace", [BMF_KEY_SPACE] = "Space",
+    [BMF_KEY_MINUS] = "-", [BMF_KEY_EQUAL] = "=", [BMF_KEY_LEFT_BRACKET] = "[", [BMF_KEY_RIGHT_BRACKET] = "]",
+    [BMF_KEY_BACKSLASH] = "\\", [BMF_KEY_SEMICOLON] = ";", [BMF_KEY_APOSTROPHE] = "'", [BMF_KEY_GRAVE] = "`",
+    [BMF_KEY_COMMA] = ",", [BMF_KEY_PERIOD] = ".", [BMF_KEY_SLASH] = "/", [BMF_KEY_INTL_BACKSLASH] = "ISO \\",
+    [BMF_KEY_CAPS_LOCK] = "Caps Lock", [BMF_KEY_SCROLL_LOCK] = "Scroll Lock", [BMF_KEY_NUM_LOCK] = "Num Lock",
+    [BMF_KEY_PRINT_SCREEN] = "Print Screen", [BMF_KEY_PAUSE] = "Pause",
+    [BMF_KEY_F1] = "F1", [BMF_KEY_F2] = "F2", [BMF_KEY_F3] = "F3", [BMF_KEY_F4] = "F4",
+    [BMF_KEY_F5] = "F5", [BMF_KEY_F6] = "F6", [BMF_KEY_F7] = "F7", [BMF_KEY_F8] = "F8",
+    [BMF_KEY_F9] = "F9", [BMF_KEY_F10] = "F10", [BMF_KEY_F11] = "F11", [BMF_KEY_F12] = "F12",
+    [BMF_KEY_F13] = "F13", [BMF_KEY_F14] = "F14", [BMF_KEY_F15] = "F15", [BMF_KEY_F16] = "F16",
+    [BMF_KEY_F17] = "F17", [BMF_KEY_F18] = "F18", [BMF_KEY_F19] = "F19", [BMF_KEY_F20] = "F20",
+    [BMF_KEY_F21] = "F21", [BMF_KEY_F22] = "F22", [BMF_KEY_F23] = "F23", [BMF_KEY_F24] = "F24",
+    [BMF_KEY_INSERT] = "Insert", [BMF_KEY_DELETE] = "Delete", [BMF_KEY_HOME] = "Home", [BMF_KEY_END] = "End",
+    [BMF_KEY_PAGE_UP] = "Page Up", [BMF_KEY_PAGE_DOWN] = "Page Down",
+    [BMF_KEY_LEFT] = "Left", [BMF_KEY_RIGHT] = "Right", [BMF_KEY_UP] = "Up", [BMF_KEY_DOWN] = "Down",
+    [BMF_KEY_KP_0] = "Num 0", [BMF_KEY_KP_1] = "Num 1", [BMF_KEY_KP_2] = "Num 2", [BMF_KEY_KP_3] = "Num 3",
+    [BMF_KEY_KP_4] = "Num 4", [BMF_KEY_KP_5] = "Num 5", [BMF_KEY_KP_6] = "Num 6", [BMF_KEY_KP_7] = "Num 7",
+    [BMF_KEY_KP_8] = "Num 8", [BMF_KEY_KP_9] = "Num 9", [BMF_KEY_KP_DECIMAL] = "Num .",
+    [BMF_KEY_KP_DIVIDE] = "Num /", [BMF_KEY_KP_MULTIPLY] = "Num *", [BMF_KEY_KP_SUBTRACT] = "Num -",
+    [BMF_KEY_KP_ADD] = "Num +", [BMF_KEY_KP_ENTER] = "Num Enter",
+    [BMF_KEY_LEFT_SHIFT] = "Left Shift", [BMF_KEY_RIGHT_SHIFT] = "Right Shift",
+    [BMF_KEY_LEFT_CTRL] = "Left Ctrl", [BMF_KEY_RIGHT_CTRL] = "Right Ctrl",
+    [BMF_KEY_LEFT_ALT] = "Left Alt", [BMF_KEY_RIGHT_ALT] = "Right Alt",
+    [BMF_KEY_LEFT_SUPER] = "Left Super", [BMF_KEY_RIGHT_SUPER] = "Right Super", [BMF_KEY_MENU] = "Menu",
+};
+static const char* const INPUT_MOUSE_DISPLAY_NAMES[] = {   // BMF_MOUSE_LEFT .. BMF_MOUSE_WHEEL_RIGHT
+    "Left Mouse", "Right Mouse", "Middle Mouse", "Mouse 4", "Mouse 5", "Wheel Up", "Wheel Down", "Wheel Left", "Wheel Right",
+};
+static const char* const INPUT_PAD_DISPLAY_NAMES[] = {     // BMF_PAD_A .. BMF_PAD_RIGHT_TRIGGER
+    "Pad A", "Pad B", "Pad X", "Pad Y", "Pad LB", "Pad RB", "Pad Back", "Pad Start", "Pad LS", "Pad RS",
+    "Pad Up", "Pad Down", "Pad Left", "Pad Right", "Pad LT", "Pad RT",
+};
+static const char* const INPUT_PAIR_DISPLAY_NAMES[] = {    // BMF_KEYS_WASD .. BMF_PAD_DPAD
+    "WASD", "Arrows", "Left Stick", "Right Stick", "D-pad",
+};
+BMF_STATIC_ASSERT(sizeof INPUT_MOUSE_DISPLAY_NAMES / sizeof INPUT_MOUSE_DISPLAY_NAMES[0] == BMF_MOUSE_WHEEL_RIGHT - BMF_MOUSE_LEFT + 1, "a name per mouse source");
+BMF_STATIC_ASSERT(sizeof INPUT_PAD_DISPLAY_NAMES / sizeof INPUT_PAD_DISPLAY_NAMES[0] == BMF_PAD_RIGHT_TRIGGER - BMF_PAD_A + 1, "a name per pad source");
+BMF_STATIC_ASSERT(sizeof INPUT_PAIR_DISPLAY_NAMES / sizeof INPUT_PAIR_DISPLAY_NAMES[0] == BMF_PAD_DPAD - BMF_KEYS_WASD + 1, "a name per two-dimensional source");
+
+const char* bmf_binding_name(u16 binding) {
+    u32 source = binding & BMF_BINDING_SOURCE_MASK;
+    if (source == 0) return "";
+    if (source < (u32)BMF_KEY_COUNT) return INPUT_KEY_DISPLAY_NAMES[source];
+    if (source >= BMF_MOUSE_LEFT && source <= BMF_MOUSE_WHEEL_RIGHT) return INPUT_MOUSE_DISPLAY_NAMES[source - BMF_MOUSE_LEFT];
+    if (source >= BMF_PAD_A && source <= BMF_PAD_RIGHT_TRIGGER) return INPUT_PAD_DISPLAY_NAMES[source - BMF_PAD_A];
+    if (source >= BMF_KEYS_WASD && source <= BMF_PAD_DPAD) return INPUT_PAIR_DISPLAY_NAMES[source - BMF_KEYS_WASD];
+    return "?";
+}
+
 // ---------------------------------------------------------------- injection
 void bmf_input_inject_button(i32 action, b32 down) {
     BMF_ASSERT(action >= 0 && action < input.action_count && input.actions[action].type == BMF_ACTION_BUTTON);
@@ -550,7 +730,8 @@ void bmf_input_inject_button(i32 action, b32 down) {
 }
 
 void bmf_input_inject_axis(i32 action, b32 active, bmf_v2 value) {
-    BMF_ASSERT(action >= 0 && action < input.action_count && input.actions[action].type == BMF_ACTION_AXIS2);
+    BMF_ASSERT(action >= 0 && action < input.action_count &&
+               (input.actions[action].type == BMF_ACTION_AXIS2 || input.actions[action].type == BMF_ACTION_AXIS2_SQUARE));
     BMF_ASSERT(value.x - value.x == 0.0f && value.y - value.y == 0.0f);   // finite
     i32 axis = input.slot_of[action];
     input.axis_injected[axis] = (u8)(active != 0);
@@ -580,8 +761,16 @@ void bmf_input_inject_pointer(i32 slot_index, bmf_input_pointer_change change, b
 }
 
 void bmf_input_inject_mouse(bmf_input_pointer_change change, bmf_v2 position, b32 camera_space, bmf_mouse_button button) {
-    BMF_ASSERT(change == BMF_INPUT_POINTER_MOVE || change == BMF_INPUT_POINTER_DOWN || change == BMF_INPUT_POINTER_UP);
+    BMF_ASSERT(change == BMF_INPUT_POINTER_MOVE || change == BMF_INPUT_POINTER_DOWN || change == BMF_INPUT_POINTER_UP ||
+               change == BMF_INPUT_POINTER_LEAVE);
     BMF_ASSERT((u32)button < (u32)BMF_MOUSE_BUTTON_COUNT);
+    if (change == BMF_INPUT_POINTER_LEAVE) {
+        bmf_event leave;
+        bmf_memset(&leave, 0, sizeof leave);
+        leave.type = BMF_EVENT_MOUSE_LEAVE;
+        bmf_input_event(&leave);
+        return;
+    }
     f32 dpi = input.view.dpi_scale;
     if (camera_space) {
         bmf_v2 view_size = bmf_v2_make((f32)input.view.width / dpi, (f32)input.view.height / dpi);

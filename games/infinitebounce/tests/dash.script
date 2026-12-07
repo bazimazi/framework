@@ -9,7 +9,7 @@ press confirm 1
 step 1
 expect ball.velocity [210,60]
 press dash 1
-axis steer 1 0 1
+axis move 1 0 1
 step 1
 expect ball.velocity [896.0376,74]
 expect stats.dashes 1
@@ -21,7 +21,7 @@ step 120
 expect dash_charges 1
 expect ball.velocity [845.5228,528.00006]
 press dash 1
-axis lift 0 1 1
+axis move 0 1 1
 step 1
 expect ball.velocity [1040,212.00006]
 expect stats.dashes 2

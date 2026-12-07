@@ -45,7 +45,7 @@
     const EVENT = {
         KEY_DOWN: 1, KEY_UP: 2, TEXT: 3, MOUSE_MOVE: 4, MOUSE_DELTA: 5, MOUSE_BUTTON_DOWN: 6, MOUSE_BUTTON_UP: 7,
         MOUSE_WHEEL: 8, POINTER_DOWN: 9, POINTER_MOVE: 10, POINTER_UP: 11, FOCUS_GAINED: 14, FOCUS_LOST: 15,
-        SUSPENDED: 17, RESUMED: 18,
+        SUSPENDED: 17, RESUMED: 18, MOUSE_LEAVE: 20, MOUSE_CAPTURED: 21, MOUSE_RELEASED: 22,
     };
     const DOM_TO_BMF_BUTTON = [0, 2, 1, 3, 4];   // DOM: left, middle, right, back, forward
     const POINTER_MAX = 10, GAMEPAD_MAX = 4;
@@ -510,6 +510,8 @@ registerProcessor("bmf-output", BmfOutput);`;
                 return n;
             },
             bmf_js_fullscreen() { fullscreenWanted = true; tryFullscreen(); },
+            bmf_js_mouse_capture(on) { captureRequest(on !== 0); },
+            bmf_js_mouse_cursor(show) { cursorHidden = show === 0; applyCursor(); },
             bmf_js_vibrate(ms) { try { if (navigator.vibrate) navigator.vibrate(ms); } catch (e) { /* not allowed: ignored */ } },
             // The save store (task 1B-51): localStorage "bmf-save:<game>", base64 of the bytes.
             bmf_js_store_read(key_ptr, key_len, out, capacity) {
@@ -618,6 +620,41 @@ registerProcessor("bmf-output", BmfOutput);`;
         globalThis.addEventListener("pointerup", tryFullscreen);
         globalThis.addEventListener("keyup", tryFullscreen);
 
+        // ---- mouse capture (bmf_mouse_capture, task B-21a): Pointer Lock on the canvas. Browsers
+        // grant it only shortly after a user gesture, so a request is tried at once (the click that
+        // asked for it usually still counts) and again at the next pointer or key event until the
+        // lock comes or the game withdraws it. Raw (unaccelerated) motion where the browser offers
+        // it. The lock's start and end reach the game as MOUSE_CAPTURED / MOUSE_RELEASED; Escape and
+        // focus loss end it (the browser's rule).
+        let captureWanted = false, captureHeld = false, cursorHidden = false;
+        function applyCursor() { if (canvas) canvas.style.cursor = cursorHidden ? "none" : ""; }
+        function tryCapture() {
+            if (!captureWanted || captureHeld || !canvas || !canvas.requestPointerLock) return;
+            let request;
+            try { request = canvas.requestPointerLock({ unadjustedMovement: true }); } catch (e) { request = null; }
+            if (request && request.catch) {
+                request.catch(error => {
+                    // Raw motion not supported here: the plain lock; any other refusal waits for a gesture.
+                    if (error && error.name === "NotSupportedError" && captureWanted && !captureHeld) {
+                        try { const plain = canvas.requestPointerLock(); if (plain && plain.catch) plain.catch(() => {}); } catch (e) { /* retried */ }
+                    }
+                });
+            }
+        }
+        function captureRequest(on) {
+            captureWanted = on;
+            if (on) tryCapture();
+            else if (captureHeld && document.exitPointerLock) document.exitPointerLock();
+        }
+        document.addEventListener("pointerlockchange", () => {
+            const held = !!canvas && document.pointerLockElement === canvas;
+            if (held === captureHeld) return;
+            captureHeld = held;
+            if (held) captureWanted = false;   // answered; a new request is needed after it ends
+            push(held ? EVENT.MOUSE_CAPTURED : EVENT.MOUSE_RELEASED);
+        });
+        for (const type of ["pointerdown", "pointerup", "keydown", "keyup"]) globalThis.addEventListener(type, tryCapture);
+
         // ---- keyboard and text
         function keyEvent(e, down) {
             const key = keyByCode.get(e.code);
@@ -676,6 +713,9 @@ registerProcessor("bmf-output", BmfOutput);`;
             canvas.addEventListener("pointermove", e => pointer(e, "move"));
             canvas.addEventListener("pointerup", e => pointer(e, "up"));
             canvas.addEventListener("pointercancel", e => pointer(e, "up"));
+            // The mouse left the canvas (task B-07); while a button holds it (pointer capture) this
+            // comes after the release.
+            canvas.addEventListener("pointerleave", e => { if (e.pointerType === "mouse") push(EVENT.MOUSE_LEAVE); });
             canvas.addEventListener("wheel", e => {
                 const unit = e.deltaMode === 1 ? 3 : e.deltaMode === 2 ? 1 : 100;   // pixels, lines or pages per notch
                 push(EVENT.MOUSE_WHEEL, 0, 0, e.deltaX / unit, -e.deltaY / unit);
@@ -722,15 +762,23 @@ registerProcessor("bmf-output", BmfOutput);`;
                 const key = t[4] || (t[2] === "Space" ? " " : t[2].startsWith("Key") ? t[2].slice(3).toLowerCase() : "");
                 document.body.dispatchEvent(new KeyboardEvent(t[3] === "down" ? "keydown" : "keyup", { code: t[2], key, bubbles: true, cancelable: true }));
                 ok();
-            } else if (t[1] === "pointer" && t.length >= 5 && ["down", "move", "up"].includes(t[2])) {
+            } else if (t[1] === "pointer" && t.length >= 5 && ["down", "move", "up", "leave"].includes(t[2])) {
                 const type = t[5] || "mouse";
                 canvas.dispatchEvent(new PointerEvent("pointer" + t[2], { pointerId: Number(t[6] || 1), pointerType: type, isPrimary: true,
                     clientX: rect.left + Number(t[3]), clientY: rect.top + Number(t[4]), button: t[2] === "move" ? -1 : 0,
-                    buttons: t[2] === "up" ? 0 : 1, pressure: t[2] === "up" ? 0 : 0.5, bubbles: true, cancelable: true }));
+                    buttons: t[2] === "up" || t[2] === "leave" ? 0 : 1, pressure: t[2] === "up" || t[2] === "leave" ? 0 : 0.5, bubbles: true, cancelable: true }));
                 ok();
             } else if (t[1] === "wheel" && t.length === 4) {
                 canvas.dispatchEvent(new WheelEvent("wheel", { deltaX: Number(t[2]), deltaY: Number(t[3]), deltaMode: 0, bubbles: true, cancelable: true }));
                 ok();
+            } else if (t[1] === "motion" && t.length === 4) {
+                // Relative motion as a locked mouse reports it (task B-21a): a pointermove with movementX/Y.
+                canvas.dispatchEvent(new PointerEvent("pointermove", { pointerId: 1, pointerType: "mouse", isPrimary: true,
+                    clientX: rect.left, clientY: rect.top, movementX: Number(t[2]), movementY: Number(t[3]), button: -1, buttons: 0, bubbles: true }));
+                ok();
+            } else if (t[1] === "capture" && t.length === 2) {
+                output(0, JSON.stringify({ ok: 1, wanted: captureWanted, held: captureHeld, cursor: canvas ? canvas.style.cursor || "auto" : null,
+                                           lock_element: document.pointerLockElement === canvas ? "canvas" : document.pointerLockElement ? "other" : null }));
             } else if (t[1] === "focus" && (t[2] === "in" || t[2] === "out")) {
                 globalThis.dispatchEvent(new FocusEvent(t[2] === "in" ? "focus" : "blur"));
                 ok();
@@ -755,7 +803,7 @@ registerProcessor("bmf-output", BmfOutput);`;
                 ok();
             } else {
                 bad("usage: web key CODE down|up [KEY] | web pointer down|move|up X Y [mouse|touch|pen] [ID] | web wheel DX DY | " +
-                    "web focus in|out | web visibility hidden|visible | web resize W H (CSS pixels) | web size | web gpu | web audio");
+                    "web motion DX DY | web capture | web focus in|out | web visibility hidden|visible | web resize W H (CSS pixels) | web size | web gpu | web audio");
             }
         }
 

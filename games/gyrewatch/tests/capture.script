@@ -1,0 +1,100 @@
+# gyrewatch: mouse-look with the mouse capture (task B-21a). In look mode the cursor over the field
+# is a reticle with a hint (the OS cursor hidden); a click on the field takes the mouse (granted at
+# once in a run without a window) without shooting, and its relative motion turns the tower: 900
+# counts to the right, more than the window is wide, is 412 degrees (a full turn and more). Losing
+# the focus pauses and lets the mouse go; after Resume a click takes it again, and the platform
+# ending it (Escape in a browser) pauses too. From the pause menu, Controls: Fire is rebound to
+# Num 0 (a key the old 48-key list did not have) by pressing it on the capture overlay; a left
+# click on the overlay's Cancel cancels a second capture without binding the click. Back in play,
+# Num 0 fires.
+seed 11
+size 640x360
+step 10
+press confirm 1
+step 2
+expect screen 4
+pointer 0 420 250 move screen mouse
+step 30
+expect look.mouse_valid 1
+expect look.captured 0
+golden uncaptured
+pointer 0 420 250 down screen mouse
+step 1
+pointer 0 420 250 up screen mouse
+step 1
+expect look.captured 1
+expect run.shots 0
+motion 300 0
+step 1
+motion 300 0
+step 1
+motion 300 4
+step 1
+expect look.capture_degrees 412
+expect look.revolutions -1
+expect look.edge_degrees 0
+motion -100 0
+step 20
+golden captured
+focus off
+step 2
+expect overlay 1
+expect look.captured 0
+focus on
+step 2
+press confirm 1
+step 2
+expect overlay 0
+pointer 0 320 180 down screen mouse
+step 1
+pointer 0 320 180 up screen mouse
+step 1
+expect look.captured 1
+capture off
+step 2
+expect overlay 1
+press down 1
+step 2
+press down 1
+step 2
+expect focus_id 52
+press confirm 1
+step 2
+expect screen 3
+press confirm 1
+step 2
+expect overlay 3
+expect capture_index 0
+key kp_0 down
+step 1
+key kp_0 up
+step 2
+expect overlay 0
+expect toast 6
+press down 1
+step 2
+press confirm 1
+step 2
+expect overlay 3
+expect capture_index 1
+pointer 0 320 243 move screen mouse
+step 2
+pointer 0 320 243 down screen mouse
+step 1
+pointer 0 320 243 up screen mouse
+step 2
+expect overlay 0
+step 20
+golden rebound
+press back 1
+step 2
+expect overlay 1
+press back 1
+step 2
+expect overlay 0
+expect run.shots 0
+key kp_0 down
+step 20
+key kp_0 up
+step 2
+expect run.shots 2

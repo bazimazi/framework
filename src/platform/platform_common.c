@@ -46,9 +46,18 @@ const char* bmf_key_name(bmf_key key) {
     return PLATFORM_KEY_NAMES[key];
 }
 
+// ASCII letters in any case (task B-21a: `key F down` and `key Left_Shift down` work too).
 bmf_key bmf_key_from_name(bmf_str name) {
-    for (i32 k = 1; k < BMF_KEY_COUNT; k++)
-        if (bmf_str_eq_cstr(name, PLATFORM_KEY_NAMES[k])) return (bmf_key)k;
+    for (i32 k = 1; k < BMF_KEY_COUNT; k++) {
+        const char* known = PLATFORM_KEY_NAMES[k];
+        i32 i = 0;
+        for (; i < name.len && known[i]; i++) {
+            u8 c = name.ptr[i];
+            if (c >= 'A' && c <= 'Z') c = (u8)(c + 32);
+            if (c != (u8)known[i]) break;
+        }
+        if (i == name.len && known[i] == 0) return (bmf_key)k;
+    }
     return BMF_KEY_NONE;
 }
 

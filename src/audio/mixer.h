@@ -47,6 +47,7 @@ enum {
     BMF_MIXER_RAMP_FRAMES = 128,       // fade and parameter ramp length (2.7 ms)
     BMF_MIXER_BLOCK_FRAMES = 256,      // frames mixed per inner block (bus buffers)
     BMF_MIXER_COMMAND_CAPACITY = 1024, // queued commands (power of two)
+    BMF_MIXER_MAX_DELAY_FRAMES = 2 * 48000,   // a play's longest delay: 2 s (task B-05)
 };
 
 typedef enum bmf_mixer_bus {
@@ -82,6 +83,8 @@ typedef struct bmf_mixer_play_desc {
     bmf_mixer_bus bus;   // BMF_MIXER_BUS_MUSIC or BMF_MIXER_BUS_SFX
     i32 priority;        // higher survives stealing longer
     b32 loop;            // 1: wraps to frame 0 at the end until stopped
+    i32 delay_frames;    // 0..BMF_MIXER_MAX_DELAY_FRAMES output frames of silence before the voice starts
+                         // (task B-05: bmf_sfx_play_delayed); it holds a slot meanwhile
 } bmf_mixer_play_desc;
 
 typedef enum bmf_mixer_command_type {
@@ -119,6 +122,7 @@ typedef struct bmf_mixer_voice {
     f32 target_left, target_right;
     f32 left_step, right_step;
     i32 ramp_frames;     // frames left in the current ramp
+    i32 delay_frames;    // output frames left before the voice starts (task B-05)
 } bmf_mixer_voice;
 
 typedef struct bmf_mixer_ramp {

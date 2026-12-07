@@ -14,7 +14,6 @@ expect audio.plays 159
 expect audio.counts[*] [70,22,0,2,0,0,0,0,0,65]
 expect audio.music_step 96
 expect audio.intensity 0.2921174
-expect audio.pending 0
 expect distance 259.6105
 set settings.sfx 0
 step 1

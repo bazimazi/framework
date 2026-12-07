@@ -36,6 +36,8 @@ const uint KIND_TRIANGLE = 3;
 const uint KIND_SPRITE = 4;
 const uint KIND_GLYPH = 5;
 const uint KIND_MSDF = 6;
+const uint KIND_ELLIPSE = 7;
+const uint KIND_ARC = 8;
 
 struct vs_in {
     float2 position : attr(0);
@@ -51,6 +53,8 @@ struct vs_in {
 // shape_a / shape_b per kind (pixels):
 //   RECT, SPRITE  a = (center.x, center.y, cos, sin), b = (half.x, half.y, corner radius, 0)
 //   MSDF          as SPRITE with b.w = the distance range in target pixels
+//   ELLIPSE       as RECT with b = (radius.x, radius.y, 0, 0)
+//   ARC           a = (center.x, center.y, cos, sin), b = (radius, half width, sin, cos of half the sweep)
 //   CIRCLE        a = (center.x, center.y, 0, 0),     b = (radius, 0, 0, 0)
 //   CAPSULE/GLYPH a = (a.x, a.y, b.x, b.y),           b = (radius, 0, 0, 0)
 //   TRIANGLE      a = (a.x, a.y, b.x, b.y),           b = (c.x, c.y, 0, 0)
@@ -98,7 +102,7 @@ vertex vs_out vs_main(vs_in input) {
         output.shape_a = float4(input.position, input.extra.xy);
         output.shape_b = float4(input.extra.zw, 0.0, 0.0);
     } else {
-        // RECT, CIRCLE, SPRITE, MSDF: centered box of `size` plus padding, rotated.
+        // RECT, CIRCLE, SPRITE, MSDF, ELLIPSE, ARC: centered box of `size` plus padding, rotated.
         float2 local = (corner - 0.5) * (input.size + 2.0 * pad);
         float s = sin(input.rotation);
         float c = cos(input.rotation);
@@ -107,6 +111,9 @@ vertex vs_out vs_main(vs_in input) {
         if (kind == KIND_CIRCLE) {
             output.shape_a = float4(input.position, 0.0, 0.0);
             output.shape_b = float4(half_size.x, 0.0, 0.0, 0.0);
+        } else if (kind == KIND_ARC) {
+            output.shape_a = float4(input.position, c, s);
+            output.shape_b = input.extra;
         } else {
             output.shape_a = float4(input.position, c, s);
             float corner_field = unpack_half2(input.kind_corner).y;
@@ -156,6 +163,25 @@ float distance_triangle(float2 p, float2 p0, float2 p1, float2 p2) {
     return d.y > 0.0 ? -sqrt(d.x) : sqrt(d.x);
 }
 
+// Ellipse centered at 0 with radii r (both > 0): its implicit function |p / r| - 1 divided by the
+// length of its gradient, k (k - 1) / |p / r^2| with k = |p / r|. Exact for circles, first order
+// near the edge elsewhere (the coverage needs about one pixel); -min(r) at the center.
+float distance_ellipse(float2 p, float2 r) {
+    float2 q = p / r;
+    float k = length(q);
+    float gradient = length(q / r);
+    return gradient > 0.0 ? k * (k - 1.0) / gradient : -min(r.x, r.y);
+}
+
+// Exact distance to a circular arc with round caps, symmetric about +y: arc = (radius, half
+// width, sin, cos of half the sweep). Beyond the end angle the nearest point is the end point.
+float distance_arc(float2 p, float4 arc) {
+    float2 q = float2(abs(p.x), p.y);
+    float2 end_direction = float2(arc.z, arc.w);
+    float d = arc.w * q.x > arc.z * q.y ? length(q - end_direction * arc.x) : abs(length(q) - arc.x);
+    return d - arc.y;
+}
+
 fragment ps_out ps_main(vs_out input) {
     ps_out output;
     if (input.kind == KIND_MSDF) {
@@ -178,7 +204,13 @@ fragment ps_out ps_main(vs_out input) {
         float2 offset = p - input.shape_a.xy;
         float c = input.shape_a.z, s = input.shape_a.w;
         float2 local = float2(c * offset.x + s * offset.y, c * offset.y - s * offset.x);   // inverse rotation
-        d = distance_round_box(local, input.shape_b.xy, input.shape_b.z);
+        if (input.kind == KIND_ELLIPSE) {
+            d = distance_ellipse(local, input.shape_b.xy);
+        } else if (input.kind == KIND_ARC) {
+            d = distance_arc(local, input.shape_b);
+        } else {
+            d = distance_round_box(local, input.shape_b.xy, input.shape_b.z);
+        }
     }
     float stroke = input.stroke_softness.x;
     if (stroke > 0.0) d = abs(d + stroke * 0.5) - stroke * 0.5;

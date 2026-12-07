@@ -264,7 +264,16 @@ static b32 asset_any_sprite(u32 sprite, bmf_asset_sprite_info* out) {
     return sprite >= (u32)BMF_TEX_GEN_ID_BASE ? bmf_tex_gen_sprite(sprite, out) : bmf_asset_sprite(sprite, out);
 }
 
+// A render target's id (bmf_draw_target, task B-01): draw2d owns them.
+static inline b32 asset_is_target(u32 sprite) {
+    return sprite >= (u32)BMF_DRAW_TARGET_ID_BASE && sprite < (u32)BMF_DRAW_TARGET_ID_BASE + BMF_DRAW_MAX_TARGETS;
+}
+
 void bmf_draw_sprite(i32 layer, u32 sprite, bmf_v2 center, bmf_v2 size, f32 rotation, bmf_color tint) {
+    if (asset_is_target(sprite)) {
+        bmf_draw2d_target_sprite(layer, sprite, center, size, rotation, tint);
+        return;
+    }
     bmf_asset_sprite_info info;
     b32 known = asset_any_sprite(sprite, &info);
     BMF_ASSERT(known && "bmf_draw_sprite: no sprite has this id (a texture asset of the pak, or BMF_TEX_GEN_ID_BASE + n added in init)");
@@ -273,6 +282,7 @@ void bmf_draw_sprite(i32 layer, u32 sprite, bmf_v2 center, bmf_v2 size, f32 rota
 }
 
 bmf_v2 bmf_sprite_size(u32 sprite) {
+    if (asset_is_target(sprite)) return bmf_draw2d_target_size(sprite);
     bmf_asset_sprite_info info;
     if (!asset_any_sprite(sprite, &info)) return bmf_v2_make(0.0f, 0.0f);
     return bmf_v2_make((f32)info.width, (f32)info.height);

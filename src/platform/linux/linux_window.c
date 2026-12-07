@@ -100,6 +100,8 @@ static struct {
     u64 keys_down[2];               // bit per bmf_key
     u32 mouse_buttons_down;         // bit per bmf_mouse_button
     f64 raw_dx, raw_dy;             // relative mouse motion summed during one poll
+    b32 captured;                   // the window system holds the mouse capture (task B-21a; X11 grab, Wayland lock)
+    b32 cursor_hidden;              // bmf_platform_mouse_show_cursor(0)
     struct { u32 id; b32 active; f32 x, y; } touches[BMF_POINTER_MAX];   // x, y: the last position
     bmf_linux_native_window native; // what bmf_platform_window_native returns
     b32 gpu_presents;               // the GPU presents into the surface (bmf_linux_window_gpu_presents, 3-27)
@@ -270,6 +272,7 @@ static void linux_input_release_all(void) {
 
 // Keyboard focus from the window system: FOCUS_GAINED once, or everything released then
 // FOCUS_LOST once. Repeated notifications of the same state send nothing.
+static void linux_capture_end_silently(void);
 static void linux_input_focus(b32 focused) {
     focused = focused != 0;
     if (focused == linux_window.focused) return;
@@ -277,6 +280,7 @@ static void linux_input_focus(b32 focused) {
     if (focused) {
         linux_push_simple(BMF_EVENT_FOCUS_GAINED);
     } else {
+        linux_capture_end_silently();   // the capture ends with the focus (FOCUS_LOST says so, task B-21a)
         linux_input_release_all();
         linux_window.raw_dx = 0.0;
         linux_window.raw_dy = 0.0;
@@ -311,6 +315,8 @@ static void linux_window_reset(void) {
     linux_window.keys_down[0] = linux_window.keys_down[1] = 0;
     linux_window.mouse_buttons_down = 0;
     linux_window.raw_dx = linux_window.raw_dy = 0.0;
+    linux_window.captured = 0;
+    linux_window.cursor_hidden = 0;
     bmf_memset(linux_window.touches, 0, sizeof linux_window.touches);
     bmf_memset(&linux_window.native, 0, sizeof linux_window.native);
     linux_window.gpu_presents = 0;
@@ -325,6 +331,24 @@ static b32 linux_wayland_open(const bmf_window_desc* desc);
 static void linux_wayland_close(void);
 static void linux_wayland_poll(void);
 static void linux_wayland_set_fullscreen(b32 fullscreen);
+static void linux_x11_capture(b32 capture);
+static void linux_x11_show_cursor(void);
+static void linux_wayland_capture(b32 capture);
+static void linux_wayland_show_cursor(void);
+static b32 linux_wayland_capture_pending(void);
+
+// A capture held, or asked for and not answered yet (Wayland's lock waits for the compositor).
+static b32 linux_capture_held(void) {
+    return linux_window.captured || (linux_window.system == LINUX_WINDOW_WAYLAND && linux_wayland_capture_pending());
+}
+
+// Ends a capture without MOUSE_RELEASED (focus loss: FOCUS_LOST follows and says it).
+static void linux_capture_end_silently(void) {
+    if (!linux_capture_held()) return;
+    if (linux_window.system == LINUX_WINDOW_X11) linux_x11_capture(0);
+    if (linux_window.system == LINUX_WINDOW_WAYLAND) linux_wayland_capture(0);
+    linux_window.captured = 0;
+}
 
 // The value of environment variable `name`, 0 when it is not set. O(environment).
 static const char* linux_env(const char* name) {
@@ -420,6 +444,33 @@ void bmf_platform_poll_events(void) {
         linux_window.raw_dy = 0.0;
     }
     if (linux_window.system != LINUX_WINDOW_NONE) linux_gamepad_poll(bmf_platform_time_ns());
+}
+
+// Mouse capture (task B-21a): X11 grabs the pointer confined to the window with an invisible
+// cursor (linux_x11.c), Wayland locks it (zwp_pointer_constraints_v1, linux_wayland.c); both keep
+// MOUSE_DELTA coming (XI2 raw motion, zwp_relative_pointer_v1) and answer with MOUSE_CAPTURED or
+// MOUSE_RELEASED (refused: unfocused, a grab of another client, no lock protocol).
+void bmf_platform_mouse_capture(b32 capture) {
+    if (linux_window.system == LINUX_WINDOW_NONE) return;
+    capture = capture != 0;
+    if (!capture) {
+        if (!linux_capture_held()) return;
+        if (linux_window.system == LINUX_WINDOW_X11) linux_x11_capture(0);
+        if (linux_window.system == LINUX_WINDOW_WAYLAND) linux_wayland_capture(0);
+        linux_window.captured = 0;
+        linux_push_simple(BMF_EVENT_MOUSE_RELEASED);
+        return;
+    }
+    if (linux_capture_held()) return;
+    if (!linux_window.focused) { linux_push_simple(BMF_EVENT_MOUSE_RELEASED); return; }
+    if (linux_window.system == LINUX_WINDOW_X11) linux_x11_capture(1);      // pushes the answer
+    if (linux_window.system == LINUX_WINDOW_WAYLAND) linux_wayland_capture(1);
+}
+
+void bmf_platform_mouse_show_cursor(b32 show) {
+    linux_window.cursor_hidden = show == 0;
+    if (linux_window.system == LINUX_WINDOW_X11) linux_x11_show_cursor();
+    if (linux_window.system == LINUX_WINDOW_WAYLAND) linux_wayland_show_cursor();
 }
 
 // bmf.h (task 1B-44, 1B-51): fullscreen is a web request (native windows are resized by the

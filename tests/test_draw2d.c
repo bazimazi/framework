@@ -559,6 +559,119 @@ static void test_draw2d_d3d11_sdf_sheet(bmf_test* t) {
 }
 #endif
 
+#if BMF_OS_WINDOWS   // D3D11
+// ---------------------------------------------------------------- B-04: ellipses and arcs
+// CPU twins of shaders/draw2d.bsl's distance_ellipse and distance_arc.
+static f32 draw2d_test_distance_ellipse(bmf_v2 p, bmf_v2 r) {
+    bmf_v2 q = bmf_v2_make(p.x / r.x, p.y / r.y);
+    f32 k = bmf_v2_length(q);
+    f32 gradient = bmf_v2_length(bmf_v2_make(q.x / r.x, q.y / r.y));
+    return gradient > 0.0f ? k * (k - 1.0f) / gradient : -bmf_fminf(r.x, r.y);
+}
+
+static f32 draw2d_test_distance_arc(bmf_v2 p, bmf_v4 arc) {
+    bmf_v2 q = bmf_v2_make(bmf_fabsf(p.x), p.y);
+    f32 d = arc.w * q.x > arc.z * q.y ? bmf_v2_length(bmf_v2_sub(q, bmf_v2_make(arc.z * arc.x, arc.w * arc.x))) : bmf_fabsf(bmf_v2_length(q) - arc.x);
+    return d - arc.y;
+}
+
+// Ellipses (filled, rotated, thin, a ring) and arcs (a quarter, more than half a turn, a full
+// turn, clockwise, thin) in white over black: the instances the submit calls write, rendered on
+// WARP, against a CPU evaluation of the same distances from the same instance fields.
+static void test_draw2d_d3d11_curves(bmf_test* t) {
+    enum { W = 128, H = 128 };
+    gpu_d3d11_test_init(t, 0, 0, 0, 1);
+    bmf_draw2d_desc desc = { 0 };
+    bmf_draw2d_init(&desc);
+    bmf_gpu_texture target = draw2d_test_target(W, H);
+    draw2d_test_begin_frame_pixels();
+    bmf_draw_ellipse(0, bmf_v2_make(24.0f, 20.0f), bmf_v2_make(18.0f, 9.0f), 0.0f, 0xFFFFFFFFu);
+    bmf_draw_ellipse(0, bmf_v2_make(68.0f, 22.0f), bmf_v2_make(20.0f, 8.5f), 0.6f, 0xFFFFFFFFu);
+    bmf_draw_ellipse(0, bmf_v2_make(108.0f, 20.0f), bmf_v2_make(3.0f, 15.0f), -0.3f, 0xFFFFFFFFu);
+    bmf_draw_ellipse_ring(0, bmf_v2_make(28.0f, 60.0f), bmf_v2_make(22.0f, 13.0f), 0.25f, 3.0f, 0xFFFFFFFFu);
+    bmf_draw_ellipse_ring(0, bmf_v2_make(86.0f, 60.0f), bmf_v2_make(30.0f, 6.0f), 0.0f, 1.5f, 0xFFFFFFFFu);
+    bmf_draw_arc(0, bmf_v2_make(22.0f, 104.0f), 14.0f, 0.0f, BMF_HALF_PI, 4.0f, 0xFFFFFFFFu);
+    bmf_draw_arc(0, bmf_v2_make(58.0f, 104.0f), 13.0f, -0.5f, 3.6f, 2.5f, 0xFFFFFFFFu);
+    bmf_draw_arc(0, bmf_v2_make(94.0f, 100.0f), 10.0f, 1.0f, 1.0f + BMF_TAU, 3.0f, 0xFFFFFFFFu);
+    bmf_draw_arc(0, bmf_v2_make(116.0f, 116.0f), 8.5f, 2.0f, 0.4f, 1.5f, 0xFFFFFFFFu);   // end < start: clockwise
+    bmf_draw_arc(0, bmf_v2_make(10.0f, 40.0f), 0.0f, 0.0f, 1.0f, 3.0f, 0xFFFFFFFFu);      // radius 0: nothing
+    bmf_draw_ellipse(0, bmf_v2_make(10.0f, 40.0f), bmf_v2_make(0.0f, 5.0f), 0.0f, 0xFFFFFFFFu);   // a zero radius: nothing
+    i32 instance_count = 9;
+    bmf_check_eq_i64(t, draw2d.count, instance_count, __FILE__, __LINE__, "zero radii draw nothing");
+    // The submitted instances (draw2d.c keeps them until the flush): the reference reads them.
+    static bmf_draw_instance shapes[9];
+    bmf_memcpy(shapes, draw2d.instances, sizeof shapes);
+    static const f32 strokes[9] = { 0.0f, 0.0f, 0.0f, 3.0f, 1.5f, 0.0f, 0.0f, 0.0f, 0.0f };
+    bmf_check(t, shapes[3].kind_corner == BMF_DRAW_KIND_ELLIPSE && shapes[3].stroke_softness == bmf_draw_f16(3.0f) && shapes[3].rotation == -0.25f &&
+                 shapes[3].size.x == 44.0f && shapes[3].size.y == 26.0f, __FILE__, __LINE__, "ellipse ring instance: full axes, negated rotation, stroke");
+    bmf_check(t, shapes[5].kind_corner == BMF_DRAW_KIND_ARC && shapes[5].extra.x == 14.0f && shapes[5].extra.y == 2.0f && shapes[5].size.x == 32.0f,
+              __FILE__, __LINE__, "arc instance: radius, half width, the circle's box");
+    bmf_gpu_begin_frame();
+    draw2d_test_begin_pass(target, (bmf_v4){ 0.0f, 0.0f, 0.0f, 1.0f });
+    bmf_draw2d_flush(W, H, BMF_GPU_FORMAT_RGBA8_UNORM);
+    bmf_gpu_end_pass();
+    bmf_gpu_end_frame();
+
+    static u8 actual[W * H * 4];
+    bmf_check_eq_i64(t, bmf_gpu_texture_read_begin(target), BMF_OK, __FILE__, __LINE__, "read_begin");
+    bmf_check_eq_i64(t, bmf_gpu_texture_read_end(actual, (i64)sizeof actual), BMF_OK, __FILE__, __LINE__, "read_end");
+    test_golden_image(t, "draw2d.curves", actual, W, H);   // tests/golden/d3d11 (task B-04)
+
+    static u8 expected[W * H * 4];
+    for (i32 y = 0; y < H; y++)
+        for (i32 x = 0; x < W; x++) {
+            bmf_v2 p = bmf_v2_make((f32)x + 0.5f, (f32)y + 0.5f);
+            f32 value = 0.0f;
+            for (i32 i = 0; i < instance_count; i++) {
+                const bmf_draw_instance* s = &shapes[i];
+                f32 sn, cs;
+                bmf_sincosf(s->rotation, &sn, &cs);
+                bmf_v2 o = bmf_v2_sub(p, s->position);
+                bmf_v2 local = bmf_v2_make(cs * o.x + sn * o.y, cs * o.y - sn * o.x);
+                f32 d;
+                if ((s->kind_corner & 0xFFu) == BMF_DRAW_KIND_ARC) {
+                    d = draw2d_test_distance_arc(local, s->extra);
+                } else {
+                    d = draw2d_test_distance_ellipse(local, bmf_v2_scale(s->size, 0.5f));
+                    if (strokes[i] > 0.0f) d = bmf_fabsf(d + strokes[i] * 0.5f) - strokes[i] * 0.5f;
+                }
+                f32 coverage = bmf_saturatef(0.5f - d);
+                value = coverage + value * (1.0f - coverage);
+            }
+            u8* px = &expected[(y * W + x) * 4];
+            px[0] = px[1] = px[2] = (u8)bmf_f32_to_i32(value * 255.0f + 0.5f);
+            px[3] = 255;
+        }
+    i32 max_difference = 0, edge_pixels = 0, lit = 0;
+    for (i32 i = 0; i < W * H * 4; i++) {
+        i32 difference = (i32)actual[i] - (i32)expected[i];
+        if (difference < 0) difference = -difference;
+        if (difference > max_difference) max_difference = difference;
+        if (i % 4 == 0 && expected[i] != 0 && expected[i] != 255) edge_pixels++;
+        if (i % 4 == 0 && expected[i] == 255) lit++;
+    }
+    char note[160];
+    bmf_fmt_buf(note, (i32)sizeof note, "max channel difference vs CPU reference %i; %i partially covered, %i fully covered pixels", max_difference, edge_pixels, lit);
+    bmf_test_note(t, note);
+    bmf_check(t, edge_pixels > 300 && lit > 600, __FILE__, __LINE__, "antialiased curves exist");
+    gpu_d3d11_test_compare(t, actual, expected, W, H, 1, "curves vs CPU reference", __LINE__);
+
+    // Geometry spot checks independent of the twins: the quarter arc (0 .. pi/2, CCW on screen:
+    // right to up) covers its middle (45 degrees: up-right) and not the opposite side; the
+    // clockwise arc from 2.0 down to 0.4 rad covers 1.2 rad; the filled ellipse's center is lit.
+    bmf_v2 mid = bmf_v2_make(22.0f + 14.0f * 0.70710678f, 104.0f - 14.0f * 0.70710678f);
+    bmf_v2 opposite = bmf_v2_make(22.0f - 14.0f * 0.70710678f, 104.0f + 14.0f * 0.70710678f);
+    bmf_v2 cw = bmf_v2_make(116.0f + 8.5f * bmf_cosf(1.2f), 116.0f - 8.5f * bmf_sinf(1.2f));
+    bmf_check(t, actual[((i32)mid.y * W + (i32)mid.x) * 4] > 200 && actual[((i32)opposite.y * W + (i32)opposite.x) * 4] < 10, __FILE__, __LINE__, "quarter arc: up-right lit, down-left dark");
+    bmf_check(t, actual[((i32)cw.y * W + (i32)cw.x) * 4] > 150, __FILE__, __LINE__, "clockwise arc covers its middle");
+    bmf_check(t, actual[(20 * W + 24) * 4] == 255, __FILE__, __LINE__, "filled ellipse center");
+
+    bmf_gpu_texture_destroy(target);
+    bmf_draw2d_shutdown();
+    bmf_gpu_shutdown();
+}
+#endif
+
 // ---------------------------------------------------------------- 1A-20c: cameras
 static b32 draw2d_test_near(bmf_v2 a, bmf_v2 b, f32 tolerance) { return bmf_fabsf(a.x - b.x) <= tolerance && bmf_fabsf(a.y - b.y) <= tolerance; }
 
@@ -1070,3 +1183,229 @@ static void test_draw2d_gather_avx2_twin(bmf_test* t) {
     bmf_test_note(t, "not x64: the baseline path only");
 #endif
 }
+
+// ---------------------------------------------------------------- render targets (task B-01)
+// Null backend, view 128 x 96 at DPI 2: routing, the target's view for cameras and clips, the
+// target sprite, passes and draws per frame, the texture kept for the same size and replaced
+// (old one destroyed at the next begin_frame) for another, an empty target still cleared, and
+// a frame without targets as before.
+static void test_draw2d_target_null(bmf_test* t) {
+    draw2d_test_init_null(0);
+    bmf_draw2d_view view = { 128, 96, 2.0f };
+    u32 target = BMF_DRAW_TARGET_ID_BASE + 1;
+    bmf_gpu_texture main_target = draw2d_test_target(128, 96);
+    bmf_camera screen = bmf_camera_screen_default();
+    i32 textures_before = bmf_gpu_get_stats().textures;
+    u32 first_texture = 0;
+    for (i32 frame = 0; frame < 4; frame++) {
+        bmf_draw2d_begin_frame(draw2d_test_frame_arena(), view);
+        bmf_v2 size = frame < 2 ? bmf_v2_make(40.0f, 30.0f) : bmf_v2_make(50.0f, 30.0f);   // frame 2: another size
+        bmf_draw_circle(1, bmf_v2_make(0.0f, 0.0f), 0.25f, 0xFFFFFFFFu);                    // the view
+        if (frame < 3) {
+            bmf_draw_target(target, 2, 3, size, 0x00000000u);
+            bmf_check(t, bmf_sprite_size(target).x == size.x && bmf_sprite_size(target).y == size.y, __FILE__, __LINE__, "sprite size = the target's size");
+            bmf_check(t, bmf_sprite_size(BMF_DRAW_TARGET_ID_BASE).x == 0.0f, __FILE__, __LINE__, "a target not set this frame has no size");
+            bmf_draw_target(BMF_DRAW_TARGET_ID_BASE + 3, 9, 9, bmf_v2_make(8.0f, 8.0f), 0x102030FFu);   // empty: cleared only
+        }
+        i32 before = draw2d.count;
+        bmf_draw_circle(2, bmf_v2_make(0.0f, 0.0f), 0.25f, 0xFFFFFFFFu);
+        bmf_draw_camera_push(3, &screen);
+        bmf_draw_rect(3, bmf_v2_make(5.0f, 5.0f), bmf_v2_make(2.0f, 2.0f), 0.0f, 0xFF0000FFu);
+        bmf_draw_set_clip(3, bmf_rect_make(30.0f, 20.0f, 100.0f, 100.0f));
+        bmf_draw_rect(3, bmf_v2_make(35.0f, 25.0f), bmf_v2_make(4.0f, 4.0f), 0.0f, 0x00FF00FFu);
+        bmf_draw_camera_push(5, &screen);
+        if (frame < 3) bmf_draw_sprite(5, target, bmf_v2_make(32.0f, 24.0f), size, 0.0f, 0xFFFFFF80u);
+        bmf_draw_rect(0, bmf_v2_make(1.0f, 1.0f), bmf_v2_make(2.0f, 2.0f), 0.0f, 0x0000FFFFu);
+        const bmf_draw_instance* d = &draw2d.instances[before];
+        if (frame == 0) {
+            // Target layers: the world camera's origin at the target's center (80 x 60 pixels), the
+            // screen camera from its top-left, both at DPI 2; the clip clamped to the target.
+            bmf_check(t, d[0].position.x == 40.0f && d[0].position.y == 30.0f && d[0].size.x == 64.0f, __FILE__, __LINE__, "world camera on a target: its center, DPI 2");
+            bmf_check(t, d[1].position.x == 10.0f && d[1].position.y == 10.0f && d[1].size.x == 4.0f, __FILE__, __LINE__, "screen camera on a target");
+            bmf_gpu_scissor clip = draw2d.clips[draw2d.layer_clip[3]];
+            bmf_check(t, clip.x == 60 && clip.y == 40 && clip.w == 20 && clip.h == 20, __FILE__, __LINE__, "a clip on a target's layer is clamped to the target");
+            bmf_check(t, d[3].kind_corner == BMF_DRAW_KIND_SPRITE && d[3].extra.x == 0.0f && d[3].extra.w == 1.0f && d[3].position.x == 64.0f &&
+                      d[3].size.x == 80.0f && d[3].color == 0xFFFFFF80u, __FILE__, __LINE__, "the target as a sprite: uv 0..1, view pixels");
+            first_texture = draw2d.targets[1].texture.id;
+            bmf_check_eq_u64(t, draw2d.keys[before + 3] >> BMF_DRAW_KEY_TEXTURE_SHIFT & 0xFFFu, first_texture >> BMF_HANDLE_GENERATION_BITS, __FILE__, __LINE__,
+                             "the sprite's key holds the target texture's slot");
+        }
+        if (frame == 1) bmf_check_eq_u64(t, draw2d.targets[1].texture.id, first_texture, __FILE__, __LINE__, "the same size keeps the texture");
+        if (frame == 2) {
+            bmf_check(t, draw2d.targets[1].texture.id != first_texture && draw2d.targets[1].width == 100, __FILE__, __LINE__, "another size: a new texture");
+            bmf_check_eq_i64(t, bmf_gpu_get_stats().textures, textures_before + 3, __FILE__, __LINE__, "the old texture lives until the next begin_frame");
+        }
+        bmf_gpu_begin_frame();
+        bmf_draw2d_flush_targets();
+        draw2d_test_begin_pass(main_target, (bmf_v4){ 0.0f, 0.0f, 0.0f, 1.0f });
+        bmf_draw2d_flush(128, 96, BMF_GPU_FORMAT_RGBA8_UNORM);
+        bmf_gpu_end_pass();
+        bmf_gpu_end_frame();
+        bmf_gpu_stats stats = bmf_gpu_get_stats();
+        if (frame < 3) {
+            // Target 1: layer 2 circle + layer 3 rect (one white run), the clipped rect = 2 draws;
+            // target 3: nothing; the view: layers 0-1 white, layer 5 sprite = 2 draws.
+            bmf_check(t, stats.passes == 3 && stats.draws == 4 && stats.instances == 6, __FILE__, __LINE__, "three passes (two targets, the view), four draws");
+            bmf_check(t, bmf_draw2d_get_stats().batches == 4 && bmf_draw2d_get_stats().instances == 6, __FILE__, __LINE__, "draw2d stats cover the targets' passes");
+        } else {
+            // No target: layers 2 and 3 draw into the view again (one white run 0-3, the clipped rect).
+            bmf_check(t, stats.passes == 1 && stats.draws == 2 && stats.instances == 5, __FILE__, __LINE__, "no target: one pass as before");
+            bmf_check_eq_i64(t, bmf_gpu_get_stats().textures, textures_before + 2, __FILE__, __LINE__, "the replaced texture was destroyed");
+        }
+    }
+    bmf_gpu_texture_destroy(main_target);
+    draw2d_test_shutdown();
+}
+
+// Expected crash: a target drawn as a sprite in a frame that did not set it.
+static void test_draw2d_target_unset_sprite(bmf_test* t) {
+    draw2d_test_init_null(0);
+    bmf_draw2d_view view = { 64, 64, 1.0f };
+    bmf_draw2d_begin_frame(draw2d_test_frame_arena(), view);
+    bmf_draw_sprite(0, BMF_DRAW_TARGET_ID_BASE, bmf_v2_make(0.0f, 0.0f), bmf_v2_make(1.0f, 1.0f), 0.0f, 0xFFFFFFFFu);
+    draw2d_test_shutdown();
+}
+
+// Expected crash: two targets' layer ranges overlap.
+static void test_draw2d_target_overlap(bmf_test* t) {
+    draw2d_test_init_null(0);
+    bmf_draw2d_view view = { 64, 64, 1.0f };
+    bmf_draw2d_begin_frame(draw2d_test_frame_arena(), view);
+    bmf_draw_target(BMF_DRAW_TARGET_ID_BASE, 1, 4, bmf_v2_make(8.0f, 8.0f), 0);
+    bmf_draw_target(BMF_DRAW_TARGET_ID_BASE + 1, 4, 6, bmf_v2_make(8.0f, 8.0f), 0);
+    draw2d_test_shutdown();
+}
+
+// Expected crash: a target set after shapes were drawn on its layers.
+static void test_draw2d_target_late(bmf_test* t) {
+    draw2d_test_init_null(0);
+    bmf_draw2d_view view = { 64, 64, 1.0f };
+    bmf_draw2d_begin_frame(draw2d_test_frame_arena(), view);
+    bmf_draw_circle(3, bmf_v2_make(0.0f, 0.0f), 0.1f, 0xFFFFFFFFu);
+    bmf_draw_target(BMF_DRAW_TARGET_ID_BASE, 2, 4, bmf_v2_make(8.0f, 8.0f), 0);
+    draw2d_test_shutdown();
+}
+
+#if BMF_OS_WINDOWS   // D3D11
+// A scene for the target test on layers `base` and base + 1 (128 x 96 view or target): a screen
+// camera on the first (a rotated rect, a translucent circle, text, a sprite, a clipped line) and
+// the default world camera on the second (a ring at the origin, a rotated bar).
+static void draw2d_test_target_scene(i32 base, bmf_gpu_texture texture) {
+    bmf_camera screen = bmf_camera_screen_default();
+    bmf_draw_camera_push(base, &screen);
+    bmf_draw_rect(base, bmf_v2_make(40.0f, 30.0f), bmf_v2_make(60.0f, 18.0f), 0.5f, 0xE05050FFu);
+    bmf_draw_circle(base, bmf_v2_make(70.0f, 40.0f), 22.0f, 0x50C0E0A0u);
+    bmf_draw_text(base, bmf_v2_make(6.0f, 70.0f), 16.0f, 0.0f, 0xFFFFFFFFu, BMF_TEXT_ALIGN_LEFT, bmf_str_from_cstr("TARGET"));
+    bmf_draw_texture(base, texture, bmf_rect_make(0.0f, 0.0f, 1.0f, 1.0f), bmf_v2_make(104.0f, 20.0f), bmf_v2_make(24.0f, 20.0f), 0.3f, 0xFFFFFFFFu);
+    bmf_draw_set_clip(base, bmf_rect_make(80.0f, 56.0f, 40.0f, 30.0f));
+    bmf_draw_line(base, bmf_v2_make(70.0f, 90.0f), bmf_v2_make(126.0f, 50.0f), 5.0f, 0xF0E040FFu);
+    bmf_draw_ring(base + 1, bmf_v2_make(0.0f, 0.0f), 0.4f, 0.08f, 0x80FF80FFu);
+    bmf_draw_rect(base + 1, bmf_v2_make(0.3f, -0.5f), bmf_v2_make(0.9f, 0.1f), -0.4f, 0xC080FFFFu);
+}
+
+// A background of six vertical bands on layer 0 (opaque).
+static void draw2d_test_target_background(void) {
+    bmf_camera screen = bmf_camera_screen_default();
+    bmf_draw_camera_push(0, &screen);
+    static const u32 bands[6] = { 0x203060FFu, 0x305080FFu, 0x407060FFu, 0x606030FFu, 0x704050FFu, 0x303030FFu };
+    for (i32 i = 0; i < 6; i++) bmf_draw_rect(0, bmf_v2_make(10.5f + 21.0f * (f32)i, 48.0f), bmf_v2_make(21.0f, 96.0f), 0.0f, bands[i]);
+}
+
+// Renders one frame of `mode` into `target`, cleared to `clear`, and reads it back.
+static const u8* draw2d_test_target_render(bmf_test* t, bmf_gpu_texture target, bmf_v4 clear, i32 mode, bmf_gpu_texture texture) {
+    static u8 pixels[128 * 96 * 4];
+    bmf_draw2d_view view = { 128, 96, 1.0f };
+    bmf_draw2d_begin_frame(draw2d_test_frame_arena(), view);
+    bmf_camera screen = bmf_camera_screen_default();
+    u32 id = BMF_DRAW_TARGET_ID_BASE;
+    if (mode == 0) {                       // the scene drawn into the view
+        draw2d_test_target_scene(1, texture);
+    } else if (mode == 1) {                // the scene into a view-sized target (opaque black), shown whole
+        bmf_draw_target(id, 1, 2, bmf_v2_make(128.0f, 96.0f), 0x000000FFu);
+        draw2d_test_target_scene(1, texture);
+        bmf_draw_camera_push(10, &screen);
+        bmf_draw_sprite(10, id, bmf_v2_make(64.0f, 48.0f), bmf_v2_make(128.0f, 96.0f), 0.0f, 0xFFFFFFFFu);
+    } else if (mode == 2) {                // the background alone
+        draw2d_test_target_background();
+    } else if (mode == 3) {                // crossfade: the scene (transparent target) at alpha 0x80 over the background
+        bmf_draw_target(id, 1, 2, bmf_v2_make(128.0f, 96.0f), 0);
+        draw2d_test_target_background();
+        draw2d_test_target_scene(1, texture);
+        bmf_draw_camera_push(10, &screen);
+        bmf_draw_sprite(10, id, bmf_v2_make(64.0f, 48.0f), bmf_v2_make(128.0f, 96.0f), 0.0f, 0xFFFFFF80u);
+    } else {                               // the golden: two small targets drawn turned, scaled and tinted
+        draw2d_test_target_background();
+        bmf_draw_target(id + 2, 20, 21, bmf_v2_make(64.0f, 48.0f), 0x101820E0u);
+        bmf_draw_target(id + 0, 30, 30, bmf_v2_make(32.0f, 32.0f), 0);
+        draw2d_test_target_scene(20, texture);   // the 128 x 96 scene placed in a 64 x 48 target: cut at its edges
+        bmf_draw_circle(30, bmf_v2_make(0.0f, 0.0f), 0.2f, 0xFFD040FFu);
+        bmf_draw_ring(30, bmf_v2_make(0.0f, 0.0f), 0.25f, 0.03f, 0xFFFFFFFFu);
+        bmf_draw_camera_push(40, &screen);
+        bmf_draw_sprite(40, id + 2, bmf_v2_make(40.0f, 34.0f), bmf_v2_make(64.0f, 48.0f), 0.2f, 0xFFFFFFFFu);
+        bmf_draw_sprite(40, id + 2, bmf_v2_make(96.0f, 70.0f), bmf_v2_make(48.0f, 36.0f), -0.3f, 0xFFA0A0C0u);
+        bmf_draw_sprite(41, id + 0, bmf_v2_make(0.0f, 0.0f), bmf_v2_make(1.0f, 1.0f), 0.0f, 0xFFFFFFFFu);   // world camera: 64 px at the center
+    }
+    bmf_gpu_begin_frame();
+    bmf_draw2d_flush_targets();
+    draw2d_test_begin_pass(target, clear);
+    bmf_draw2d_flush(128, 96, BMF_GPU_FORMAT_RGBA8_UNORM);
+    bmf_gpu_end_pass();
+    bmf_gpu_end_frame();
+    bmf_check_eq_i64(t, bmf_gpu_texture_read_begin(target), BMF_OK, __FILE__, __LINE__, "read_begin");
+    bmf_check_eq_i64(t, bmf_gpu_texture_read_end(pixels, (i64)sizeof pixels), BMF_OK, __FILE__, __LINE__, "read_end");
+    return pixels;
+}
+
+// Exact pixels on WARP: a scene drawn into a view-sized target and shown whole equals the scene
+// drawn directly (within 1: the sprite's interpolated uv); a crossfade (the scene in a
+// transparent target at tint alpha a over a background) equals scene x a + background x (1 -
+// scene alpha x a) computed from the separate images (within 2: two 8-bit roundings); and the
+// golden draw2d.target (small targets turned, scaled, tinted, a world-camera target).
+static void test_draw2d_d3d11_target(bmf_test* t) {
+    enum { W = 128, H = 96 };
+    gpu_d3d11_test_init(t, 0, 0, 0, 1);
+    bmf_draw2d_desc desc = { 0 };
+    bmf_draw2d_init(&desc);
+    static const u8 texels[16] = { 255, 80, 80, 255,   80, 255, 80, 255,   80, 80, 255, 255,   255, 255, 80, 255 };
+    bmf_gpu_texture_desc texture_desc = { BMF_GPU_FORMAT_RGBA8_UNORM, BMF_GPU_TEXTURE_SAMPLED, 2, 2, texels, "texels" };
+    bmf_gpu_texture texture = bmf_gpu_texture_create(&texture_desc);
+    bmf_gpu_texture target = draw2d_test_target(W, H);
+    bmf_v4 black = { 0.0f, 0.0f, 0.0f, 1.0f }, clear = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    static u8 direct[W * H * 4], background[W * H * 4], scene[W * H * 4], expected[W * H * 4];
+    bmf_memcpy(direct, draw2d_test_target_render(t, target, black, 0, texture), sizeof direct);
+    const u8* through = draw2d_test_target_render(t, target, black, 1, texture);
+    i32 max_diff = 0, lit = 0;
+    for (i32 i = 0; i < W * H * 4; i++) {
+        i32 diff = direct[i] > through[i] ? direct[i] - through[i] : through[i] - direct[i];
+        if (diff > max_diff) max_diff = diff;
+        if ((i & 3) == 0 && (direct[i] || direct[i + 1] || direct[i + 2])) lit++;
+    }
+    bmf_check(t, max_diff <= 1 && lit > 2000, __FILE__, __LINE__, "through a target = drawn directly (within 1)");
+    bmf_check_eq_i64(t, bmf_gpu_get_stats().passes, 2, __FILE__, __LINE__, "two passes: the target, then the view");
+
+    bmf_memcpy(background, draw2d_test_target_render(t, target, black, 2, texture), sizeof background);
+    bmf_memcpy(scene, draw2d_test_target_render(t, target, clear, 0, texture), sizeof scene);   // premultiplied over transparent
+    f32 a = 128.0f / 255.0f;
+    for (i32 i = 0; i < W * H; i++) {
+        f32 scene_alpha = (f32)scene[i * 4 + 3] / 255.0f;
+        for (i32 c = 0; c < 4; c++) {
+            f32 v = (f32)scene[i * 4 + c] * a + (f32)background[i * 4 + c] * (1.0f - scene_alpha * a);
+            expected[i * 4 + c] = (u8)bmf_f32_to_i32(bmf_fminf(255.0f, bmf_floorf(v + 0.5f)));
+        }
+    }
+    gpu_d3d11_test_compare(t, draw2d_test_target_render(t, target, black, 3, texture), expected, W, H, 2, "crossfade = scene x a + background x (1 - scene alpha x a)", __LINE__);
+
+    const u8* golden = draw2d_test_target_render(t, target, black, 4, texture);
+    bmf_check_eq_i64(t, bmf_gpu_get_stats().passes, 3, __FILE__, __LINE__, "three passes: two targets, then the view");
+    test_golden_image(t, "draw2d.target", golden, W, H);
+    char note[128];
+    bmf_fmt_buf(note, (i32)sizeof note, "through a target vs direct: max channel difference %i over %i lit pixels", max_diff, lit);
+    bmf_test_note(t, note);
+
+    bmf_gpu_texture_destroy(target);
+    bmf_gpu_texture_destroy(texture);
+    bmf_draw2d_shutdown();
+    bmf_gpu_shutdown();
+}
+#endif

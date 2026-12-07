@@ -92,6 +92,37 @@ static void test_golden_lint_arg_order(bmf_test* t) {
     };
     for (i32 i = 0; i < (i32)(sizeof expected_pointers / sizeof expected_pointers[0]); i++)
         bmf_check(t, bmf_str_find(bmf_str_from_cstr(report), bmf_str_from_cstr(expected_pointers[i]), 0) >= 0, __FILE__, __LINE__, expected_pointers[i]);
+    // An argument reading a variable whose address another argument passes to a non-const pointer
+    // parameter (task 3-91, 3-30's `bmf_check(t, f(&why), ..., why)`: win64 reads `why` first).
+    const char* addresses =
+        "b32 check_apk(why_text* why);\n"                                      // 1: non-const pointer
+        "void read_into(i32* out);\n"                                          // 2
+        "i32 peek_at(const i32* p);\n"                                         // 3: const: reads only
+        "bmf_check(t, check_apk(&why), __FILE__, __LINE__, why);\n"            // 4: flagged
+        "i32 a = sum(x, read_into(&x));\n"                                     // 5: flagged
+        "i32 b = sum(&x, read_into(&x));\n"                                    // 6: fine (an address, not a read)
+        "i32 c = sum(x, peek_at(&x));\n"                                       // 7: fine (const)
+        "i32 d = sum(y_x + q.x + q->x, read_into(&x));\n"                      // 8: fine (other names, members)
+        "i32 e = sum((i32)sizeof x, read_into(&x));\n"                         // 9: fine (sizeof)
+        "i32 f = sum(s.count * 2, wrap(read_into(&s.count)));\n"               // 10: flagged (a member, nested)
+        "i32 g = sum(p->n, read_into(&p->n));\n"                               // 11: flagged
+        "i32 h = sum(x(1), read_into(&x));\n"                                  // 12: fine (a call named x)
+        "i32 k = read_into(&x) + x;\n"                                         // 13: fine (one expression)
+        "i32 m = sum(read_into(&x), 1) + x;\n"                                 // 14: fine (x is not an argument)
+        "i32 n = sum(x, other(&x));\n"                                         // 15: fine (other: no declaration)
+        "i32 o = sum(s.count, read_into(&s.total));\n"                         // 16: fine (another member)
+        "i32 r = sum(y && x, read_into(&x));\n";                               // 17: flagged (`&&` reads)
+    findings = golden_lint_arg_order_source("q.c", addresses, bmf_cstr_len(addresses), report, (i32)sizeof report);
+    bmf_check_eq_i64(t, findings, 5, __FILE__, __LINE__, report);
+    const char* expected_addresses[] = {
+        "q.c:4: bmf_check(...): an argument reads 'why' while another passes '&why' to a non-const pointer parameter (check_apk)",
+        "q.c:5: sum(...): an argument reads 'x' while another passes '&x' to a non-const pointer parameter (read_into)",
+        "q.c:10: sum(...): an argument reads 's.count' while another passes '&s.count' to a non-const pointer parameter (read_into)",
+        "q.c:11: sum(...): an argument reads 'p->n' while another passes '&p->n' to a non-const pointer parameter (read_into)",
+        "q.c:17: sum(...): an argument reads 'x' while another passes '&x' to a non-const pointer parameter (read_into)",
+    };
+    for (i32 i = 0; i < (i32)(sizeof expected_addresses / sizeof expected_addresses[0]); i++)
+        bmf_check(t, bmf_str_find(bmf_str_from_cstr(report), bmf_str_from_cstr(expected_addresses[i]), 0) >= 0, __FILE__, __LINE__, expected_addresses[i]);
 }
 
 // ---------------------------------------------------------------- golden.lint_fp_mode

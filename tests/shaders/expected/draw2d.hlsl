@@ -19,6 +19,8 @@ static const uint KIND_TRIANGLE = 3u;
 static const uint KIND_SPRITE = 4u;
 static const uint KIND_GLYPH = 5u;
 static const uint KIND_MSDF = 6u;
+static const uint KIND_ELLIPSE = 7u;
+static const uint KIND_ARC = 8u;
 
 struct vs_in {
     float2 position : ATTR0;
@@ -82,6 +84,9 @@ vs_out vs_main(vs_in input) {
         if (kind == KIND_CIRCLE) {
             output.shape_a = float4(input.position, 0.0f, 0.0f);
             output.shape_b = float4(half_size.x, 0.0f, 0.0f, 0.0f);
+        } else if (kind == KIND_ARC) {
+            output.shape_a = float4(input.position, c, s);
+            output.shape_b = input.extra;
         } else {
             output.shape_a = float4(input.position, c, s);
             float corner_field = _bmf_unpack_half2(input.kind_corner).y;
@@ -131,6 +136,20 @@ float distance_triangle(float2 p, float2 p0, float2 p1, float2 p2) {
     return (d.y > 0.0f) ? (-sqrt(d.x)) : sqrt(d.x);
 }
 
+float distance_ellipse(float2 p, float2 r) {
+    float2 q = p / r;
+    float k = length(q);
+    float gradient = length(q / r);
+    return (gradient > 0.0f) ? ((k * (k - 1.0f)) / gradient) : (-min(r.x, r.y));
+}
+
+float distance_arc(float2 p, float4 arc) {
+    float2 q = float2(abs(p.x), p.y);
+    float2 end_direction = float2(arc.z, arc.w);
+    float d = ((arc.w * q.x) > (arc.z * q.y)) ? length(q - (end_direction * arc.x)) : abs(length(q) - arc.x);
+    return d - arc.y;
+}
+
 ps_out ps_main(vs_out input) {
     ps_out output = (ps_out)0;
     if (input.kind == KIND_MSDF) {
@@ -153,7 +172,13 @@ ps_out ps_main(vs_out input) {
         float c = input.shape_a.z;
         float s = input.shape_a.w;
         float2 local = float2((c * offset.x) + (s * offset.y), (c * offset.y) - (s * offset.x));
-        d = distance_round_box(local, input.shape_b.xy, input.shape_b.z);
+        if (input.kind == KIND_ELLIPSE) {
+            d = distance_ellipse(local, input.shape_b.xy);
+        } else if (input.kind == KIND_ARC) {
+            d = distance_arc(local, input.shape_b);
+        } else {
+            d = distance_round_box(local, input.shape_b.xy, input.shape_b.z);
+        }
     }
     float stroke = input.stroke_softness.x;
     if (stroke > 0.0f) {

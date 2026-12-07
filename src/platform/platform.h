@@ -357,12 +357,14 @@ void bmf_platform_control_socket_close(void);
 // the device (win32: WASAPI shared mode, event driven; channel mapping in bmf, other sample rates
 // and sample formats through the WASAPI converter; Linux: a PipeWire stream, else the ALSA
 // "default" PCM, both converting to the device themselves; Android: an AAudio stream, which
-// converts too, task 3-34). Without a usable device (none present,
+// converts too, task 3-34; macOS and iOS: an output AudioUnit (the default output, RemoteIO on
+// iOS) whose own converter takes the stream to the device, task 3-44). Without a usable device (none present,
 // unplugged, or `null_device`), the thread keeps calling the callback at real-time pace and
 // discards the output, so the producer side behaves the same; it retries the default device every
 // BMF_AUDIO_RETRY_MS and at once when the system's default device changes (win32: endpoint
 // notifications; Linux: PipeWire and the ALSA default follow the default device themselves;
-// Android: AAudio's error callback, e.g. headphones unplugged), and reopens the stream when the
+// Android: AAudio's error callback, e.g. headphones unplugged; macOS: a CoreAudio listener on the
+// default output device; iOS: AVAudioSession's route changes), and reopens the stream when the
 // device is invalidated or stalls.
 enum {
     BMF_AUDIO_SAMPLE_RATE = 48000,
@@ -391,6 +393,7 @@ typedef enum bmf_audio_mode {
     BMF_AUDIO_MODE_PIPEWIRE = 5,     // Linux: a PipeWire pw_stream (task 3-28)
     BMF_AUDIO_MODE_ALSA = 6,         // Linux: the ALSA "default" PCM, written from the audio thread (task 3-28)
     BMF_AUDIO_MODE_AAUDIO = 7,       // Android: an AAudio stream with a data callback (task 3-34)
+    BMF_AUDIO_MODE_COREAUDIO = 8,    // macOS and iOS: an output AudioUnit with a render callback (task 3-44)
 } bmf_audio_mode;
 
 typedef struct bmf_audio_stats {
@@ -428,7 +431,8 @@ void bmf_platform_audio_reopen(void);
 // Lowercase name of a key ("a", "1", "space", "left_shift", "kp_enter", "f12"), the spelling the
 // control protocol uses (1A-31). BMF_KEY_NONE and out-of-range values give "none". O(1).
 const char* bmf_key_name(bmf_key key);
-// Inverse of bmf_key_name; BMF_KEY_NONE for an unknown name. O(BMF_KEY_COUNT).
+// Inverse of bmf_key_name, ASCII letters in any case ("F", "Left_Shift"); BMF_KEY_NONE for an
+// unknown name. O(BMF_KEY_COUNT).
 bmf_key bmf_key_from_name(bmf_str name);
 
 typedef enum bmf_mouse_button {
@@ -543,6 +547,33 @@ bmf_file_map bmf_android_pak(void);
 void bmf_android_window_gpu_presents(b32 presents, void (*window_lost)(void));
 #endif
 
+// macOS and iOS (task 3-42, src/platform/apple/apple_core.c). bmf_platform_exe_dir is the data
+// folder there (A-20): inside a macOS bundle ~/Library/Application Support/<X>/ for <X>.app, on
+// iOS the app's Documents/, else the exe folder; game.pak's folder is bmf_apple_resource_dir
+// (<X>.app/Contents/Resources/ in a macOS bundle, else the exe folder), with the same return rule.
+// bmf_apple_exe_path: the exe's own path (dyld's executable_path). The stack guards (bytes of
+// PROT_NONE): the kernel's below the main stack (hard minus soft RLIMIT_STACK; 0 when unknown),
+// bmf's below every thread it starts, and the frame limit every Apple build enforces
+// (-Wframe-larger-than). bmf_apple_futex_native(0) switches the futex to its condition-variable
+// fallback (tests; only while no thread waits) and returns the previous mode. Any thread. O(path).
+#if BMF_OS_MACOS || BMF_OS_IOS
+i32 bmf_apple_resource_dir(char* out, i32 capacity);
+const char* bmf_apple_exe_path(void);
+u64 bmf_apple_main_stack_guard(void);
+u64 bmf_apple_thread_stack_guard(void);
+u64 bmf_apple_frame_limit(void);
+b32 bmf_apple_futex_native(b32 native);
+#endif
+
+// macOS (task 3-42, macos_window.c): what bmf_platform_window_native points at while the window
+// is open. The Metal backend (3-43) presents into `metal_layer` (a CAMetalLayer*; it sets the
+// device, pixel format and drawable size) and reads the backing scale from the window's size.
+typedef struct bmf_apple_native_window {
+    void* ns_window;     // NSWindow*
+    void* view;          // our BmfView (NSView subclass), layer-backed by metal_layer
+    void* metal_layer;   // CAMetalLayer*
+} bmf_apple_native_window;
+
 typedef enum bmf_event_type {
     BMF_EVENT_NONE = 0,
     BMF_EVENT_KEY_DOWN,              // key; repeat = 1 for auto-repeat
@@ -564,6 +595,10 @@ typedef enum bmf_event_type {
     BMF_EVENT_SUSPENDED,             // minimized: stop rendering
     BMF_EVENT_RESUMED,               // restored from minimized
     BMF_EVENT_CLOSE_REQUESTED,       // the user closed the window; the engine decides what happens
+    BMF_EVENT_MOUSE_LEAVE,           // the mouse left the view (task B-07); the next MOUSE_MOVE is it coming back
+    BMF_EVENT_MOUSE_CAPTURED,        // the window holds the mouse capture now (task B-21a, bmf_platform_mouse_capture)
+    BMF_EVENT_MOUSE_RELEASED,        // the capture ended: released on request, refused, or ended by the system
+                                     // (Escape in a browser, another grab); FOCUS_LOST ends it too, without this event
     BMF_EVENT_TYPE_COUNT
 } bmf_event_type;
 
@@ -585,6 +620,22 @@ typedef struct bmf_event {
 } bmf_event;
 
 enum { BMF_EVENT_QUEUE_CAPACITY = 1024 };
+
+// Mouse capture (task B-21a; bmf.h bmf_mouse_capture, which the engine forwards here only when the
+// request changes and the window has the focus). capture = 1: hide the cursor over the window and
+// hold it there (Windows: ClipCursor to the client area's middle; X11: a grab confined to the
+// window; Wayland: zwp_locked_pointer_v1; the web: Pointer Lock, requested at once and again at
+// the next pointer or key event, since browsers need a user gesture; macOS: the cursor dissociated
+// from the mouse), keep reporting MOUSE_DELTA, and push MOUSE_CAPTURED once it holds it, or
+// MOUSE_RELEASED when it cannot. capture = 0: let it go and push MOUSE_RELEASED. The platform ends a
+// capture itself at focus loss (FOCUS_LOST, no MOUSE_RELEASED) and when the system takes it (pushes
+// MOUSE_RELEASED). Platforms without a mouse cursor (Android, iOS) push MOUSE_RELEASED for a
+// request. No window: nothing. Main thread only. O(1).
+void bmf_platform_mouse_capture(b32 capture);
+// Shows or hides the cursor while it is over the window (bmf.h bmf_mouse_show_cursor; a capture
+// hides it whatever this says). Kept across captures; nothing without a window or a cursor.
+// Main thread only. O(1).
+void bmf_platform_mouse_show_cursor(b32 show);
 
 // Reads OS messages and gamepads and appends the resulting events to the queue. Raw mouse motion
 // is summed into at most one MOUSE_DELTA per poll. Main thread only. O(pending messages).

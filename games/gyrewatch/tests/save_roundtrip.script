@@ -1,0 +1,121 @@
+# gyrewatch: settings, controls and bindings survive a save round trip. Part 1 (no save file yet):
+# mouse clicks on the title's Settings, the music slider (2) and the "Large" text chip; keyboard
+# turns screen shake off; Controls: a click on the "Steer" chip, mouse speed 8 and invert on by
+# keyboard, a click on the Pulse key row and R pressed. Leaving each screen saves. `restart` runs init
+# again, which reads the save: part 2 checks every value, shows Controls in large text, and the
+# rebound R pulses in play (no Pulse Ring yet, so the toast says so).
+seed 7
+size 640x360
+flags --save tests/save_roundtrip.sav
+step 10
+expect load_result 0
+pointer 0 150 219 move screen mouse
+step 2
+expect focus_id 2
+pointer 0 150 219 down screen mouse
+step 1
+pointer 0 150 219 up screen mouse
+step 2
+expect screen 2
+pointer 0 325 134 move screen mouse
+step 2
+pointer 0 325 134 down screen mouse
+step 1
+pointer 0 325 134 up screen mouse
+step 2
+expect profile.music_volume 2
+pointer 0 500 180 move screen mouse
+step 2
+pointer 0 500 180 down screen mouse
+step 1
+pointer 0 500 180 up screen mouse
+step 2
+expect profile.text_size 2
+press down 1
+step 2
+press left 1
+step 2
+expect profile.shake 0
+press back 1
+step 2
+expect screen 0
+expect save_requests 1
+press down 1
+step 2
+press confirm 1
+step 2
+expect screen 3
+pointer 0 560 88 move screen mouse
+step 2
+pointer 0 560 88 down screen mouse
+step 1
+pointer 0 560 88 up screen mouse
+step 2
+expect profile.mouse_mode 1
+press down 1
+step 2
+press right 1
+step 2
+press right 1
+step 2
+press right 1
+step 2
+expect profile.mouse_sens 8
+press down 1
+step 2
+press down 1
+step 2
+press right 1
+step 2
+expect profile.invert 1
+pointer 0 150 121 move screen mouse
+step 2
+pointer 0 150 121 down screen mouse
+step 1
+pointer 0 150 121 up screen mouse
+step 2
+expect overlay 3
+expect capture_index 1
+key r down
+step 1
+key r up
+step 2
+expect overlay 0
+press back 1
+step 2
+expect screen 0
+expect save_requests 2
+step 10
+restart
+step 10
+expect load_result 1
+expect profile.music_volume 2
+expect profile.text_size 2
+expect profile.shake 0
+expect profile.mouse_mode 1
+expect profile.mouse_sens 8
+expect profile.invert 1
+press down 1
+step 2
+press down 1
+step 2
+press confirm 1
+step 2
+expect screen 3
+step 30
+golden loaded
+press back 1
+step 2
+press down 1
+step 2
+expect focus_id 1
+press confirm 1
+step 2
+expect screen 4
+step 10
+key r down
+step 1
+key r up
+step 2
+expect toast 11
+step 10

@@ -5,7 +5,7 @@ size 960x540
 # The game opens on the title: Space plays (the first Play uses the seed).
 press dash 1
 step 1
-axis steer 1 0 240
+axis move 1 0 240
 step 240
 expect ball.position [2017.5646,-49.350006]
 expect ball.velocity [1040,668.00006]
@@ -16,7 +16,7 @@ step 90
 expect ball.velocity [-1.9543139,416.00003]
 expect stats.braked true
 press dash 1
-axis steer 1 0 1
+axis move 1 0 1
 step 1
 expect stats.dashes 1
 expect ball.velocity [684.9866,430.00003]
@@ -30,7 +30,7 @@ golden paused
 press pause 1
 step 1
 expect mode 0
-axis steer 1 0 360
+axis move 1 0 360
 step 360
 expect alive true
 expect distance 115.57743

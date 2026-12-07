@@ -104,6 +104,12 @@ static void synth_check(const bmf_sfx_desc* d) {
     synth_check_range(d->highpass, 0.0f, 20000.0f, __LINE__, "bmf_sfx: desc.highpass must be 0 (off) or up to 20000 Hz");
     synth_check_range(d->highpass_sweep, -50.0f, 50.0f, __LINE__, "bmf_sfx: desc.highpass_sweep must be -50..50 octaves/s");
     BMF_ASSERT((d->repeat == 0.0f || (d->repeat >= 0.01f && d->repeat <= 5.0f)) && "bmf_sfx: desc.repeat must be 0 (off) or 0.01..5 s");
+    synth_check_range(d->attack_curve, -20.0f, 20.0f, __LINE__, "bmf_sfx: desc.attack_curve must be -20..20 halvings");
+    synth_check_range(d->decay_curve, -20.0f, 20.0f, __LINE__, "bmf_sfx: desc.decay_curve must be -20..20 halvings");
+    synth_check_range(d->release_curve, -20.0f, 20.0f, __LINE__, "bmf_sfx: desc.release_curve must be -20..20 halvings");
+    synth_check_range(d->bandpass, 0.0f, 20000.0f, __LINE__, "bmf_sfx: desc.bandpass must be 0 (off) or up to 20000 Hz");
+    synth_check_range(d->bandpass_sweep, -50.0f, 50.0f, __LINE__, "bmf_sfx: desc.bandpass_sweep must be -50..50 octaves/s");
+    BMF_ASSERT((d->bandpass_q == 0.0f || (d->bandpass_q >= 1.0f && d->bandpass_q <= 20.0f)) && "bmf_sfx: desc.bandpass_q must be 0 (= 1) or 1..20");
 }
 
 // ---------------------------------------------------------------- envelope
@@ -111,6 +117,7 @@ static void synth_check(const bmf_sfx_desc* d) {
 typedef struct synth_envelope {
     i32 attack, decay, sustain, release;   // frames per stage
     f32 sustain_level;
+    f32 attack_curve, decay_curve, release_curve;   // halvings (task B-05); 0 = straight
 } synth_envelope;
 
 static i32 synth_frames(f32 seconds) { return bmf_f32_to_i32(seconds * (f32)BMF_SFX_SAMPLE_RATE + 0.5f); }
@@ -122,7 +129,18 @@ static synth_envelope synth_envelope_make(const bmf_sfx_desc* d) {
     e.sustain = synth_frames(d->sustain);
     e.release = synth_frames(d->release);
     e.sustain_level = d->sustain_level;
+    e.attack_curve = d->attack_curve;
+    e.decay_curve = d->decay_curve;
+    e.release_curve = d->release_curve;
     return e;
+}
+
+// The part of a stage's change made at fraction u (0..1) of it (task B-05): u itself for a
+// straight stage (curve 0: the same operations as before curves existed), else the exponential
+// (1 - 2^(-curve u)) / (1 - 2^(-curve)), which is 0 at u = 0 and exactly 1 at u = 1.
+static f32 synth_curve(f32 u, f32 curve) {
+    if (curve == 0.0f) return u;
+    return (1.0f - bmf_exp2f(-curve * u)) / (1.0f - bmf_exp2f(-curve));
 }
 
 static i32 synth_envelope_frames(const synth_envelope* e) {
@@ -132,14 +150,15 @@ static i32 synth_envelope_frames(const synth_envelope* e) {
 
 // Level at frame n: attack rises from 0 (frame 0) toward 1, decay falls from 1 toward the
 // sustain level, sustain holds it, release falls to exactly 0 on its last frame.
+// Each stage follows its curve (synth_curve; straight when 0).
 static f32 synth_envelope_level(const synth_envelope* e, i32 n) {
-    if (n < e->attack) return (f32)n / (f32)e->attack;
+    if (n < e->attack) return synth_curve((f32)n / (f32)e->attack, e->attack_curve);
     n -= e->attack;
-    if (n < e->decay) return 1.0f + (e->sustain_level - 1.0f) * ((f32)n / (f32)e->decay);
+    if (n < e->decay) return 1.0f + (e->sustain_level - 1.0f) * synth_curve((f32)n / (f32)e->decay, e->decay_curve);
     n -= e->decay;
     if (n < e->sustain) return e->sustain_level;
     n -= e->sustain;
-    if (n < e->release) return e->sustain_level * (1.0f - (f32)(n + 1) / (f32)e->release);
+    if (n < e->release) return e->sustain_level * (1.0f - synth_curve((f32)(n + 1) / (f32)e->release, e->release_curve));
     return e->attack + e->decay + e->sustain + e->release == 0 ? e->sustain_level : 0.0f;
 }
 
@@ -185,6 +204,10 @@ bmf_mixer_sound bmf_sfx_bake(const bmf_sfx_desc* desc, bmf_arena* arena) {
     f32 noise_value = synth_noise_next(&noise_state);
     f32 low = 0.0f, band = 0.0f;     // low-pass state
     f32 high_out = 0.0f, high_in = 0.0f;   // high-pass state (previous output and input)
+    // Band-pass (task B-05): a second state-variable filter with damping 1 / q; its band output
+    // times the damping has gain 1 at the center (the RBJ constant-peak band-pass, WebAudio's).
+    f32 bandpass_damping = 1.0f / (d.bandpass_q > 0.0f ? d.bandpass_q : 1.0f);
+    f32 band_low = 0.0f, band_band = 0.0f;   // band-pass state
 
     for (i32 n = 0; n < frame_count; n++) {
         f32 t_total = (f32)n / rate;
@@ -210,6 +233,11 @@ bmf_mixer_sound bmf_sfx_bake(const bmf_sfx_desc* desc, bmf_arena* arena) {
             f32 rc = 1.0f / (2.0f * pi * cutoff);
             f32 dt = 1.0f / (f32)oversampled_rate;
             highpass_a = rc / (rc + dt);
+        }
+        f32 bandpass_f = 0.0f;
+        if (d.bandpass > 0.0f) {
+            f32 center = synth_clamp_frequency(d.bandpass * bmf_exp2f(bmf_clampf(d.bandpass_sweep * t_total, -20.0f, 20.0f)));
+            bandpass_f = 2.0f * bmf_sinf(pi * center / (f32)oversampled_rate);
         }
 
         f32 sum = 0.0f;
@@ -239,6 +267,12 @@ bmf_mixer_sound bmf_sfx_bake(const bmf_sfx_desc* desc, bmf_arena* arena) {
                 high_out = highpass_a * (high_out + x - high_in);
                 high_in = x;
                 x = high_out;
+            }
+            if (d.bandpass > 0.0f) {  // Chamberlin state-variable filter, band output at unity peak
+                band_low += bandpass_f * band_band;
+                f32 high = x - band_low - bandpass_damping * band_band;
+                band_band += bandpass_f * high;
+                x = band_band * bandpass_damping;
             }
             sum += x;
         }

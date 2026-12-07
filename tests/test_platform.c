@@ -163,7 +163,7 @@ static void test_platform_linux_signals(bmf_test* t) {
 static void test_platform_file_roundtrip(bmf_test* t) {
     char path[1024];
     platform_test_path(path, (i32)sizeof path, "platform_roundtrip.tmp");
-    u8 data[100000];
+    static u8 data[100000];   // static: Apple builds refuse frames over 32 KiB (task 3-42)
     for (i32 i = 0; i < (i32)sizeof data; i++) data[i] = (u8)(i * 31 + (i >> 8));
     bmf_check_eq_i64(t, bmf_platform_file_write_atomic(path, data, sizeof data), BMF_OK, __FILE__, __LINE__, "write");
 
@@ -217,7 +217,7 @@ static void test_platform_file_roundtrip(bmf_test* t) {
 }
 
 // Counts files matching "<exe dir>platform_atomic.tmp.*.tmp" (leftover temp files).
-#if BMF_OS_LINUX || BMF_OS_ANDROID
+#if BMF_OS_LINUX || BMF_OS_ANDROID || BMF_OS_MACOS
 static i32 platform_count_temp_files(void) {
     char dir[1024];
     bmf_platform_exe_dir(dir, (i32)sizeof dir);
@@ -274,6 +274,16 @@ static void test_platform_atomic_write(bmf_test* t) {
     bmf_check(t, locked != WIN32_INVALID_HANDLE_VALUE, __FILE__, __LINE__, "lock destination");
     bmf_check_eq_i64(t, bmf_platform_file_write_atomic(path, "blocked", 7), BMF_ERR_IO, __FILE__, __LINE__, "replace locked file");
     CloseHandle(locked);
+#elif BMF_OS_MACOS
+    // macOS (task 3-42): as Linux, no reader blocks a rename; a folder in the destination's place
+    // does, after the data went to the temp file, which must be removed.
+    char folder[1024];
+    platform_test_path(folder, (i32)sizeof folder, "platform_atomic.tmp.dir");
+    bmf_check_eq_i64(t, bmf_platform_dir_create(folder), BMF_OK, __FILE__, __LINE__, "a folder");
+    bmf_check_eq_i64(t, bmf_platform_dir_create(folder), BMF_OK, __FILE__, __LINE__, "a folder that exists already is fine");
+    bmf_check_eq_i64(t, bmf_platform_file_write_atomic(folder, "blocked", 7), BMF_ERR_IO, __FILE__, __LINE__, "replace a folder");
+    extern i32 rmdir(const char* path);   // test-runner only (apple_imports.txt)
+    bmf_check_eq_i64(t, rmdir(folder), 0, __FILE__, __LINE__, "remove the folder");
 #else
     // Linux: no reader blocks a rename; a folder in the destination's place does (EISDIR), after
     // the data went to the temp file, which must be removed.
@@ -422,6 +432,31 @@ static void test_platform_semaphore(bmf_test* t) {
     bmf_check(t, 1, __FILE__, __LINE__, "futex_wait with a stale value returns");
 }
 
+#if BMF_OS_MACOS || BMF_OS_IOS
+// ---------------------------------------------------------------- Apple (task 3-42; run on a Mac)
+// The stack guards apple_core.c relies on (docs/decisions.md "Apple stack frames"): the build's
+// frame limit, bmf's guard below every thread stack (the limit plus a 16 KiB page), and the
+// kernel's below the main stack (hard minus soft RLIMIT_STACK, 56 MiB by default; a raised soft
+// limit shrinks it, which this test reports).
+static void test_platform_apple_stack_guards(bmf_test* t) {
+    bmf_check_eq_i64(t, (i64)bmf_apple_frame_limit(), 32 * 1024, __FILE__, __LINE__, "frame limit (-Wframe-larger-than)");
+    bmf_check_eq_i64(t, (i64)bmf_apple_thread_stack_guard(), 32 * 1024 + 16 * 1024, __FILE__, __LINE__, "thread guard: the limit plus a page");
+    char note[160];
+    bmf_fmt_buf(note, (i32)sizeof note, "main stack guard %li bytes (hard - soft RLIMIT_STACK)", (i64)bmf_apple_main_stack_guard());
+    bmf_test_note(t, note);
+    bmf_check(t, bmf_apple_main_stack_guard() >= bmf_apple_thread_stack_guard(), __FILE__, __LINE__, note);
+}
+
+// The futex's condition-variable fallback (macOS before 14.4) under the semaphore test's load,
+// also where os_sync_wait_on_address exists; then the native path again.
+static void test_platform_apple_futex_fallback(bmf_test* t) {
+    b32 native = bmf_apple_futex_native(0);
+    test_platform_semaphore(t);
+    bmf_apple_futex_native(native);
+    bmf_test_note(t, native ? "os_sync_wait_on_address present; the fallback was forced" : "no os_sync_wait_on_address (macOS before 14.4): the fallback is the only path");
+}
+#endif
+
 // ---------------------------------------------------------------- FPU state (D-37 rule 10)
 // The control word: MXCSR on x86_64, FPCR on arm64 (the Android test runner, task 3-32a), read
 // and written with bmf_fpu_save and bmf_fpu_restore (platform.h, task 3-36a).
@@ -490,6 +525,132 @@ static void test_platform_fpu_save_restore(bmf_test* t) {
     bmf_check_eq_u64(t, platform_fpu_control(after), platform_fpu_control(PLATFORM_FPU_BROKEN), __FILE__, __LINE__, "after the callback: the caller's mode again");
     bmf_check(t, foreign_product == 0.0f && after_product == 0.0f, __FILE__, __LINE__, "the caller's flush-to-zero mode really runs before and after");
     bmf_check(t, bmf_fpu_check(), __FILE__, __LINE__, "the test thread restored");
+}
+
+
+// ---------------------------------------------------------------- control socket (task 3-45a)
+// src/platform/control_socket.c, the rules `--control socket` shares on Linux, Android, macOS and
+// iOS, against a fake transport: the early output that waits for the connection and goes out
+// first, the overflow warning, one connection (the listening socket closed after the accept),
+// stdout to the connection once connected, EOT as the end of input, the reader's and stop()'s
+// hand-over of the connection, a stop before any client; and the loopback port of a game name.
+enum { CONTROL_TEST_HELLO_PORT = 47827 };   // bmf_control_tcp_port("bmf.hello"), pinned below
+static struct {
+    char log[2048];          // every call, in order: "accept 5; send 9 6; read 9; ..."
+    i32 log_length;
+    char sent[80 * 1024];    // the bytes sent on the connection
+    i32 sent_length;
+    i64 accept_result;       // what accept returns
+    const char* reads[4];    // what each read returns (0: the end of input)
+    i32 read_count, read_at;
+} control_fake;
+
+static void control_fake_log(const char* text, i64 a, i64 b) {
+    control_fake.log_length += bmf_fmt_buf(control_fake.log + control_fake.log_length, (i32)sizeof control_fake.log - control_fake.log_length, "%s %li %li; ", text, a, b);
+}
+static i64 control_fake_accept(i64 listen_fd) { control_fake_log("accept", listen_fd, control_fake.accept_result); return control_fake.accept_result; }
+static i64 control_fake_read(i64 fd, void* buffer, i32 capacity) {
+    const char* next = control_fake.read_at < control_fake.read_count ? control_fake.reads[control_fake.read_at++] : 0;
+    i32 n = next ? bmf_cstr_len(next) : 0;
+    if (n > capacity) n = capacity;
+    if (n > 0) bmf_memcpy(buffer, next, n);
+    control_fake_log("read", fd, n);
+    return n;
+}
+static b32 control_fake_send(i64 fd, const char* data, i64 length) {
+    control_fake_log("send", fd, length);
+    i64 room = (i64)sizeof control_fake.sent - control_fake.sent_length;
+    i64 take = length < room ? length : room;
+    bmf_memcpy(control_fake.sent + control_fake.sent_length, data, take);
+    control_fake.sent_length += (i32)take;
+    return 1;
+}
+static void control_fake_shutdown(i64 fd) { control_fake_log("shutdown", fd, 0); }
+static void control_fake_close(i64 fd) { control_fake_log("close", fd, 0); }
+
+static void control_fake_reset(i64 accept_result) {
+    bmf_memset(&control_fake, 0, sizeof control_fake);
+    control_fake.accept_result = accept_result;
+}
+
+static void test_platform_control_socket_rules(bmf_test* t) {
+    static bmf_control_socket s;
+    static const bmf_control_socket_ops ops = { control_fake_accept, control_fake_read, control_fake_send, control_fake_shutdown, control_fake_close };
+    char buffer[64], message[2400];
+    // A session: the start line before the client, a request, a response, EOT, the quit line, stop.
+    control_fake_reset(9);
+    control_fake.reads[0] = "get tick\n";
+    control_fake.reads[1] = "quit\n\x04ignored";
+    control_fake.read_count = 2;
+    bmf_control_socket_start(&s, &ops, 5);
+    bmf_check(t, bmf_control_socket_active(&s), __FILE__, __LINE__, "active after start");
+    b32 early = bmf_control_socket_stdout(&s, "{\"start\":1}\n", 12);
+    i32 got1 = bmf_control_socket_read(&s, buffer, (i32)sizeof buffer);
+    b32 first_request = got1 == 9 && bmf_memcmp(buffer, "get tick\n", 9) == 0;
+    b32 response = bmf_control_socket_stdout(&s, "{\"ok\":1,\"tick\":0}\n", 18);
+    i32 got2 = bmf_control_socket_read(&s, buffer, (i32)sizeof buffer);
+    b32 quit_request = got2 == 5 && bmf_memcmp(buffer, "quit\n", 5) == 0;
+    i32 got3 = bmf_control_socket_read(&s, buffer, (i32)sizeof buffer);
+    b32 quit_line = bmf_control_socket_stdout(&s, "{\"event\":\"quit\"}\n", 17);
+    bmf_control_socket_stop(&s);
+    b32 after_stop = bmf_control_socket_stdout(&s, "late\n", 5);
+    bmf_check(t, !early && first_request && response && quit_request && got3 == 0 && quit_line && !after_stop && !bmf_control_socket_active(&s), __FILE__, __LINE__,
+              "early output waits; requests in; responses out; EOT ends the input (the bytes after it dropped); nothing after stop");
+    static const char expected_sent[] = "{\"start\":1}\n{\"ok\":1,\"tick\":0}\n{\"event\":\"quit\"}\n";
+    bmf_check(t, control_fake.sent_length == (i32)sizeof expected_sent - 1 && bmf_memcmp(control_fake.sent, expected_sent, control_fake.sent_length) == 0, __FILE__, __LINE__,
+              "the start line first, then the run's lines in order");
+    static const char expected_log[] = "accept 5 9; close 5 0; send 9 12; read 9 9; send 9 18; read 9 13; send 9 17; shutdown 9 0; close 9 0; ";
+    bmf_fmt_buf(message, (i32)sizeof message, "calls: %s", control_fake.log);
+    bmf_check(t, bmf_cstr_eq(control_fake.log, expected_log), __FILE__, __LINE__, message);
+    bmf_check(t, s.connection_fd == -2 && s.listen_fd == -1, __FILE__, __LINE__, "the listening socket closed after the accept, the connection by stop() (the reader was done)");
+
+    // stop() while the reader still reads: shutdown only; the reader's next return closes it.
+    control_fake_reset(11);
+    control_fake.reads[0] = "step 1\n";
+    control_fake.read_count = 1;
+    bmf_control_socket_start(&s, &ops, 6);
+    bmf_control_socket_read(&s, buffer, (i32)sizeof buffer);
+    bmf_control_socket_stop(&s);
+    i32 woke = bmf_control_socket_read(&s, buffer, (i32)sizeof buffer);   // shutdown woke it: the end of input
+    static const char expected_reader[] = "accept 6 11; close 6 0; read 11 7; shutdown 11 0; read 11 0; close 11 0; ";
+    bmf_fmt_buf(message, (i32)sizeof message, "calls: %s", control_fake.log);
+    bmf_check(t, woke == 0 && bmf_cstr_eq(control_fake.log, expected_reader) && s.connection_fd == -2, __FILE__, __LINE__, message);
+
+    // More early output than the buffer holds: the rest is dropped and a warning line follows it.
+    control_fake_reset(12);
+    control_fake.read_count = 0;
+    bmf_control_socket_start(&s, &ops, 7);
+    static char big[BMF_CONTROL_PENDING_MAX];
+    bmf_memset(big, 'x', sizeof big);
+    bmf_control_socket_stdout(&s, big, (i64)sizeof big - 10);
+    bmf_control_socket_stdout(&s, "0123456789abcdef\n", 17);
+    bmf_control_socket_read(&s, buffer, (i32)sizeof buffer);
+    b32 warned = control_fake.sent_length > BMF_CONTROL_PENDING_MAX &&
+                 bmf_str_find(bmf_str_make(control_fake.sent + BMF_CONTROL_PENDING_MAX, control_fake.sent_length - BMF_CONTROL_PENDING_MAX), bmf_str_from_cstr("7 bytes of early output dropped"), 0) >= 0;
+    bmf_check(t, warned && control_fake.sent[BMF_CONTROL_PENDING_MAX - 1] == '9', __FILE__, __LINE__, "64 KiB kept, then the warning naming the 7 dropped bytes");
+    bmf_control_socket_stop(&s);
+
+    // A stop before any client: the listening socket is shut down; the reader's accept then fails
+    // and closes it; the run's output is never sent.
+    control_fake_reset(-1);
+    bmf_control_socket_start(&s, &ops, 8);
+    bmf_control_socket_stdout(&s, "{\"start\":1}\n", 12);
+    bmf_control_socket_stop(&s);
+    i32 failed = bmf_control_socket_read(&s, buffer, (i32)sizeof buffer);
+    static const char expected_early_stop[] = "shutdown 8 0; accept 8 -1; close 8 0; ";
+    bmf_fmt_buf(message, (i32)sizeof message, "calls: %s", control_fake.log);
+    bmf_check(t, failed == -1 && control_fake.sent_length == 0 && bmf_cstr_eq(control_fake.log, expected_early_stop), __FILE__, __LINE__, message);
+
+    // The loopback port of macOS and iOS: in 47000..47999, the same for the same name, pinned.
+    i32 port = bmf_control_tcp_port("bmf.hello");
+    bmf_fmt_buf(message, (i32)sizeof message, "bmf_control_tcp_port(\"bmf.hello\") = %i", port);
+    bmf_check(t, port >= 47000 && port <= 47999 && port == bmf_control_tcp_port("bmf.hello") && port != bmf_control_tcp_port("bmf.emberdeck"), __FILE__, __LINE__, message);
+    bmf_check_eq_i64(t, port, CONTROL_TEST_HELLO_PORT, __FILE__, __LINE__, "bmf.hello's port, pinned (the bridge on the Mac and the run on the phone must agree)");
+    // Darwin's sockaddr_in for 127.0.0.1:47827 (0xBAD3), hand-checked: sin_len, AF_INET, the port big-endian, the address, zeros.
+    u8 address[16];
+    static const u8 expected_address[16] = { 16, 2, 0xBA, 0xD3, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0 };
+    bmf_control_loopback_address(47827, address);
+    bmf_check_eq_mem(t, address, expected_address, 16, __FILE__, __LINE__, "the loopback address of macOS and iOS");
 }
 
 // ---------------------------------------------------------------- time
@@ -571,6 +732,45 @@ static void test_platform_stdio_line_buffering(bmf_test* t) {
     bmf_check_eq_mem(t, got, "abc\nde", 6, __FILE__, __LINE__, "byte order");
     if (!roomy) bmf_test_note(t, "F_SETPIPE_SZ refused: the 70000-byte write is not tested here");
 }
+#elif BMF_OS_MACOS
+// macOS (task 3-42): the Linux test through libSystem (pipe, dup, dup2, ioctl FIONREAD =
+// _IOR('f', 127, int) = 0x4004667F; ioctl is variadic in the ABI). A macOS pipe holds 64 KiB
+// (and grows to 16 KiB more for one large write at most), so the 70000-byte write is left out.
+extern i32 pipe(i32 fds[2]);
+extern i32 dup(i32 fd);
+extern i32 dup2(i32 from, i32 to);
+extern i32 ioctl(i32 fd, u64 request, ...);
+static i32 platform_pipe_available(i32 fd) {
+    i32 available = 0;
+    ioctl(fd, 0x4004667Full, &available);
+    return available;
+}
+
+static void test_platform_stdio_line_buffering(bmf_test* t) {
+    bmf_platform_flush(BMF_STREAM_STDOUT);
+    i32 fds[2] = { -1, -1 };
+    bmf_check_eq_i64(t, pipe(fds), 0, __FILE__, __LINE__, "pipe");
+    i32 saved = dup(1);
+    dup2(fds[1], 1);
+    bmf_platform_write(BMF_STREAM_STDOUT, "ab", 2);
+    i32 after_partial = platform_pipe_available(fds[0]);
+    bmf_platform_write(BMF_STREAM_STDOUT, "c\nd", 3);
+    i32 after_newline = platform_pipe_available(fds[0]);
+    bmf_platform_flush(BMF_STREAM_STDOUT);
+    i32 after_flush = platform_pipe_available(fds[0]);
+    dup2(saved, 1);
+    close(saved);
+    char got[16];
+    i64 got_len = read(fds[0], got, 5);
+    close(fds[0]);
+    close(fds[1]);
+    bmf_check_eq_i64(t, after_partial, 0, __FILE__, __LINE__, "partial line stays buffered");
+    bmf_check_eq_i64(t, after_newline, 4, __FILE__, __LINE__, "newline writes through the last newline");
+    bmf_check_eq_i64(t, after_flush, 5, __FILE__, __LINE__, "flush writes the rest");
+    bmf_check(t, got_len == 5, __FILE__, __LINE__, "read back");
+    bmf_check_eq_mem(t, got, "abc\nd", 5, __FILE__, __LINE__, "byte order");
+    bmf_test_note(t, "macOS: the 70000-byte write is not tested (a pipe holds 64 KiB)");
+}
 #else
 static i32 platform_pipe_available(HANDLE pipe) {
     u32 available = 0;
@@ -624,6 +824,14 @@ static void test_platform_library_load(bmf_test* t) {
     bmf_check(t, bmf_platform_library_symbol(libc, "no_such_function_in_libc") == 0, __FILE__, __LINE__, "missing symbol is 0");
     bmf_platform_library_unload(libc);   // nothing happens: Linux never unloads (A-16)
     bmf_check(t, bmf_platform_library_load("no_such_library_bmf.so") == 0, __FILE__, __LINE__, "missing library is 0");
+}
+#elif BMF_OS_MACOS || BMF_OS_IOS
+// Apple (task 3-42, docs/decisions.md): no library loading (every system library is linked; the
+// game is always linked in): load returns 0, symbol 0, unload does nothing.
+static void test_platform_library_load(bmf_test* t) {
+    bmf_library library = bmf_platform_library_load("/usr/lib/libSystem.B.dylib");
+    bmf_check(t, library == 0 && bmf_platform_library_symbol(library, "getpid") == 0, __FILE__, __LINE__, "no library loading on Apple");
+    bmf_platform_library_unload(library);
 }
 #else
 static void test_platform_library_load(bmf_test* t) {

@@ -1,0 +1,92 @@
+# gyrewatch: the core play, with the mouse. Wave 1's six motes fly straight at the tower, so each
+# needs one aim: the cursor moves by the turn it needs (0.008 rad per pixel at mouse speed 5) and fire
+# is held for a second. When the cursor would run out of view, it is "lifted": moved out of the view
+# and back in on the other side (no motion counts while it is outside), the workaround a player
+# without pointer lock has. Every mote dies, nothing breaches, the wave clears into the workshop.
+# Then wave 2 is started with scrap unspent (Yes), the hull set to 1, and the first breach ends the
+# run: the results screen with real numbers, and the records on the title.
+seed 5
+size 640x360
+step 10
+press confirm 1
+step 2
+step 130
+pointer 0 320 180 move screen mouse
+step 1
+pointer 0 362.2 180 move screen mouse
+step 1
+press fire 60
+step 120
+expect run.kills 1
+pointer 0 401.6 180 move screen mouse
+step 1
+press fire 60
+step 90
+expect run.kills 2
+pointer 0 -50 180 move screen mouse
+step 1
+pointer 0 100 180 move screen mouse
+step 1
+pointer 0 421.6 180 move screen mouse
+step 1
+press fire 60
+step 90
+expect run.kills 3
+pointer 0 700 180 move screen mouse
+step 1
+pointer 0 100 180 move screen mouse
+step 1
+pointer 0 342.3 180 move screen mouse
+step 1
+press fire 60
+step 62
+golden combat
+step 28
+expect run.kills 4
+pointer 0 -50 180 move screen mouse
+step 1
+pointer 0 100 180 move screen mouse
+step 1
+pointer 0 399.1 180 move screen mouse
+step 1
+press fire 60
+step 120
+expect run.kills 5
+pointer 0 97.92 180 move screen mouse
+step 1
+press fire 60
+step 90
+expect run.kills 6
+expect run.breaches 0
+expect look.mouse_degrees 571
+step 120
+expect screen 1
+expect run.scrap 19
+pointer 0 495 334 move screen mouse
+step 2
+expect focus_id 12
+pointer 0 495 334 down screen mouse
+step 1
+pointer 0 495 334 up screen mouse
+step 2
+expect confirm_kind 4
+press left 1
+step 2
+press confirm 1
+step 2
+expect screen 4
+expect run.wave 2
+set run.hull 1
+step 900
+expect screen 5
+expect run.result 2
+expect profile.best_wave 1
+expect profile.best_score 110
+step 30
+golden results_fell
+press right 1
+step 2
+press confirm 1
+step 2
+expect screen 0
+step 10

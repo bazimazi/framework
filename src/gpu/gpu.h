@@ -8,7 +8,7 @@
 // its pipeline, bind set and vertex buffers.
 //
 // Backends: NULL (every platform, D-38: validates and counts every call, renders nothing),
-// D3D11 (Windows, task 1A-14), WEBGPU (web, task 1B-42), VULKAN (M20: a test backend on Windows in
+// D3D11 (Windows, task 1A-14), WEBGPU (web, task 1B-42), METAL (macOS and iOS, task 3-43), VULKAN (M20: a test backend on Windows in
 // debug and BMF_AGENT builds, A-15; Linux and Android later). The backend is picked at
 // bmf_gpu_init (task 3-10: `--gpu`); each one is compiled only where it exists
 // (BMF_GPU_HAS_*). All validation lives in the frontend
@@ -30,6 +30,12 @@
 // platform's backend, libvulkan.so by dlopen, VK_KHR_android_surface), not in tools (no shaders).
 #define BMF_GPU_HAS_D3D11 BMF_OS_WINDOWS
 #define BMF_GPU_HAS_WEBGPU BMF_OS_WEB
+// Metal: every macOS and iOS build (task 3-43: the platform's backend; the MSL compiled at startup, D-14 as amended), not in tools.
+#if (BMF_OS_MACOS || BMF_OS_IOS) && !defined(BMF_BUILD_TOOL)
+#define BMF_GPU_HAS_METAL 1
+#else
+#define BMF_GPU_HAS_METAL 0
+#endif
 #if ((BMF_OS_WINDOWS && (BMF_DEBUG || BMF_AGENT)) || BMF_OS_LINUX || BMF_OS_ANDROID) && !defined(BMF_BUILD_TOOL)
 #define BMF_GPU_HAS_VULKAN 1
 #else
@@ -76,7 +82,8 @@ typedef enum bmf_gpu_backend {
     BMF_GPU_BACKEND_D3D11 = 1,   // Windows (task 1A-14)
     BMF_GPU_BACKEND_WEBGPU = 2,  // web (task 1B-42)
     BMF_GPU_BACKEND_VULKAN = 3,  // M20 (tasks 3-11..3-15); BMF_GPU_HAS_VULKAN says where
-    BMF_GPU_BACKEND_COUNT = 4,
+    BMF_GPU_BACKEND_METAL = 4,   // macOS and iOS (task 3-43)
+    BMF_GPU_BACKEND_COUNT = 5,
 } bmf_gpu_backend;
 
 typedef enum bmf_gpu_format {
@@ -164,7 +171,7 @@ bmf_err bmf_gpu_init(const bmf_gpu_desc* desc);
 const char* bmf_gpu_backend_missing(bmf_gpu_backend backend);
 
 // The backend's lower-case name as the `--gpu` flag and the start line spell it: "null", "d3d11",
-// "webgpu", "vulkan" ("unknown" outside the enum). Static text. O(1).
+// "webgpu", "vulkan", "metal" ("unknown" outside the enum). Static text. O(1).
 const char* bmf_gpu_backend_name(bmf_gpu_backend backend);
 
 // Why the last bmf_gpu_init returned BMF_ERR_UNSUPPORTED (one line of static text), or "" when it
@@ -197,7 +204,7 @@ bmf_gpu_texture bmf_gpu_surface(void);
 b32 bmf_gpu_surface_readable(void);
 
 // The color format that pipelines rendering to the surface must declare. Backend-chosen
-// (BGRA8_UNORM on D3D11, Vulkan and the null backend; RGBA8_UNORM on Vulkan where the window
+// (BGRA8_UNORM on D3D11, Vulkan, Metal and the null backend; RGBA8_UNORM on Vulkan where the window
 // surface has no BGRA format, as on Android, task 3-33; the browser's preferred canvas format on
 // WebGPU). Also valid without a window. O(1).
 bmf_gpu_format bmf_gpu_surface_format(void);

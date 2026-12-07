@@ -45,6 +45,14 @@ void bmf_vibrate(i32 ms) {
 // bmf.h (task 1B-44): the page tries now and again at the next pointer or key event.
 void bmf_request_fullscreen(void) { bmf_js_fullscreen(); }
 
+// Mouse capture (task B-21a): Pointer Lock on the canvas. The page asks at once and again at the
+// next pointer or key event (browsers need a user gesture), and reports pointerlockchange as
+// MOUSE_CAPTURED / MOUSE_RELEASED; a release exits the lock. The cursor: canvas.style.cursor.
+BMF_WEB_IMPORT(bmf_js_mouse_capture) void bmf_js_mouse_capture(i32 capture);
+BMF_WEB_IMPORT(bmf_js_mouse_cursor) void bmf_js_mouse_cursor(i32 show);
+void bmf_platform_mouse_capture(b32 capture) { bmf_js_mouse_capture(capture ? 1 : 0); }
+void bmf_platform_mouse_show_cursor(b32 show) { bmf_js_mouse_cursor(show ? 1 : 0); }
+
 extern u8 __heap_base;   // wasm-ld: first byte after the static data and the stack
 
 enum {
@@ -342,7 +350,7 @@ b32 bmf_platform_is_main_thread(void) { return 1; }
 //   MOUSE_MOVE x, y (canvas pixels); MOUSE_DELTA x, y (summed into one per poll);
 //   MOUSE_BUTTON_DOWN/UP a = bmf_mouse_button; MOUSE_WHEEL x, y (notches);
 //   POINTER_DOWN/MOVE/UP a = slot, b = kind, x, y, z = pressure;
-//   FOCUS_GAINED, FOCUS_LOST, SUSPENDED, RESUMED (no fields).
+//   FOCUS_GAINED, FOCUS_LOST, SUSPENDED, RESUMED, MOUSE_LEAVE, MOUSE_CAPTURED, MOUSE_RELEASED (no fields).
 // Key numbers come from bmf_web_key (the protocol key names), so the JS table holds names only.
 enum { WEB_EVENT_CAPACITY = 256 };
 
@@ -393,7 +401,8 @@ BMF_STATIC_ASSERT(BMF_EVENT_KEY_DOWN == 1 && BMF_EVENT_KEY_UP == 2 && BMF_EVENT_
                   BMF_EVENT_MOUSE_DELTA == 5 && BMF_EVENT_MOUSE_BUTTON_DOWN == 6 && BMF_EVENT_MOUSE_BUTTON_UP == 7 &&
                   BMF_EVENT_MOUSE_WHEEL == 8 && BMF_EVENT_POINTER_DOWN == 9 && BMF_EVENT_POINTER_MOVE == 10 &&
                   BMF_EVENT_POINTER_UP == 11 && BMF_EVENT_FOCUS_GAINED == 14 && BMF_EVENT_FOCUS_LOST == 15 &&
-                  BMF_EVENT_SUSPENDED == 17 && BMF_EVENT_RESUMED == 18 && BMF_MOUSE_BUTTON_RIGHT == 1 && BMF_MOUSE_BUTTON_MIDDLE == 2 &&
+                  BMF_EVENT_SUSPENDED == 17 && BMF_EVENT_RESUMED == 18 && BMF_EVENT_MOUSE_LEAVE == 20 &&
+                  BMF_EVENT_MOUSE_CAPTURED == 21 && BMF_EVENT_MOUSE_RELEASED == 22 && BMF_MOUSE_BUTTON_RIGHT == 1 && BMF_MOUSE_BUTTON_MIDDLE == 2 &&
                   BMF_POINTER_MAX == 10 && BMF_GAMEPAD_MAX == 4, "bmf_web.js EVENT numbers");
 
 b32 bmf_platform_window_open(const bmf_window_desc* desc) {
@@ -521,7 +530,10 @@ void bmf_platform_poll_events(void) {
         case BMF_EVENT_FOCUS_LOST: web_release_all(); break;
         case BMF_EVENT_FOCUS_GAINED:
         case BMF_EVENT_SUSPENDED:
-        case BMF_EVENT_RESUMED: break;
+        case BMF_EVENT_RESUMED:
+        case BMF_EVENT_MOUSE_LEAVE:
+        case BMF_EVENT_MOUSE_CAPTURED:
+        case BMF_EVENT_MOUSE_RELEASED: break;
         default: continue;   // nothing else comes from the page
         }
         web_push(&e);

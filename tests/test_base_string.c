@@ -139,6 +139,59 @@ static void test_string_fmt_specifiers(bmf_test* t) {
     bmf_check(t, bmf_str_eq_cstr(s, "tick=12 hash=00000000000000ff") && s.ptr[s.len] == 0, __FILE__, __LINE__, "fmt_arena");
 }
 
+// %a and %la (task 3-91). Every expected string is written by hand from the IEEE bits: sign, then
+// "0x" and the leading bit (1 for a normal, 0 for an f64 subnormal), the fraction in hex without
+// trailing zeros (f32: 23 bits + one 0 bit = 6 digits; f64: 52 bits = 13 digits), and the
+// unbiased exponent in decimal. An f32 subnormal is normal as an f64, so it prints normalized.
+static void test_string_fmt_hex_float(bmf_test* t) {
+    static const struct { u32 bits; const char* text; } f32_cases[] = {
+        { 0x3F800000u, "0x1p+0" },             // 1: field 127, fraction 0
+        { 0xC0000000u, "-0x1p+1" },            // -2
+        { 0x40400000u, "0x1.8p+1" },           // 3: fraction 0x400000 -> 1000 0000 ... -> "8"
+        { 0x3DCCCCCDu, "0x1.99999ap-4" },      // 0.1f: field 123, fraction 0x4CCCCD << 1 = 0x99999A
+        { 0x3F000000u, "0x1p-1" },             // 0.5
+        { 0x7F7FFFFFu, "0x1.fffffep+127" },    // largest finite: 0x7FFFFF << 1 = 0xFFFFFE
+        { 0x00800000u, "0x1p-126" },           // smallest normal
+        { 0x00000001u, "0x1p-149" },           // smallest subnormal: 2^-149
+        { 0x007FFFFFu, "0x1.fffffcp-127" },    // largest subnormal: 23 ones = 1.(22 ones) x 2^22, x 2^-149
+        { 0x00400000u, "0x1p-127" },           // a subnormal power of two: 2^22 x 2^-149
+        { 0x00000000u, "0x0p+0" },
+        { 0x80000000u, "-0x0p+0" },
+        { 0x7F800000u, "inf" },
+        { 0xFF800000u, "-inf" },
+        { 0x7FC00000u, "nan" },
+        { 0xFFC00001u, "nan" },                // the sign and payload of a NaN are not printed (as %f)
+    };
+    char buf[128];
+    for (i32 i = 0; i < (i32)(sizeof f32_cases / sizeof f32_cases[0]); i++) {
+        i32 n = bmf_fmt_buf(buf, sizeof buf, "%a", bmf_f32_from_bits(f32_cases[i].bits));
+        string_expect(t, buf, n, f32_cases[i].text, __LINE__);
+    }
+    static const struct { u64 bits; const char* text; } f64_cases[] = {
+        { 0x3FF0000000000000ull, "0x1p+0" },
+        { 0x3FB999999999999Aull, "0x1.999999999999ap-4" },        // 0.1
+        { 0x3FF0000000000001ull, "0x1.0000000000001p+0" },        // 1 + 2^-52: no trailing zeros to drop
+        { 0xC00921FB54442D18ull, "-0x1.921fb54442d18p+1" },       // -pi
+        { 0x7FEFFFFFFFFFFFFFull, "0x1.fffffffffffffp+1023" },     // largest finite
+        { 0x0010000000000000ull, "0x1p-1022" },                   // smallest normal
+        { 0x0000000000000001ull, "0x0.0000000000001p-1022" },     // smallest subnormal
+        { 0x000FFFFFFFFFFFFFull, "0x0.fffffffffffffp-1022" },     // largest subnormal
+        { 0x0008000000000000ull, "0x0.8p-1022" },                 // 2^-1023
+        { 0x8000000000000000ull, "-0x0p+0" },
+        { 0xFFF0000000000000ull, "-inf" },
+        { 0x7FF8000000000000ull, "nan" },
+    };
+    for (i32 i = 0; i < (i32)(sizeof f64_cases / sizeof f64_cases[0]); i++) {
+        i32 n = bmf_fmt_buf(buf, sizeof buf, "%la", bmf_f64_from_bits(f64_cases[i].bits));
+        string_expect(t, buf, n, f64_cases[i].text, __LINE__);
+    }
+    // %a rounds an f64 argument to f32 first (as %f); widths and flags; the '0' flag pads after "0x".
+    i32 n = bmf_fmt_buf(buf, sizeof buf, "%a|%la", 0.1, 0.1);
+    string_expect(t, buf, n, "0x1.99999ap-4|0x1.999999999999ap-4", __LINE__);
+    n = bmf_fmt_buf(buf, sizeof buf, "[%12a][%-12a][%012a][%06a][%8a]", 1.5f, 1.5f, -1.5f, 1.5f, bmf_f32_from_bits(0xFF800000u));
+    string_expect(t, buf, n, "[    0x1.8p+0][0x1.8p+0    ][-0x0001.8p+0][0x1.8p+0][    -inf]", __LINE__);
+}
+
 static void test_string_fmt_fixed(bmf_test* t) {
     char buf[128];
     i32 n;

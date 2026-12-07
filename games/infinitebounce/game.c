@@ -265,7 +265,6 @@ static const bmf_field ib_fields[] = {
     { "audio.counts", BMF_FIELD_I32, offsetof(ib_state, audio.counts), IB_AUDIO_KINDS, 0 },
     { "audio.music_step", BMF_FIELD_I32, offsetof(ib_state, audio.music_step), 1, 0 },
     { "audio.intensity", BMF_FIELD_F32, offsetof(ib_state, audio.intensity), 1, 0 },
-    { "audio.pending", BMF_FIELD_I32, offsetof(ib_state, audio.pending_count), 1, 0 },
     { "screen", BMF_FIELD_I32, offsetof(ib_state, screen), 1, 0 },
     { "menu_return", BMF_FIELD_I32, offsetof(ib_state, menu_return), 1, 0 },
     { "menu_focus", BMF_FIELD_I32, offsetof(ib_state, menu_focus), 1, 0 },
@@ -357,20 +356,20 @@ static const bmf_field ib_present_fields[] = {
 
 
 // ---------------------------------------------------------------- input (input/input.ts)
-// Button bits: BUTTON actions in table order. Axes: steer = axis[0], lift = axis[1].
+// Button bits: BUTTON actions in table order. Axis: move = axis[0].
 enum {
     IB_BUTTON_BRAKE, IB_BUTTON_DASH, IB_BUTTON_GRAVITY, IB_BUTTON_PAUSE, IB_BUTTON_CARD1, IB_BUTTON_CARD2, IB_BUTTON_CARD3,
     IB_BUTTON_AUTOPILOT, IB_BUTTON_LABELS, IB_BUTTON_POINTER_MODE, IB_BUTTON_TOUCH_MODE, IB_BUTTON_PRACTICE,
     IB_BUTTON_UI_UP, IB_BUTTON_UI_DOWN, IB_BUTTON_UI_LEFT, IB_BUTTON_UI_RIGHT, IB_BUTTON_CONFIRM, IB_BUTTON_BACK,
 };
-enum { IB_AXIS_STEER, IB_AXIS_LIFT };
+enum { IB_AXIS_MOVE };
 
-// steer only has left/right sources, so A + W never shortens x to 1/sqrt(2) (the original's x is
-// -1, 0 or 1 from keys). lift is the original's y: W/Up up (the dash pops upward), S/Down down.
+// move: x steers, y is the original's lift (W/Up up: the dash pops upward; S/Down down). An
+// AXIS2_SQUARE action, so A + W gives x = -1 as the original's keys do, not 1/sqrt(2) (task B-08;
+// before it, x and y were two AXIS2 actions). The stick's y lifts too (> 0.45 up, ib_try_dash).
 static const bmf_action ib_actions[] = {
-    { "steer", BMF_ACTION_AXIS2, { BMF_KEY_A | BMF_AXIS_LEFT, BMF_KEY_D | BMF_AXIS_RIGHT, BMF_KEY_LEFT | BMF_AXIS_LEFT,
-                                   BMF_KEY_RIGHT | BMF_AXIS_RIGHT, BMF_PAD_LEFT_STICK, BMF_PAD_DPAD_LEFT | BMF_AXIS_LEFT, BMF_PAD_DPAD_RIGHT | BMF_AXIS_RIGHT } },
-    { "lift", BMF_ACTION_AXIS2, { BMF_KEY_W | BMF_AXIS_UP, BMF_KEY_UP | BMF_AXIS_UP, BMF_KEY_S | BMF_AXIS_DOWN, BMF_KEY_DOWN | BMF_AXIS_DOWN } },
+    { "move", BMF_ACTION_AXIS2_SQUARE, { BMF_KEYS_WASD, BMF_KEYS_ARROWS, BMF_PAD_LEFT_STICK, BMF_PAD_DPAD_LEFT | BMF_AXIS_LEFT,
+                                         BMF_PAD_DPAD_RIGHT | BMF_AXIS_RIGHT } },
     { "brake", BMF_ACTION_BUTTON, { BMF_KEY_S, BMF_KEY_DOWN, BMF_KEY_L, BMF_PAD_B, BMF_PAD_LEFT_TRIGGER } },
     { "dash", BMF_ACTION_BUTTON, { BMF_KEY_SPACE, BMF_KEY_K, BMF_PAD_A, BMF_PAD_RIGHT_TRIGGER } },
     { "gravity", BMF_ACTION_BUTTON, { BMF_KEY_F, BMF_KEY_LEFT_SHIFT, BMF_KEY_RIGHT_SHIFT, BMF_PAD_X } },
@@ -463,13 +462,13 @@ static b32 ib_track_pointers(ib_state* g, const bmf_input* in, b32* dash_tap, bm
 // the original's 0.18 deadzone.
 static ib_input ib_read_input(const ib_state* g, const bmf_input* in, b32 dash_tap) {
     ib_input out = { 0 };
-    f32 x = bmf_clampf(in->axis[IB_AXIS_STEER].x, -1.0f, 1.0f);
+    f32 x = in->axis[IB_AXIS_MOVE].x;
     out.x = bmf_fabsf(x) > 0.18f ? x : 0.0f;
     if (g->steer_slot >= 0) {
         if (g->meta.settings.pointer == IB_POINTER_ZONES && g->steer_value != 0.0f) out.x = g->steer_value;
         if (g->meta.settings.pointer == IB_POINTER_DRAG && bmf_fabsf(g->steer_value) > bmf_fabsf(out.x)) out.x = g->steer_value;
     }
-    out.y = -in->axis[IB_AXIS_LIFT].y;
+    out.y = -in->axis[IB_AXIS_MOVE].y;
     out.brake = bmf_input_down(in, IB_BUTTON_BRAKE) || g->touch_brake;
     out.dash = bmf_input_pressed(in, IB_BUTTON_DASH) || dash_tap;
     out.grav = bmf_input_pressed(in, IB_BUTTON_GRAVITY);
@@ -1159,7 +1158,7 @@ static const bmf_game_desc ib_game = {
     .api_version = BMF_API_VERSION,
     .name = "infinitebounce",
     .state_size = (i32)sizeof(ib_state),
-    .state_layout_hash = 0x3ef9c136137714fbull,   // bmf_fields_hash(ib_fields); a debug run with a stale value prints the right one
+    .state_layout_hash = 0x0ce8780515df2f3dull,   // bmf_fields_hash(ib_fields); a debug run with a stale value prints the right one
     .tick_rate = 120,
     // Arena budgets (D-39): measured high water level 0.5 MB (baked sounds), permanent 0; draw2d at most 6 447
     // instances in one frame over every golden replay (`profile`'s instances_max; the contracts screen), so a

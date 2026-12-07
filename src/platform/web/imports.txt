@@ -26,3 +26,5 @@ bmf_js_fullscreen
 bmf_js_store_read
 bmf_js_store_write
 bmf_js_vibrate
+bmf_js_mouse_capture
+bmf_js_mouse_cursor

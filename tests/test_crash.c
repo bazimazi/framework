@@ -102,7 +102,7 @@ static bmf_game_desc crash_test_game(void) {
 }
 
 // ---------------------------------------------------------------- helpers
-#if BMF_OS_WINDOWS || BMF_OS_LINUX   // the crash tests below; not the Android runner (it chains to debuggerd: other exit codes, and arm64 traps differ)
+#if BMF_OS_WINDOWS || BMF_OS_LINUX || BMF_OS_MACOS   // the crash tests below (macOS: task 3-42); not the Android runner (it chains to debuggerd: other exit codes, and arm64 traps differ)
 // Copies the JSON string value of `"key":"` from the first crash line in `text` into out (JSON
 // escapes undone); 0 when it is not there.
 static b32 crash_test_value(const char* text, const char* key, char* out, i32 capacity) {
@@ -138,14 +138,42 @@ static void crash_test_delete_dump(const char* text) {
 // the line's start are the OS's: exception code and "0xc0000005" on Windows, 128 + the signal
 // and "SIGSEGV" on Linux.
 static void crash_test_kind(bmf_test* t, i32 mode, u32 windows_code, const char* windows_line, i32 linux_signal, const char* linux_line) {
-#if BMF_OS_WINDOWS || BMF_OS_LINUX
+#if BMF_OS_WINDOWS || BMF_OS_LINUX || BMF_OS_MACOS
     u32 expected_code = BMF_OS_WINDOWS ? windows_code : 128u + (u32)linux_signal;
     const char* expected_reason_detail = BMF_OS_WINDOWS ? windows_line : linux_line;
+#if BMF_OS_MACOS
+    // macOS (task 3-42, apple_core.c): 128 + the signal as on Linux, with Darwin's numbers and
+    // arm64's traps: brk (asserts, panics, UBSan) is SIGTRAP; arm64 does not trap on an integer
+    // division by zero. An access fault may come as SIGBUS (a protection fault on a mapped page,
+    // the stack's guard among them): accepted for SIGSEGV's cases, with its own line.
+    i32 apple_signal = linux_signal;
+    if (BMF_ARCH_ARM64 && linux_signal == 4) apple_signal = 5;
+    if (BMF_ARCH_ARM64 && linux_signal == 8) { bmf_test_note(t, "arm64 does not trap on integer division by zero"); return; }
+    static char apple_line[512];
+    if (linux_line != windows_line) {   // an exception line: Linux's up to "code", then Darwin's signal name
+        i32 code_at = bmf_str_find(bmf_str_from_cstr(linux_line), bmf_str_from_cstr("\"code\":\""), 0);
+        const char* name = apple_signal == 5 ? "SIGTRAP" : apple_signal == 4 ? "SIGILL" : apple_signal == 8 ? "SIGFPE" : "SIGSEGV";
+        if (apple_signal == 5) bmf_fmt_buf(apple_line, (i32)sizeof apple_line, "{\"event\":\"crash\",\"reason\":\"exception\",\"detail\":\"breakpoint (UBSan trap, __builtin_trap or brk)\",\"file\":\"?\",\"line\":0,\"code\":\"SIGTRAP\",\"address\":\"0x");
+        else bmf_fmt_buf(apple_line, (i32)sizeof apple_line, "%S\"code\":\"%s\",\"address\":\"0x", bmf_str_make(linux_line, code_at < 0 ? 0 : code_at), name);
+        expected_reason_detail = apple_line;
+    }
+    expected_code = 128u + (u32)apple_signal;
+#endif
     b32 exception = mode == 1 || mode == 3 || mode == 5 || mode == 8;
     static char out[1 << 16], again[1 << 16];
-    char script[256], message[1 << 15];
+    char script[256];
+    static char message[1 << 15];   // static: Apple builds refuse frames over 32 KiB (task 3-42)
     i32 length = bmf_fmt_buf(script, (i32)sizeof script, "press jump 2\nstep 20\nset mode %i\nset crash_tick 75\nstep 100\nquit\n", mode);
     u32 code = test_spawn_game("crash", "--headless --control --no-gpu", script, length, out, (i32)sizeof out);
+#if BMF_OS_MACOS
+    if (expected_code == 128u + 11u && code == 128u + 10u) {   // SIGBUS for the same fault (see above)
+        i32 code_at = bmf_str_find(bmf_str_from_cstr(apple_line), bmf_str_from_cstr("\"code\":\""), 0);
+        static char bus_line[512];
+        bmf_fmt_buf(bus_line, (i32)sizeof bus_line, "%S\"code\":\"SIGBUS\",\"address\":\"0x", bmf_str_make(apple_line, code_at < 0 ? 0 : code_at));
+        expected_reason_detail = bus_line;
+        expected_code = code;
+    }
+#endif
     bmf_fmt_buf(message, (i32)sizeof message, "exit 0x%08x (expected 0x%08x), output:\n%s", code, expected_code, out);
     bmf_check(t, code == expected_code, __FILE__, __LINE__, message);
     bmf_check(t, core_test_contains(out, expected_reason_detail), __FILE__, __LINE__, message);

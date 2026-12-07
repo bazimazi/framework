@@ -92,7 +92,7 @@ _framework/
   AGENTS.md            rules for agents (load every session)
   SPEC.md              this file
   API.md               generated compact public-API reference (§17)
-  API-physics.md       generated: its Physics 2D section (§17)
+  API-physics.md       generated: its Physics 2D section (§17); also API-texgen.md, API-audio.md, API-simd.md, API-input.md, API-ui.md
   build.c              the build program (§4)
   bootstrap.bat        builds build.exe from build.c (§4)
   src/
@@ -103,23 +103,31 @@ _framework/
     platform/
       win32/           window, events, timing, files, threads, audio (WASAPI)
       web/             wasm side + bmf_web.js (hand-written JS shim, no bundler)
+      linux/           Linux core (raw system calls; also Android's), X11, Wayland, evdev, PipeWire, ALSA (§9.3)
+      android/         NativeActivity entry, lifecycle, input, AAudio (§9.4)
+      apple/           macOS and iOS: libSystem core, Objective-C bridge, AppKit, UIKit, GameController, CoreAudio (§9.5)
+      control_socket.c `--control socket` rules shared by Linux, Android, macOS and iOS
     gpu/               backend-agnostic GPU API
       d3d11/
       webgpu/
+      vulkan/          Linux, Android; win64 debug and --agent test backend (D-26)
+      metal/           macOS, iOS
     draw2d/            batched instanced 2D renderer, built-in stroke font
     physics2d/         2D rigid body physics
     audio/             mixer + procedural synth
     input/             devices to actions to per-tick bmf_input
+    ui/                UI helpers for menu screens: canvas, widgets, focus, navigation, scroll list (optional module)
     asset/             pak loader, procedural texture generator
     job/               job system
     debug/             control protocol, reflection, profiler, replay, crash dump
   shaders/
     <name>.bsl         bmf shader language (D-27), one file per pipeline; compiled at BUILD
-                       time to HLSL (then bytecode headers, D-14) and WGSL (embedded as strings)
+                       time to HLSL (then bytecode headers, D-14), WGSL (embedded as strings), SPIR-V and MSL
   tools/
+    apk/               APK writer and signer: stored zip, binary XML manifest, signature scheme v2 (A-17)
     bake/              asset baker: PNG, WAV, TTF to pak
     serve/             dev HTTP + WebSocket server for web builds (§12.4)
-    shader/            the shader compiler (shader.exe: .bsl to HLSL, WGSL; SPIR-V, MSL to come)
+    shader/            the shader compiler (shader.exe: .bsl to HLSL, WGSL, SPIR-V, MSL)
     test/              test runner
   games/
     hello/             minimal sample, golden tests, perf budget
@@ -139,17 +147,21 @@ bootstrap                         # once: builds build.exe
 build win64 debug  games/hello    # outputs out/hello/win64-debug/
 build win64 release games/hello
 build wasm  release games/hello   # outputs .wasm + bmf_web.js + index.html
+build linux64 release games/hello # Phase 3: out/hello/linux64-release/ (also linux-arm64)
+build android release games/hello # Phase 3: game.apk and the adb shell runner
+build macos release games/hello   # Phase 3: hello.app (universal); also ios
 build test                        # framework unit tests
 build bake  games/hello           # assets to pak + generated assets.h
-build shaders                     # .bsl to HLSL and WGSL (shader.exe), HLSL to bytecode headers (d3dcompiler_47.dll)
+build shaders                     # .bsl to HLSL, WGSL, SPIR-V and MSL (shader.exe), HLSL to bytecode headers (d3dcompiler_47.dll)
 ```
+- Phase 3 targets (build decision of 2026-12-05, docs/decisions.md): every target is cross-built by this Windows-hosted `build.c` with clang and `ld.lld` (ELF) or `ld64.lld` (Mach-O), against link stubs generated from our own symbol lists; Linux binaries run in WSL2, and the checks that need WSL, a device or an optional component are skipped loudly without them. The device commands (`build android-control`, `build apple-check`, `build ios-check`) prepare and drive runs on the owner's phone or Mac.
 - Output is machine-parsable. Each diagnostic is one line: `file:line:col: error: msg`, the clang format, passed through unchanged.
 - The exit code is nonzero on any failure.
 - The build program MUST NOT download anything.
 
 **D-13** Debug native builds compile the game as a DLL (`game.dll`) loaded by the runtime exe, which enables hot reload (§8.5). Release builds and all wasm builds link the game statically into one binary.
 
-**D-14** Shader bytecode for D3D11 is produced at build time by `build.c`, which loads `d3dcompiler_47.dll` (a Windows system component) and calls `D3DCompile`. The output is written as `out/gen/shaders_d3d11.h`. The runtime never compiles shaders.
+**D-14** Shader bytecode for D3D11 is produced at build time by `build.c`, which loads `d3dcompiler_47.dll` (a Windows system component) and calls `D3DCompile`. The output is written as `out/gen/shaders_d3d11.h`. The runtime never compiles shaders. One exception (amended 2026-12-06, approved by the lead under the owner's delegation; docs/decisions.md): the Metal backend compiles the generated MSL source (`out/gen/shaders_metal.h`) at startup with `newLibraryWithSource:options:error:` and fast math off (`MTLCompileOptions.mathMode = MTLMathModeSafe` where available, else `fastMathEnabled = NO`), caching nothing in v1, because no Apple shader compiler runs on the Windows build machine; a precompiled metallib may replace it once Apple's Metal tools for Windows are installed (A-18).
 
 ---
 
@@ -313,7 +325,7 @@ Contract every platform implements. These are internal functions, not in `bmf.h`
 - Threads: spawn N workers, atomics (clang `__atomic_*` builtins), semaphores/futex-wait. Web Phase 1: no threads; jobs run inline (§13).
 - Audio device: open a stereo f32 48 kHz output stream with a pull callback.
 - GPU surface: hand the native window or canvas to the GPU backend.
-- Stdio: line-in and line-out for the control protocol (native).
+- Stdio: line-in and line-out for the control protocol (native). Where a run has no reachable stdin (an Android APK, an iOS app), `--control socket` carries the same protocol over a local socket (decisions of tasks 3-35 and 3-45a).
 
 ### 9.1 Win32 specifics
 - No `windows.h`. `platform/win32/win32_api.h` declares only the needed functions, structs and constants (compile speed). Each declaration carries a comment with the MSDN name for verification.
@@ -333,6 +345,18 @@ Contract every platform implements. These are internal functions, not in `bmf.h`
 - System libraries, all by `dlopen` with hand-written declarations (no system headers, R1): `libvulkan.so.1`; `libX11.so.6` and `libXi.so.6`; `libwayland-client.so.0` and `libxkbcommon.so.0` (our own protocol tables); `libpipewire-0.3.so.0` (our own SPA POD writer) and `libasound.so.2`.
 - Window: Wayland when `WAYLAND_DISPLAY` is set, else X11 (`--window x11|wayland|auto`), with the same events as win32. Gamepads: evdev (`/dev/input/event*`) by raw system calls. GPU: Vulkan (D-26), headless and windowed; the stored `vulkan` golden set is lavapipe's (A-19). Audio: PipeWire, else ALSA's `default` PCM, else the null device (headless runs always the null device). Every thread sets MXCSR itself (Linux threads inherit their creator's), and the audio callback sets it on PipeWire's thread.
 - Checked by `build test` in WSL: the unit tests (`host.linux_unit`), hot reload, every golden replay (`golden.<g>.<replay>.linux`, D-18), every golden shot on lavapipe against the d3d11 set at the parity tolerance (`golden.<g>.<shot>.linux`), the control protocol against win64 (`host.linux_protocol`) and every perf budget (`perf.<g>.<replay>.linux`).
+
+### 9.4 Android specifics (Phase 3, M22; as approved in A-16, A-17 route B and A-20, and the D-03 amendment of 2026-12-06)
+- Built on Windows with `clang --target=aarch64-linux-android26` and `ld.lld` (`build android debug|release`), without the NDK: our own declarations of NativeActivity, ANativeWindow, AInputQueue, ALooper, AAssetManager, AAudio and Vulkan, link stubs from `src/platform/android/android_imports.txt`, 16 KiB segments. The core (system calls, memory, files, threads, futex, crash lines) is the Linux one (§9.3); the APK's `libbmf.so` is the NativeActivity (no Java, `android:hasCode="false"`), packed and signed (APK signature scheme v2) by our own `tools/apk`; `adb` is the only SDK tool used. The same engine is also built as a headless executable run through `adb shell` (the determinism gate's and the protocol's path).
+- Lifecycle: the engine runs on its own thread; pause, resume and window changes are SUSPENDED/RESUMED, destroy is CLOSE_REQUESTED. Input: touch by pointer id, keys by AKEYCODE (back is Escape), gamepads; `bmf_vibrate` and immersive fullscreen through JNI. GPU: Vulkan (`VK_KHR_android_surface`), the null backend when no device starts. Audio: AAudio by `dlopen`. Saves and crash dumps in internalDataPath (A-20); the APK installs its crash handlers through libc's `sigaction` so ART's handler stays first (D-03). Output lines go to logcat.
+- `--control socket` serves the protocol on the abstract socket `@bmf.<game>`; `build android-control` reaches it through `adb forward` (or drives the `adb shell` runner with `--runner`).
+- Checked here: `host.android_build` (ELF and APK rules, FPCR at every thread start, the Android unit-test runner); on request the replays on the emulator's arm64 translation (`.arm64_android_emu`, a pre-gate, not D-18). The D-18 gate, golden shots and acceptance run on a phone (owner, task 3-37).
+
+### 9.5 macOS and iOS specifics (Phase 3, M23; as approved in A-16, A-17 and A-20, and the D-14 amendment of 2026-12-06)
+- Built on Windows with clang and `ld64.lld` (`build macos|ios debug|release`) against `.tbd` stubs generated from `src/platform/apple/apple_imports.txt`; no Apple SDK or Xcode. macOS bundles are universal (x86_64 + arm64, our own fat writer), minimum macOS 11.0 and iOS 14.0, ad-hoc signed by the linker; device signing and installation use the owner's Mac (`build ios-check`). libSystem is the system-call interface (D-03); Objective-C is called from C through `objc_msgSend` with one exact-type wrapper per call shape (`apple_objc.h`; no Objective-C source, no nib or storyboard).
+- Every thread runs on a bmf-mapped stack with a guard; with no stack probes on Darwin, every Apple build refuses a stack frame over 32 KiB. macOS: AppKit window with a CAMetalLayer, keys by virtual key code, GameController pads. iOS: UIApplicationMain with our own delegate, the engine on the main thread with the run loop pumped per frame, SUSPENDED at resign active, touches by UITouch identity, hardware keyboards by HID usage, GameController pads, output lines also to the device log. GPU: Metal (the generated MSL compiled at startup with fast math off, D-14). Audio: CoreAudio's output AudioUnit. Saves and crash dumps in the app data folder (A-20).
+- `--control socket` serves the protocol on 127.0.0.1 at a port derived from the game name; on a Mac the test runner's `--ios-bridge` mode reaches an iPhone's port through usbmuxd.
+- Checked here: `host.apple_build` (Mach-O and signature rules, imports, FPU setup and Objective-C call shapes by disassembly) and the pure rules in every test runner. The D-18 gate, golden shots on Metal and acceptance run on the owner's Mac and iPhone (`build apple-check`, `build ios-check`; task 3-46).
 
 ---
 
@@ -358,6 +382,7 @@ typedef struct bmf_input {
 - Replays store `bmf_input` per tick, so they are independent of bindings and devices.
 - Edges (`pressed`/`released`) are computed per tick, not per frame, so no press is lost when a frame runs 0 or several ticks.
 - Mobile web: touch maps to `pointer[]`. On-screen virtual controls are a game-side `draw2d` helper, not engine magic.
+- A second per-tick record (task B-21a, docs/decisions.md "B-21 direction"): `bmf_input` keeps its fixed layout; the mouse's relative motion (raw counts in 1/256 where the system gives them), whether the window has the focus and holds the mouse capture, and the next binding source pressed travel in an engine-side record sampled with it and stored by replays (§11.4), read through functions of the `in` tick got (`bmf_mouse_delta`, `bmf_mouse_captured`, `bmf_input_focused`, `bmf_input_pressed_binding`; `API-input.md`). Capture (`bmf_mouse_capture`) and a hidden cursor (`bmf_mouse_show_cursor`) are presentation-only requests whose answer comes back through that record.
 
 ---
 
@@ -421,7 +446,7 @@ Errors are reported as `{"ok":0,"error":"unknown_path","detail":"no field 'bal.p
 - GPU pass times (task 2-40): timestamp queries per render pass (D3D11 timestamp queries in a disjoint query per frame; WebGPU `timestamp-query` where the adapter has it), read without waiting from a ring of 64 frames (usually 1 to 3 frames late; a frame whose slot is still in flight is not timed). The report adds `"gpu":{"status":"ok","backend","adapter","software","frames","dropped","invalid","pending","passes":{"<pass label>":{calls, mean_us, p50_us, p99_us, max_us}}}` or `{"status":"unavailable","reason":...}` (null backend, no feature). Debug and `BMF_AGENT` builds only.
 
 ### 11.4 Replays and crash dumps
-- Replay file `.bmfr`: header (magic, version, build id, game name, seed, tick_rate, state_layout_hash), then one `bmf_input` per tick (delta + RLE compressed with own codec), with state writes and field expectations (`expect`) between ticks, then optional `(tick, hash)` checkpoints.
+- Replay file `.bmfr`: header (magic, version, build id, game name, seed, tick_rate, state_layout_hash), then one `bmf_input` per tick (delta + RLE compressed with own codec), with state writes and field expectations (`expect`) between ticks, then optional `(tick, hash)` checkpoints. Version 4 (task B-21a) adds the second per-tick input record (§10: mouse motion, focus, capture, the pressed binding), XOR-delta + RLE coded right before its tick's input and written only when it changes; files of versions 1..3 still play, with that record all zero (focused, not captured, no motion).
 - On assert failure, crash or `bmf_panic`, the runtime writes `<exe folder>/crash/<UTC time>-<game>.bmfr` (full input log since start) and `.state` (state block at the last good tick), next to the executable so games outside this repository get them too (where the exe folder is not writable they go to the platform's app data folder instead: Android `internalDataPath`, macOS `~/Library/Application Support/<game>`, iOS the app's Documents folder; Windows and Linux keep `<exe folder>/crash`; saves (`bmf_save_*`) follow the same rule, with `<exe folder>/save` on Windows and Linux; amended 2026-12-05, A-20), and prints one JSON line to stderr: `{"event":"crash","reason":"...","file":"...","line":N,"tick":T,"replay":"..."}`. Agents reproduce with `--replay`.
 
 ### 11.5 Logging
@@ -437,7 +462,7 @@ Errors are reported as `{"ok":0,"error":"unknown_path","detail":"no field 'bal.p
 
 **D-38** Every platform also has a **null GPU backend** that accepts every call and renders nothing. `--no-gpu` selects it for simulation-only runs and fast tests; `shot` then returns `{"ok":0,"error":"no_gpu"}`.
 
-**D-26** Phase 1 backends: **D3D11** (Windows: robust on every GPU, WARP for headless, least code) and **WebGPU** (web). Phase 3 adds Vulkan (Linux, Android) and Metal (Apple). The GPU API is designed so that D3D12/Vulkan/Metal map onto it without redesign. Vulkan also runs on Windows as a **test backend** (amended 2026-12-05, A-15): compiled into win64 debug and `--agent` builds only, selected with `--gpu vulkan` (`--no-gpu` is `--gpu null`), on the installed driver's `vulkan-1.dll` (a GPU system API, R1). Shipping win64 release builds stay D3D11 only.
+**D-26** Phase 1 backends: **D3D11** (Windows: robust on every GPU, WARP for headless, least code) and **WebGPU** (web). Phase 3 adds Vulkan (Linux, Android) and Metal (Apple). The GPU API is designed so that D3D12/Vulkan/Metal map onto it without redesign. Vulkan also runs on Windows as a **test backend** (amended 2026-12-05, A-15): compiled into win64 debug and `--agent` builds only, selected with `--gpu vulkan` (`--no-gpu` is `--gpu null`), on the installed driver's `vulkan-1.dll` (a GPU system API, R1). Shipping win64 release builds stay D3D11 only. As built in Phase 3 (docs/decisions.md, tasks 3-10 to 3-15, 3-27, 3-33, 3-43): `--gpu d3d11|vulkan|webgpu|metal|null` names the backend, each platform has its default (win64 D3D11, the web WebGPU, Linux and Android Vulkan 1.1 core plus the surface extensions, macOS and iOS Metal), and a backend that cannot start falls back to the null backend where the platform says so (Linux, Android) or stops the run with `gpu_backend_unavailable`.
 
 **D-27** (amended 2026-12-05, A-14) Shaders are written once in the **bmf shader language** (`shaders/*.bsl`, an HLSL-shaped C subset) and compiled at build time by our own compiler (`tools/shader`, no third-party code, R1) to HLSL, WGSL, SPIR-V and MSL. HLSL still goes through `d3dcompiler_47` (D-14 unchanged). Parity is enforced by golden-image tests on every backend (§15). The earlier hand-written per-backend files (HLSL + WGSL, `shaders/<backend>/<name>`) were deleted on 2026-12-05 (task 3-03) after the generated shaders rendered byte-identical images on D3D11 (WARP) and WebGPU (SwiftShader) (task 3-02); the build refuses `.hlsl` and `.wgsl` files under `shaders/`. Reason: Vulkan needs SPIR-V and Metal needs MSL, four hand-written copies of every shader are too many, and R1 rules out every existing shader compiler.
 
@@ -458,7 +483,7 @@ Errors are reported as `{"ok":0,"error":"unknown_path","detail":"no field 'bal.p
 | 10 000 sprites, CPU submit+sort | < 0.5 ms | < 2 ms |
 | Draw calls for a typical 2D scene | < 20 | < 20 |
 | Startup to first frame (hello) | < 100 ms | < 300 ms after wasm fetch |
-| Release binary (hello) | < 300 KB exe | < 200 KB wasm (br) |
+| Release binary (hello) | < 300 KB exe (per architecture slice: a macOS universal file is two slices; amended 2026-12-06) | < 200 KB wasm (br) |
 | Input-to-photon added latency | ≤ 1 frame | ≤ 2 frames |
 
 ### 12.4 Dev server (`tools/serve/`)
@@ -515,7 +540,7 @@ It is written from scratch, including SHA-1 and base64 for the WebSocket handsha
 1. **Unit tests** (`tests/`): base, math (ULP bounds vs high-precision reference tables), sort, pool, physics primitives, and the PNG round-trip. A plain C runner produces JSON-line results.
 2. **Golden replays** (`games/<g>/tests/*.bmfr`): run with `--replay --verify`. Embedded `(tick, hash)` checkpoints must match.
 3. **Golden images** (`games/<g>/tests/golden/<backend>/*.png`, D-41; the engine's own goldens use the same layout under `tests/golden/<backend>/`): kept **per backend** on software rasterizers (`d3d11` rendered on WARP, `webgpu` rendered on SwiftShader, `vulkan` rendered on lavapipe, Mesa's software rasterizer, in WSL; amended 2026-12-05, A-19), because rasterizers differ slightly in antialiasing. Per-pixel tolerance is ±2 per channel, and the max differing-pixel fraction is 0.1%. A cross-backend comparison at a looser tolerance (16 per channel on at most 0.5 % of pixels) checks shader parity. Hardware drivers (Intel Vulkan on Windows, phones, Metal on Macs) and game shots on non-D3D11 backends (against the game's `d3d11` set) are compared with a stored set at that parity tolerance and are never stored themselves, because hardware images change with driver updates and WSL2 exposes the GPU only through `/dev/dxg` (amended 2026-12-05, A-19). A failure writes a diff PNG to `out/test/`.
-4. **Cross-platform determinism**: the same replays run in the wasm build (headless Chromium through `tools/serve`) and must produce identical hashes to win64.
+4. **Cross-platform determinism**: the same replays run in the wasm build (headless Chromium through `tools/serve`) and must produce identical hashes to win64. Phase 3 (decisions of 2026-12-05 and tasks 3-23, 3-36, 3-42, 3-45): `build test` also verifies every replay on Linux x64 in WSL2 (`.linux`, with the unit tests' pinned hashes in `host.linux_unit`) and at a 517x293 view with `--simd baseline` (`.resized`); an arm64 pre-gate under emulation (`.arm64_emu` with qemu-aarch64, A-18, or on request the Android emulator's translation) catches arm64 codegen early but is not the D-18 gate; phones and Macs run the same replays through `build android-control --runner` or `build test golden.arm64` with a phone attached, `build apple-check` and `build ios-check` (owner hardware).
 5. **Perf budgets** (`games/<g>/perf.budget`): `replay=<file>` lines (the benchmark replays), an optional `size=WxH`, and limits like `zone=tick p99_us<=1500` (also `p50_us`, `mean_us`, `max_us`), run in release `BMF_AGENT=1` builds on the null GPU backend: budgets measure the CPU work of the engine and the game, not the GPU. An over-budget result fails the test, and the output gives the zone breakdown.
 6. **Framework benchmark scenes** (`tests/bench/`): sprites-10k, circles-2k-pile, bullets-1k. Results go to `out/bench/history.jsonl`, so perf regressions are visible over time.
 
@@ -540,7 +565,7 @@ Golden file updates MUST be explicit (`build test --update-golden NAME`) and cal
 
 - `AGENTS.md`: the working rules, short. Loaded every session.
 - `SPEC.md`: this file, the architecture and decisions. Read the relevant section before changing a module.
-- `API.md`: **generated** by `build api` from `bmf.h`: the signatures with their contract comments plus the types, enums, constants and macros a game uses (nothing else). It targets under 40k tokens (estimated as bytes / 2.07, calibrated against a real tokenizer count) so it fits in context next to game code; `build test` fails above the target. The sections of optional modules (a game may not use them) go to their own generated files, listed in API.md's contents with the file name, each under 20k tokens: `API-physics.md` (Physics 2D), `API-texgen.md` (generated textures), `API-audio.md` (procedural sounds), `API-simd.md` (4-lane SIMD). Game-building agents read `API.md` (and a module file when the game uses that module), not the framework sources.
+- `API.md`: **generated** by `build api` from `bmf.h`: the signatures with their contract comments plus the types, enums, constants and macros a game uses (nothing else). It targets under 40k tokens (estimated as bytes / 2.07, calibrated against a real tokenizer count) so it fits in context next to game code; `build test` fails above the target. The sections of optional modules (a game may not use them) go to their own generated files, listed in API.md's contents with the file name, each under 20k tokens: `API-physics.md` (Physics 2D), `API-texgen.md` (generated textures), `API-audio.md` (procedural sounds), `API-simd.md` (4-lane SIMD), `API-input.md` (mouse capture, focus and rebinding), `API-ui.md` (UI helpers for menu screens). Game-building agents read `API.md` (and a module file when the game uses that module), not the framework sources.
 - Each module directory has a `README.md` header block, under 60 lines, listing invariants, data layout, hot paths and known limits. This is the module's "memory".
 - `docs/decisions.md`: append-only log. Format: `D-xx | date | decision | reason | supersedes`.
 
@@ -561,6 +586,7 @@ Build at least 3 new games entirely by agents. Collect friction into `docs/frict
 
 ### Phase 3: platforms
 Android (Vulkan + AAudio + `NativeActivity` without the NDK (amended 2026-12-05, A-17), no Java beyond the minimal manifest glue required), Linux (Vulkan, X11 + Wayland, PipeWire/ALSA), macOS/iOS (Metal, Cocoa/UIKit through the `objc_msgSend` runtime from C), and a shared shader language. No native platform starts before the Phase 2 API freeze (D-35); until then mobile is reached through the web build. Order within Phase 3 is decided at its start. Each new target MUST pass the cross-platform determinism suite (D-18) before it ships.
+**Exit** (PLAN 3-90, 2026-12-05 plan): per platform (Linux, Android, macOS, iOS) the platform layer, GPU backend, audio backend, input, the determinism gate on real hardware, the golden image check, the protocol and the four Phase 2 games are done; a target that has not passed D-18 on real hardware does not ship. Emulators and binary translation are evidence, not the gate. Status: docs/retrospective-phase3.md.
 
 ### Phase 4: 3D
 ### Phase 5: consoles (requires NDAs and SDKs; outside zero-dependency scope by nature)

@@ -1,0 +1,6 @@
+# games/_target golden scenario (task B-01): render targets on WARP: a crossfade of a whole scene
+# drawn into a view-sized target, and a small map target drawn turned and tinted. The webgpu,
+# vulkan and linux_vulkan host checks render the same scene on their backends (scene "target").
+size 320x180
+step 2
+golden scene

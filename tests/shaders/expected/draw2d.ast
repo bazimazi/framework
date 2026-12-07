@@ -10,6 +10,8 @@ const uint KIND_TRIANGLE = 3:uint value 3
 const uint KIND_SPRITE = 4:uint value 4
 const uint KIND_GLYPH = 5:uint value 5
 const uint KIND_MSDF = 6:uint value 6
+const uint KIND_ELLIPSE = 7:uint value 7
+const uint KIND_ARC = 8:uint value 8
 struct vs_in vertex_input
   float2 position attr(0)
   float2 size attr(1)
@@ -73,10 +75,15 @@ function vertex vs_out vs_main(vs_in input)
               assign = (.shape_a:float4 output:vs_out) (construct:float4 (.position:float2 input:vs_in) 0.0:float 0.0:float)
               assign = (.shape_b:float4 output:vs_out) (construct:float4 (.x:float half_size:float2) 0.0:float 0.0:float 0.0:float)
           else
-            block
-              assign = (.shape_a:float4 output:vs_out) (construct:float4 (.position:float2 input:vs_in) c:float s:float)
-              var float corner_field = (.y:float (unpack_half2:float2 (.kind_corner:uint input:vs_in)))
-              assign = (.shape_b:float4 output:vs_out) (construct:float4 half_size:float2 (select:float (==:bool kind:uint KIND_RECT:uint) corner_field:float 0.0:float) (select:float (==:bool kind:uint KIND_MSDF:uint) corner_field:float 0.0:float))
+            if (==:bool kind:uint KIND_ARC:uint)
+              block
+                assign = (.shape_a:float4 output:vs_out) (construct:float4 (.position:float2 input:vs_in) c:float s:float)
+                assign = (.shape_b:float4 output:vs_out) (.extra:float4 input:vs_in)
+            else
+              block
+                assign = (.shape_a:float4 output:vs_out) (construct:float4 (.position:float2 input:vs_in) c:float s:float)
+                var float corner_field = (.y:float (unpack_half2:float2 (.kind_corner:uint input:vs_in)))
+                assign = (.shape_b:float4 output:vs_out) (construct:float4 half_size:float2 (select:float (==:bool kind:uint KIND_RECT:uint) corner_field:float 0.0:float) (select:float (==:bool kind:uint KIND_MSDF:uint) corner_field:float 0.0:float))
           if (||:bool (==:bool kind:uint KIND_SPRITE:uint) (==:bool kind:uint KIND_MSDF:uint))
             block
               var float2 t = (select:float2 (&&:bool (>:bool (.x:float (.size:float2 input:vs_in)) 0.0:float) (>:bool (.y:float (.size:float2 input:vs_in)) 0.0:float)) (+:float2 (/:float2 local:float2 (.size:float2 input:vs_in)) 0.5:float) (construct:float2 0.5:float 0.5:float))
@@ -115,6 +122,18 @@ function float distance_triangle(float2 p, float2 p0, float2 p1, float2 p2)
     var float2 d2 = (construct:float2 (dot:float q2:float2 q2:float2) (*:float s:float (-:float (*:float (.x:float v2:float2) (.y:float e2:float2)) (*:float (.y:float v2:float2) (.x:float e2:float2)))))
     var float2 d = (min:float2 (min:float2 d0:float2 d1:float2) d2:float2)
     return (select:float (>:bool (.y:float d:float2) 0.0:float) (neg:float (sqrt:float (.x:float d:float2))) (sqrt:float (.x:float d:float2)))
+function float distance_ellipse(float2 p, float2 r)
+  block
+    var float2 q = (/:float2 p:float2 r:float2)
+    var float k = (length:float q:float2)
+    var float gradient = (length:float (/:float2 q:float2 r:float2))
+    return (select:float (>:bool gradient:float 0.0:float) (/:float (*:float k:float (-:float k:float 1.0:float)) gradient:float) (neg:float (min:float (.x:float r:float2) (.y:float r:float2))))
+function float distance_arc(float2 p, float4 arc)
+  block
+    var float2 q = (construct:float2 (abs:float (.x:float p:float2)) (.y:float p:float2))
+    var float2 end_direction = (construct:float2 (.z:float arc:float4) (.w:float arc:float4))
+    var float d = (select:float (>:bool (*:float (.w:float arc:float4) (.x:float q:float2)) (*:float (.z:float arc:float4) (.y:float q:float2))) (length:float (-:float2 q:float2 (*:float2 end_direction:float2 (.x:float arc:float4)))) (abs:float (-:float (length:float q:float2) (.x:float arc:float4))))
+    return (-:float d:float (.y:float arc:float4))
 function fragment ps_out ps_main(vs_out input)
   block
     var ps_out output
@@ -144,7 +163,16 @@ function fragment ps_out ps_main(vs_out input)
             var float c = (.z:float (.shape_a:float4 input:vs_out))
             var float s = (.w:float (.shape_a:float4 input:vs_out))
             var float2 local = (construct:float2 (+:float (*:float c:float (.x:float offset:float2)) (*:float s:float (.y:float offset:float2))) (-:float (*:float c:float (.y:float offset:float2)) (*:float s:float (.x:float offset:float2))))
-            assign = d:float (call:float distance_round_box local:float2 (.xy:float2 (.shape_b:float4 input:vs_out)) (.z:float (.shape_b:float4 input:vs_out)))
+            if (==:bool (.kind:uint input:vs_out) KIND_ELLIPSE:uint)
+              block
+                assign = d:float (call:float distance_ellipse local:float2 (.xy:float2 (.shape_b:float4 input:vs_out)))
+            else
+              if (==:bool (.kind:uint input:vs_out) KIND_ARC:uint)
+                block
+                  assign = d:float (call:float distance_arc local:float2 (.shape_b:float4 input:vs_out))
+              else
+                block
+                  assign = d:float (call:float distance_round_box local:float2 (.xy:float2 (.shape_b:float4 input:vs_out)) (.z:float (.shape_b:float4 input:vs_out)))
     var float stroke = (.x:float (.stroke_softness:float2 input:vs_out))
     if (>:bool stroke:float 0.0:float)
       assign = d:float (-:float (abs:float (+:float d:float (*:float stroke:float 0.5:float))) (*:float stroke:float 0.5:float))

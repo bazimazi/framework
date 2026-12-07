@@ -305,3 +305,97 @@ static void test_synth_filters(bmf_test* t) {
     s = bmf_sfx_bake(&d, arena);
     bmf_check(t, synth_test_rms(&s, 43200, 48000) < 0.25f * synth_test_rms(&s, 2400, 7200), __FILE__, __LINE__, "high-pass sweep closes");
 }
+
+// ---------------------------------------------------------------- curves and band-pass (task B-05)
+
+// Envelope curves: curve 0 is the straight stage bit for bit; a curved stage follows
+// (1 - 2^(-k u)) / (1 - 2^(-k)), ends exactly at its target, and keeps the stage lengths.
+static void test_synth_curves(bmf_test* t) {
+    bmf_sfx_desc d = synth_test_tone(BMF_SFX_WAVE_SQUARE, 100.0f, 0.1f);
+    d.attack = 0.01f;
+    d.decay = 0.02f;
+    d.sustain_level = 0.5f;
+    d.release = 0.05f;
+    synth_envelope straight = synth_envelope_make(&d);
+    i32 total = synth_envelope_frames(&straight);
+    i32 same = 1;
+    for (i32 n = 0; n < total; n++) {   // the old formulas, written out
+        f32 old;
+        i32 m = n;
+        if (m < 480) old = (f32)m / 480.0f;
+        else if ((m -= 480) < 960) old = 1.0f + (0.5f - 1.0f) * ((f32)m / 960.0f);
+        else if ((m -= 960) < 4800) old = 0.5f;
+        else { m -= 4800; old = 0.5f * (1.0f - (f32)(m + 1) / 2400.0f); }
+        if (bmf_f32_bits(synth_envelope_level(&straight, n)) != bmf_f32_bits(old)) same = 0;
+    }
+    bmf_check(t, same, __FILE__, __LINE__, "curves 0: every level bit for bit the straight stages'");
+
+    d.attack_curve = -6.0f;
+    d.decay_curve = 8.0f;
+    d.release_curve = 13.2877f;   // log2(10000): -80 dB
+    synth_envelope e = synth_envelope_make(&d);
+    bmf_check_eq_i64(t, bmf_sfx_frame_count(&d), total, __FILE__, __LINE__, "curves keep the stage lengths");
+    f32 attack_half = synth_envelope_level(&e, 240);
+    f32 expected = (1.0f - bmf_exp2f(3.0f)) / (1.0f - bmf_exp2f(6.0f));   // u 0.5, k -6
+    synth_test_check_range(t, attack_half, expected - 1e-6f, expected + 1e-6f, __LINE__, "attack -6 at half: (1 - 2^3) / (1 - 2^6)");
+    bmf_check(t, synth_envelope_level(&e, 0) == 0.0f && attack_half < 0.12f && synth_envelope_level(&e, 480) == 1.0f, __FILE__, __LINE__,
+              "a negative attack curve rises late, from 0 to 1");
+    f32 decay_quarter = synth_envelope_level(&e, 480 + 240);   // u 0.25, k 8: (1 - 2^-2) / (1 - 2^-8) of the way down
+    f32 decay_expected = 1.0f + (0.5f - 1.0f) * ((1.0f - bmf_exp2f(-2.0f)) / (1.0f - bmf_exp2f(-8.0f)));
+    synth_test_check_range(t, decay_quarter, decay_expected - 1e-6f, decay_expected + 1e-6f, __LINE__, "decay 8 at a quarter");
+    bmf_check(t, synth_envelope_level(&e, 1440) == 0.5f, __FILE__, __LINE__, "the decay lands on the sustain level");
+    i32 release_first = 1440 + 4800, last = release_first + 2399;
+    bmf_check(t, synth_envelope_level(&e, last) == 0.0f, __FILE__, __LINE__, "a curved release still reaches exactly 0 on its last frame");
+    // The release as an exponential ramp: -20 dB (level 0.05 of 0.5) after about a quarter, -40 dB after half.
+    f32 quarter = synth_envelope_level(&e, release_first + 600) / 0.5f, half = synth_envelope_level(&e, release_first + 1200) / 0.5f;
+    synth_test_check_range(t, quarter, 0.095f, 0.105f, __LINE__, "release 13.3 at a quarter: 2^(-3.32) = -20 dB");
+    synth_test_check_range(t, half, 0.0095f, 0.0105f, __LINE__, "release 13.3 at half: 2^(-6.64) = -40 dB");
+    // Baked: a square at gain 1 follows the curved release.
+    bmf_arena* arena = synth_test_arena();
+    bmf_mixer_sound s = bmf_sfx_bake(&d, arena);
+    f32 peak = 0.0f;
+    for (i32 n = release_first + 1195; n < release_first + 1205; n++) if (bmf_fabsf(synth_test_value(&s, n)) > peak) peak = bmf_fabsf(synth_test_value(&s, n));
+    synth_test_check_range(t, peak, 0.0048f, 0.0054f, __LINE__, "baked: the square at half the release is about 0.5 x 0.0102");
+    bmf_check(t, s.samples[s.frame_count - 1] == 0, __FILE__, __LINE__, "baked: ends at 0");
+}
+
+// Band-pass: unity at the center, the RBJ band-pass's attenuation off it (Q 1: 4 x the center
+// is -11.8 dB; Q 4: 2 x is -15.7 dB), below the center too, and a sweep moving the band.
+static void test_synth_bandpass(bmf_test* t) {
+    bmf_arena* arena = synth_test_arena();
+    struct { f32 tone, center, q, low, high; const char* what; } cases[5] = {
+        { 1000.0f, 1000.0f, 0.0f, 0.95f, 1.03f, "a sine at the center passes (Q 0 = 1)" },
+        { 4000.0f, 1000.0f, 1.0f, 0.22f, 0.30f, "4 x the center at Q 1: about 0.258" },
+        { 250.0f, 1000.0f, 1.0f, 0.22f, 0.30f, "a quarter of the center at Q 1: about 0.258" },
+        { 2000.0f, 1000.0f, 4.0f, 0.14f, 0.19f, "2 x the center at Q 4: about 0.164" },
+        { 1000.0f, 1000.0f, 4.0f, 0.95f, 1.03f, "the center at Q 4 passes" },
+    };
+    for (i32 c = 0; c < 5; c++) {
+        bmf_sfx_desc d = synth_test_tone(BMF_SFX_WAVE_SINE, cases[c].tone, 0.5f);
+        d.gain = 0.5f;
+        bmf_mixer_sound s = bmf_sfx_bake(&d, arena);
+        f32 dry = synth_test_rms(&s, 4800, 24000);
+        d.bandpass = cases[c].center;
+        d.bandpass_q = cases[c].q;
+        s = bmf_sfx_bake(&d, arena);
+        synth_test_check_range(t, synth_test_rms(&s, 4800, 24000) / dry, cases[c].low, cases[c].high, __LINE__, cases[c].what);
+    }
+    // A band rising from 200 Hz at 4 octaves per second: a 3.2 kHz tone grows louder toward its end.
+    bmf_sfx_desc d = synth_test_tone(BMF_SFX_WAVE_SINE, 3200.0f, 1.0f);
+    d.gain = 0.5f;
+    d.bandpass = 200.0f;
+    d.bandpass_sweep = 4.0f;
+    d.bandpass_q = 2.0f;
+    bmf_mixer_sound s = bmf_sfx_bake(&d, arena);
+    bmf_check(t, synth_test_rms(&s, 43200, 48000) > 8.0f * synth_test_rms(&s, 2400, 7200), __FILE__, __LINE__, "the band-pass sweep reaches the tone");
+    // Broadband noise: a band ten times narrower passes about a tenth of the power (Q 10 against
+    // Q 1 at 1 kHz: RMS ratio near sqrt(0.1) = 0.32).
+    d = synth_test_tone(BMF_SFX_WAVE_NOISE, 20000.0f, 1.0f);
+    d.bandpass = 1000.0f;
+    d.bandpass_q = 1.0f;
+    s = bmf_sfx_bake(&d, arena);
+    f32 wide = synth_test_rms(&s, 4800, 48000);
+    d.bandpass_q = 10.0f;
+    s = bmf_sfx_bake(&d, arena);
+    synth_test_check_range(t, synth_test_rms(&s, 4800, 48000) / wide, 0.26f, 0.39f, __LINE__, "noise: a Q 10 band against Q 1 at 1 kHz");
+}

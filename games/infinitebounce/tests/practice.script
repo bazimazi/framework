@@ -16,7 +16,7 @@ expect platform_y[*] [0,-70,0,0,0,0,0,-200,0,0,-60,0,0]
 expect world_rng 1703683426
 step 120
 golden yard
-axis steer -1 0 300
+axis move -1 0 300
 step 300
 expect respawns 1
 expect alive true
